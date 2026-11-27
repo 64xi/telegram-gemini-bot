@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram Gemini Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 请将下方路径与用户改为你 VPS 上的实际路径与用户名
+WorkingDirectory=/opt/telegram-gemini-bot
+ExecStart=/usr/bin/node /opt/telegram-gemini-bot/dist/index.js
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,228 @@
+import { GoogleGenAI, type Content, type Part } from "@google/genai";
+import type {
+  GeminiReplyResult,
+  GroundingSource,
+  HistoryMessage,
+  MediaAttachment,
+} from "./types.js";
+
+export const FALLBACK_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-4-argon",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-flash-latest",
+  "gemini-3.8-flash",
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+];
+
+export const VERTEX_EXPRESS_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-pro",
+  "gemini-3-flash-preview",
+  "gemini-3.1-pro-preview",
+];
+
+export interface StreamReplyInput {
+  model: string;
+  history: HistoryMessage[];
+  userText: string;
+  attachment?: MediaAttachment;
+  systemPrompt: string;
+  searchEnabled: boolean;
+  onTextDelta?: (accumulatedText: string) => void | Promise<void>;
+}
+
+export interface GeminiClientLike {
+  streamReply(input: StreamReplyInput): Promise<GeminiReplyResult>;
+  listAvailableModels(): Promise<string[]>;
+}
+
+export class GeminiService implements GeminiClientLike {
+  private readonly ai: GoogleGenAI;
+  private readonly useVertexAi: boolean;
+
+  constructor(apiKey: string, useVertexAi: boolean = false) {
+    this.useVertexAi = useVertexAi;
+    this.ai = useVertexAi
+      ? new GoogleGenAI({ vertexai: true, apiKey })
+      : new GoogleGenAI({ apiKey });
+  }
+
+  async streamReply(input: StreamReplyInput): Promise<GeminiReplyResult> {
+    const contents: Content[] = input.history.map((item) => ({
+      role: item.role,
+      parts: [{ text: item.text }],
+    }));
+
+    const currentParts: Part[] = [];
+    if (input.attachment) {
+      currentParts.push({
+        inlineData: {
+          mimeType: input.attachment.mimeType,
+          data: input.attachment.data.toString("base64"),
+        },
+      });
+    }
+    currentParts.push({ text: input.userText });
+    contents.push({ role: "user", parts: currentParts });
+
+    const maxAttempts = 3;
+    let accumulated = "";
+    let inputTokens = 0;
+    let outputTokens = 0;
+    const sourcesMap = new Map<string, GroundingSource>();
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const stream = await this.ai.models.generateContentStream({
+          model: input.model,
+          contents,
+          config: {
+            systemInstruction: input.systemPrompt,
+            tools: input.searchEnabled ? [{ googleSearch: {} }] : undefined,
+          },
+        });
+
+        for await (const chunk of stream) {
+          if (chunk.text) {
+            accumulated += chunk.text;
+            if (input.onTextDelta) {
+              await input.onTextDelta(accumulated);
+            }
+          }
+
+          if (chunk.usageMetadata) {
+            if (typeof chunk.usageMetadata.promptTokenCount === "number") {
+              inputTokens = chunk.usageMetadata.promptTokenCount;
+            }
+            if (typeof chunk.usageMetadata.candidatesTokenCount === "number") {
+              outputTokens = chunk.usageMetadata.candidatesTokenCount;
+            }
+          }
+
+          const candidates = chunk.candidates ?? [];
+          for (const candidate of candidates) {
+            const groundingChunks = candidate.groundingMetadata?.groundingChunks ?? [];
+            for (const item of groundingChunks) {
+              const uri = item.web?.uri;
+              if (!uri || sourcesMap.has(uri)) continue;
+              sourcesMap.set(uri, {
+                uri,
+                title: item.web?.title?.trim() || uri,
+              });
+            }
+          }
+        }
+        break;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const isTransient503 = /503|UNAVAILABLE|Service Unavailable|high demand/i.test(msg);
+        if (isTransient503 && accumulated.length === 0 && attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    const finalText = accumulated.trim() || "（模型未返回文本内容，可能触发了安全过滤或响应为空）";
+
+    return {
+      text: finalText,
+      sources: Array.from(sourcesMap.values()),
+      inputTokens,
+      outputTokens,
+    };
+  }
+
+  async listAvailableModels(): Promise<string[]> {
+    if (this.useVertexAi) {
+      return VERTEX_EXPRESS_MODELS;
+    }
+
+    try {
+      const pager = await this.ai.models.list();
+      const models: string[] = [];
+
+      for await (const model of pager) {
+        const rawName = model.name ?? "";
+        const id = rawName.replace(/^models\//, "");
+        if (!id.startsWith("gemini-")) continue;
+        // 排除非对话/专用模型（embedding / imagen / veo / tts / robotics 等）
+        if (/(embedding|imagen|veo|tts|audio|live|aqa|bisociat|robotics|computer-use)/i.test(id)) {
+          continue;
+        }
+        const actions = model.supportedActions ?? [];
+        if (actions.length > 0 && !actions.includes("generateContent")) {
+          continue;
+        }
+        models.push(id);
+      }
+
+      if (models.length === 0) {
+        return FALLBACK_MODELS;
+      }
+
+      // 将常用模型排在前面，其余按字母倒序（新版本号通常靠前）
+      const priority = [
+        "gemini-4-hydrogen",
+        "gemini-4-argon",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-flash-latest",
+        "gemini-pro-latest",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+      ];
+
+      const unique = Array.from(new Set(models));
+      unique.sort((a, b) => {
+        const pa = priority.indexOf(a);
+        const pb = priority.indexOf(b);
+        if (pa !== -1 && pb !== -1) return pa - pb;
+        if (pa !== -1) return -1;
+        if (pb !== -1) return 1;
+        return b.localeCompare(a);
+      });
+
+      return unique.slice(0, 12);
+    } catch {
+      return FALLBACK_MODELS;
+    }
+  }
+}
+
+export function formatGeminiError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+
+  if (/402|prepayment credits are depleted/i.test(message)) {
+    return "💳 AI Studio 预付费余额为 $0（402），请先在 AI Studio 结算页激活余额，或切换免费层/Vertex AI 密钥。";
+  }
+  if (/503|UNAVAILABLE|Service Unavailable|high demand/i.test(message)) {
+    return "🚦 Google 官方当前模型负载过高（503，已自动重试），请稍等几秒再发，或用 /model 暂时切到其他模型。";
+  }
+  if (/API_KEY_INVALID|API key not valid|API_KEY_SERVICE_BLOCKED|401|403/i.test(message)) {
+    return `❌ Gemini API Key 无效或无权限，请检查 .env 中的 GEMINI_API_KEY。\n详情：${message.slice(0, 220)}`;
+  }
+  if (/429|RESOURCE_EXHAUSTED|quota/i.test(message)) {
+    return "⏳ 触发 Gemini API 频率或配额限制（429），请稍等几秒重试，或用 /model 切换到 Flash / Hydrogen 模型。";
+  }
+  if (/404|NOT_FOUND|not found/i.test(message)) {
+    return `❌ 当前模型不可用或名称有误，请发送 /model 切换为可用模型。\n详情：${message.slice(0, 260)}`;
+  }
+  if (/User location is not supported|FAILED_PRECONDITION/i.test(message)) {
+    return "🌍 当前 VPS 所在地区不支持直接访问 Gemini API（请更换欧美/日新地区 VPS 或配置代理）。";
+  }
+  if (/Unsupported MIME type|INVALID_ARGUMENT/i.test(message)) {
+    return `⚠️ Gemini 不支持该文件格式或请求参数异常：\n${message.slice(0, 300)}`;
+  }
+
+  return `❌ 调用 Gemini API 失败：\n${message.slice(0, 400)}`;
+}

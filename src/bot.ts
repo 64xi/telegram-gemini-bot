@@ -1,0 +1,850 @@
+import { Bot, InlineKeyboard, type Context } from "grammy";
+import {
+  escapeHtml,
+  formatSourcesMarkdown,
+  markdownToTelegramHtml,
+  splitTextChunks,
+} from "./formatting.js";
+import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
+import type { ChatStore } from "./storage.js";
+import type { AppConfig, MediaAttachment } from "./types.js";
+
+const STREAM_EDIT_INTERVAL_MS = 900;
+const STREAM_MIN_DELTA_CHARS = 30;
+
+export interface BotDependencies {
+  config: AppConfig;
+  store: ChatStore;
+  gemini: GeminiClientLike;
+}
+
+const MIME_BY_EXTENSION: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".csv": "text/csv",
+  ".json": "application/json",
+  ".xml": "application/xml",
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".ts": "text/plain",
+  ".py": "text/x-python",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+};
+
+function guessMimeType(fileName?: string, reportedMime?: string): string {
+  if (reportedMime && reportedMime !== "application/octet-stream") {
+    return reportedMime;
+  }
+  if (fileName) {
+    const dotIndex = fileName.lastIndexOf(".");
+    if (dotIndex !== -1) {
+      const ext = fileName.slice(dotIndex).toLowerCase();
+      if (MIME_BY_EXTENSION[ext]) {
+        return MIME_BY_EXTENSION[ext];
+      }
+    }
+  }
+  return reportedMime || "application/octet-stream";
+}
+
+function isGroupChat(ctx: Context): boolean {
+  return ctx.chat?.type === "group" || ctx.chat?.type === "supergroup";
+}
+
+function isBotAddressedInGroup(ctx: Context): boolean {
+  const msg = ctx.message;
+  if (!msg) return false;
+  if (msg.reply_to_message?.from?.id === ctx.me.id) {
+    return true;
+  }
+  const username = ctx.me.username;
+  if (!username) return false;
+  const text = msg.text ?? msg.caption ?? "";
+  return new RegExp(`@${username}\\b`, "i").test(text);
+}
+
+function stripBotMention(text: string, botUsername?: string): string {
+  if (!botUsername) return text.trim();
+  return text.replace(new RegExp(`@${botUsername}\\b`, "ig"), "").trim();
+}
+
+function truncateText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength - 20).trimEnd()}\n\n…（内容过长已截断）`;
+}
+
+function isUserAllowed(config: AppConfig, userId: number | undefined): boolean {
+  if (!userId) return false;
+  if (config.allowedUserIds.size === 0) return false;
+  return config.allowedUserIds.has(userId);
+}
+
+async function sendFormattedReply(
+  ctx: Context,
+  markdownText: string,
+  placeholderMessageId?: number
+): Promise<void> {
+  const chunks = splitTextChunks(markdownText);
+  const chatId = ctx.chat?.id;
+  if (!chatId) return;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i];
+    const html = markdownToTelegramHtml(chunk);
+
+    if (i === 0 && placeholderMessageId) {
+      try {
+        await ctx.api.editMessageText(chatId, placeholderMessageId, html, {
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+        });
+        continue;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("message is not modified")) {
+          continue;
+        }
+        // HTML 解析异常时降级为纯文本编辑
+        try {
+          await ctx.api.editMessageText(chatId, placeholderMessageId, chunk, {
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        } catch {
+          // 如果原消息已被删除或无法编辑，退回发送新消息
+        }
+      }
+    }
+
+    try {
+      await ctx.reply(html, {
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+      });
+    } catch {
+      await ctx.reply(chunk, {
+        link_preview_options: { is_disabled: true },
+      });
+    }
+  }
+}
+
+async function downloadTelegramFile(
+  ctx: Context,
+  botToken: string,
+  fileId: string,
+  maxBytes: number
+): Promise<Buffer> {
+  const fileInfo = await ctx.api.getFile(fileId);
+  if (fileInfo.file_size && fileInfo.file_size > maxBytes) {
+    const maxMb = (maxBytes / (1024 * 1024)).toFixed(1);
+    throw new Error(`文件体积超过限制（最大支持 ${maxMb} MB）。`);
+  }
+  if (!fileInfo.file_path) {
+    throw new Error("无法获取 Telegram 文件下载地址。");
+  }
+
+  const downloadUrl = `https://api.telegram.org/file/bot${botToken}/${fileInfo.file_path}`;
+  const response = await fetch(downloadUrl);
+  if (!response.ok) {
+    throw new Error(`下载 Telegram 文件失败（HTTP ${response.status}）。`);
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  if (arrayBuffer.byteLength > maxBytes) {
+    const maxMb = (maxBytes / (1024 * 1024)).toFixed(1);
+    throw new Error(`文件体积超过限制（最大支持 ${maxMb} MB）。`);
+  }
+
+  return Buffer.from(arrayBuffer);
+}
+
+async function extractMediaAttachment(
+  ctx: Context,
+  config: AppConfig,
+  targetMsg?: Context["msg"]
+): Promise<MediaAttachment | undefined> {
+  const msg = targetMsg ?? ctx.msg;
+  if (!msg) return undefined;
+
+  if (msg.photo && msg.photo.length > 0) {
+    // 从高分辨率往低分辨率找第一个不超过大小限制的图片
+    const chosen =
+      [...msg.photo].reverse().find((p) => !p.file_size || p.file_size <= config.maxFileBytes) ??
+      msg.photo[msg.photo.length - 1];
+    const data = await downloadTelegramFile(
+      ctx,
+      config.telegramBotToken,
+      chosen.file_id,
+      config.maxFileBytes
+    );
+    return {
+      data,
+      mimeType: "image/jpeg",
+      label: "[图片]",
+    };
+  }
+
+  if (msg.voice) {
+    const data = await downloadTelegramFile(
+      ctx,
+      config.telegramBotToken,
+      msg.voice.file_id,
+      config.maxFileBytes
+    );
+    return {
+      data,
+      mimeType: msg.voice.mime_type || "audio/ogg",
+      label: "[语音消息]",
+    };
+  }
+
+  if (msg.audio) {
+    const data = await downloadTelegramFile(
+      ctx,
+      config.telegramBotToken,
+      msg.audio.file_id,
+      config.maxFileBytes
+    );
+    return {
+      data,
+      mimeType: guessMimeType(msg.audio.file_name, msg.audio.mime_type || "audio/mpeg"),
+      label: `[音频: ${msg.audio.file_name || "audio"}]`,
+    };
+  }
+
+  if (msg.document) {
+    const data = await downloadTelegramFile(
+      ctx,
+      config.telegramBotToken,
+      msg.document.file_id,
+      config.maxFileBytes
+    );
+    const name = msg.document.file_name || "document";
+    return {
+      data,
+      mimeType: guessMimeType(name, msg.document.mime_type),
+      label: `[文件: ${name}]`,
+    };
+  }
+
+  if (msg.video) {
+    const data = await downloadTelegramFile(
+      ctx,
+      config.telegramBotToken,
+      msg.video.file_id,
+      config.maxFileBytes
+    );
+    return {
+      data,
+      mimeType: msg.video.mime_type || "video/mp4",
+      label: `[视频: ${msg.video.file_name || "video.mp4"}]`,
+    };
+  }
+
+  if (msg.video_note) {
+    const data = await downloadTelegramFile(
+      ctx,
+      config.telegramBotToken,
+      msg.video_note.file_id,
+      config.maxFileBytes
+    );
+    return {
+      data,
+      mimeType: "video/mp4",
+      label: "[圆形视频消息]",
+    };
+  }
+
+  return undefined;
+}
+
+export function createBot({ config, store, gemini }: BotDependencies): Bot {
+  const bot = new Bot(config.telegramBotToken);
+
+  // 每个 chat 串行处理请求，防止并发消息打乱多轮上下文顺序
+  const chatLocks = new Map<number, Promise<void>>();
+  const withChatLock = async (chatId: number, task: () => Promise<void>): Promise<void> => {
+    const prev = chatLocks.get(chatId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(task);
+    chatLocks.set(chatId, next);
+    try {
+      await next;
+    } finally {
+      if (chatLocks.get(chatId) === next) {
+        chatLocks.delete(chatId);
+      }
+    }
+  };
+
+  // /id 允许所有用户查询，方便部署者首次获取自己的 Telegram User ID
+  bot.command("id", async (ctx) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const allowed = isUserAllowed(config, userId);
+    await ctx.reply(
+      `🆔 你的 Telegram User ID：<code>${userId ?? "未知"}</code>\n` +
+        `💬 当前 Chat ID：<code>${chatId ?? "未知"}</code>\n` +
+        `🔐 白名单状态：${allowed ? "✅ 已授权" : "⛔ 未授权（请将上方 User ID 加入 .env 的 ALLOWED_USER_IDS 并重启）"}`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  // 白名单拦截中间件：未授权用户无法调用任何 Gemini 接口或管理命令
+  bot.use(async (ctx, next) => {
+    const userId = ctx.from?.id;
+    if (!isUserAllowed(config, userId)) {
+      if (ctx.update.guest_message) {
+        return;
+      }
+      if (ctx.inlineQuery) {
+        await ctx.answerInlineQuery([], { cache_time: 5 }).catch(() => undefined);
+        return;
+      }
+      if (ctx.chosenInlineResult) {
+        return;
+      }
+      if (ctx.callbackQuery) {
+        await ctx.answerCallbackQuery({
+          text: "⛔ 未授权访问",
+          show_alert: true,
+        });
+        return;
+      }
+      if (ctx.message) {
+        if (isGroupChat(ctx) && !isBotAddressedInGroup(ctx)) {
+          return;
+        }
+        const hint =
+          config.allowedUserIds.size === 0
+            ? `机器人尚未配置白名单。\n你的 User ID 是 <code>${userId ?? "未知"}</code>，请将其填入 VPS 上 <code>.env</code> 的 <code>ALLOWED_USER_IDS</code> 后重启服务。`
+            : `⛔ 抱歉，这是一个私人 Gemini 机器人（你的 User ID：<code>${userId ?? "未知"}</code>）。`;
+        await ctx.reply(hint, { parse_mode: "HTML" });
+      }
+      return;
+    }
+    await next();
+  });
+
+  bot.command(["start", "help"], async (ctx) => {
+    const state = store.get(ctx.chat.id);
+    const helpText = [
+      "🤖 <b>Gemini 私人助手已就绪</b>",
+      "",
+      `当前模型：<code>${escapeHtml(state.model)}</code>`,
+      `联网搜索：${state.searchEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+      "",
+      "<b>常用命令：</b>",
+      "• /reset — 清空当前多轮对话记忆",
+      "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
+      "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
+      "• /system — 查看或自定义人设提示词（<code>/system reset</code> 恢复默认）",
+      "• /usage — 查看累计 Token 消耗与当前上下文轮数",
+      "• /id — 查看你的 Telegram ID",
+      "",
+      "<b>直接发送即可对话：</b>",
+      "支持纯文本、图片、语音条、音频、PDF/代码/文档与短视频。",
+    ].join("\n");
+
+    await ctx.reply(helpText, { parse_mode: "HTML" });
+  });
+
+  bot.command(["reset", "clear"], async (ctx) => {
+    store.resetHistory(ctx.chat.id);
+    await ctx.reply("🧹 对话上下文已清空，现在开始全新的对话（节省 Token 额度）。");
+  });
+
+  bot.command("search", async (ctx) => {
+    const arg = ctx.match?.trim().toLowerCase();
+    const current = store.get(ctx.chat.id);
+
+    let nextState = !current.searchEnabled;
+    if (["on", "1", "true", "开", "开启"].includes(arg)) {
+      nextState = true;
+    } else if (["off", "0", "false", "关", "关闭"].includes(arg)) {
+      nextState = false;
+    }
+
+    store.setSearchEnabled(ctx.chat.id, nextState);
+    await ctx.reply(
+      nextState
+        ? "🔎 Google 联网搜索已 <b>开启</b>。回答时效性问题时将自动检索并附带参考来源。"
+        : "⚪ Google 联网搜索已 <b>关闭</b>（日常问答关闭更省赠金）。",
+      { parse_mode: "HTML" }
+    );
+  });
+
+  bot.command("system", async (ctx) => {
+    const arg = ctx.match?.trim();
+    if (!arg) {
+      const state = store.get(ctx.chat.id);
+      const effective = state.systemPrompt ?? config.defaultSystemPrompt;
+      await ctx.reply(
+        `🧠 <b>当前系统提示词：</b>\n${escapeHtml(effective)}\n\n` +
+          `修改方式：<code>/system 你是一位资深的架构师</code>\n` +
+          `恢复默认：<code>/system reset</code>`,
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    if (arg.toLowerCase() === "reset") {
+      store.setSystemPrompt(ctx.chat.id, null);
+      await ctx.reply("✅ 已恢复默认系统提示词。");
+      return;
+    }
+
+    store.setSystemPrompt(ctx.chat.id, arg);
+    await ctx.reply(`✅ 系统提示词已更新为：\n${escapeHtml(arg)}`, { parse_mode: "HTML" });
+  });
+
+  bot.command("usage", async (ctx) => {
+    const state = store.get(ctx.chat.id);
+    const turns = Math.floor(state.history.length / 2);
+    const totalTokens = state.usage.totalInputTokens + state.usage.totalOutputTokens;
+
+    await ctx.reply(
+      [
+        "📊 <b>当前会话状态与用量统计</b>",
+        "",
+        `• 当前模型：<code>${escapeHtml(state.model)}</code>`,
+        `• 联网搜索：${state.searchEnabled ? "🟢 开启" : "⚪ 关闭"}`,
+        `• 记忆轮数：${turns} / ${config.maxHistoryTurns} 轮`,
+        `• 累计请求：${state.usage.requestCount} 次`,
+        `• 累计输入 Token：<code>${state.usage.totalInputTokens.toLocaleString()}</code>`,
+        `• 累计输出 Token：<code>${state.usage.totalOutputTokens.toLocaleString()}</code>`,
+        `• 累计总 Token：<code>${totalTokens.toLocaleString()}</code>`,
+        "",
+        "💡 提示：赠金实时余额请以 Google AI Studio / Google Cloud Billing 后台为准；长对话后及时发 /reset 可明显省 Token。",
+      ].join("\n"),
+      { parse_mode: "HTML" }
+    );
+  });
+
+  bot.command("model", async (ctx) => {
+    const manualModel = ctx.match?.trim();
+    if (manualModel) {
+      if (!/^[a-zA-Z0-9._-]+$/.test(manualModel)) {
+        await ctx.reply("⚠️ 模型名称格式不正确，例如：`/model gemini-flash-latest`");
+        return;
+      }
+      store.setModel(ctx.chat.id, manualModel);
+      await ctx.reply(`✅ 已切换模型为：<code>${escapeHtml(manualModel)}</code>`, {
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    const state = store.get(ctx.chat.id);
+    const models = await gemini.listAvailableModels();
+    const keyboard = new InlineKeyboard();
+
+    models.forEach((modelId, idx) => {
+      const label = modelId === state.model ? `✅ ${modelId}` : modelId;
+      keyboard.text(label, `set_model:${modelId}`);
+      if (idx % 2 === 1) {
+        keyboard.row();
+      }
+    });
+
+    await ctx.reply(
+      `🎛️ 当前模型：<code>${escapeHtml(state.model)}</code>\n` +
+        `点击下方按钮一键切换，或手动输入 <code>/model 模型ID</code>：`,
+      {
+        parse_mode: "HTML",
+        reply_markup: keyboard,
+      }
+    );
+  });
+
+  bot.callbackQuery(/^set_model:(.+)$/, async (ctx) => {
+    const nextModel = ctx.match[1];
+    const chatId = ctx.chat?.id;
+    if (!chatId) {
+      await ctx.answerCallbackQuery({ text: "无法识别会话" });
+      return;
+    }
+
+    store.setModel(chatId, nextModel);
+    await ctx.answerCallbackQuery({ text: `已切换为 ${nextModel}` });
+
+    try {
+      await ctx.editMessageText(
+        `✅ 已切换当前会话模型为：<code>${escapeHtml(nextModel)}</code>`,
+        { parse_mode: "HTML" }
+      );
+    } catch {
+      await ctx.reply(`✅ 已切换当前会话模型为：<code>${escapeHtml(nextModel)}</code>`, {
+        parse_mode: "HTML",
+      });
+    }
+  });
+
+  bot.callbackQuery("inline_busy", async (ctx) => {
+    await ctx.answerCallbackQuery({ text: "⏳ Gemini 正在生成回答，请稍候..." });
+  });
+
+  // 内联模式（类似 Mira Bot）：在任意私聊/群聊输入框打 "@机器人 问题" 即可召唤
+  bot.on("inline_query", async (ctx) => {
+    const query = ctx.inlineQuery.query.trim();
+    if (!query) {
+      await ctx.answerInlineQuery([], { cache_time: 0 });
+      return;
+    }
+
+    const userId = ctx.from.id;
+    const state = store.get(userId);
+    const pendingKeyboard = new InlineKeyboard().text("⏳ Gemini 思考中...", "inline_busy");
+    const placeholderHtml = `<b>💬 ${escapeHtml(query)}</b>\n\n⏳ Gemini（<code>${escapeHtml(state.model)}</code>）思考中...`;
+
+    await ctx.answerInlineQuery(
+      [
+        {
+          type: "article",
+          id: "ask_default",
+          title: `🤖 问 Gemini（${state.model}）`,
+          description: query,
+          input_message_content: {
+            message_text: placeholderHtml,
+            parse_mode: "HTML",
+          },
+          reply_markup: pendingKeyboard,
+        },
+        {
+          type: "article",
+          id: "ask_search",
+          title: `🔎 联网问 Gemini（${state.model}）`,
+          description: `使用 Google 搜索回答：${query}`,
+          input_message_content: {
+            message_text: `<b>💬 ${escapeHtml(query)}</b>\n\n🔎 Gemini 正在联网检索...`,
+            parse_mode: "HTML",
+          },
+          reply_markup: pendingKeyboard,
+        },
+      ],
+      { cache_time: 0, is_personal: true }
+    );
+  });
+
+  // 用户点选内联卡片后触发，真正调用 Gemini 并流式刷新到聊天框里
+  bot.on("chosen_inline_result", async (ctx) => {
+    const chosen = ctx.chosenInlineResult;
+    const inlineMessageId = chosen.inline_message_id;
+    const query = chosen.query.trim();
+    if (!query) return;
+
+    if (!inlineMessageId) {
+      console.warn(
+        "⚠️ 收到 chosen_inline_result 但缺少 inline_message_id：请在 @BotFather 开启 /setinlinefeedback -> 100%"
+      );
+      return;
+    }
+
+    const userId = chosen.from.id;
+    const state = store.get(userId);
+    const effectiveSystemPrompt = state.systemPrompt ?? config.defaultSystemPrompt;
+    const searchEnabled = chosen.result_id === "ask_search" ? true : state.searchEnabled;
+    const pendingKeyboard = new InlineKeyboard().text("⏳ Gemini 正在生成...", "inline_busy");
+
+    let lastEditTime = 0;
+    let lastEditedLen = 0;
+
+    try {
+      const result = await gemini.streamReply({
+        model: state.model,
+        history: [],
+        userText: query,
+        systemPrompt: effectiveSystemPrompt,
+        searchEnabled,
+        onTextDelta: async (accumulated) => {
+          const now = Date.now();
+          if (
+            now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
+            accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
+          ) {
+            return;
+          }
+          lastEditTime = now;
+          lastEditedLen = accumulated.length;
+
+          const preview = truncateText(`💬 ${query}\n\n${accumulated} ▌`, 3900);
+          await ctx.api
+            .editMessageTextInline(inlineMessageId, preview, {
+              reply_markup: pendingKeyboard,
+              link_preview_options: { is_disabled: true },
+            })
+            .catch(() => undefined);
+        },
+      });
+
+      const finalAnswer = `${result.text}${formatSourcesMarkdown(result.sources)}`;
+      const plainFinal = truncateText(`💬 ${query}\n\n${finalAnswer}`, 4050);
+      const htmlHeader = `<b>💬 ${escapeHtml(query)}</b>\n\n`;
+      const htmlAnswer = markdownToTelegramHtml(
+        truncateText(finalAnswer, Math.max(500, 3900 - query.length))
+      );
+      const htmlFinal = `${htmlHeader}${htmlAnswer}`;
+
+      try {
+        await ctx.api.editMessageTextInline(inlineMessageId, htmlFinal, {
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: [] },
+          link_preview_options: { is_disabled: true },
+        });
+      } catch {
+        await ctx.api.editMessageTextInline(inlineMessageId, plainFinal, {
+          reply_markup: { inline_keyboard: [] },
+          link_preview_options: { is_disabled: true },
+        });
+      }
+
+      store.recordUsage(userId, result.inputTokens, result.outputTokens);
+    } catch (error) {
+      const errText = `💬 ${query}\n\n${formatGeminiError(error)}`;
+      await ctx.api
+        .editMessageTextInline(inlineMessageId, truncateText(errText, 4050), {
+          reply_markup: { inline_keyboard: [] },
+        })
+        .catch(() => undefined);
+    }
+  });
+
+  // 访客模式（Telegram Bot API 10.0 Guest Mode，与 Mira Bot 一致）：
+  // 在朋友私聊或任意群聊直接发 "@机器人 问题"，机器人以自身头像引用回复，无需拉群
+  bot.on("guest_message", async (ctx) => {
+    const msg = ctx.update.guest_message;
+    const guestQueryId = msg.guest_query_id;
+    if (!guestQueryId) return;
+
+    const userId = msg.from?.id;
+    if (!userId) return;
+
+    const rawText = stripBotMention(msg.text ?? msg.caption ?? "", ctx.me.username);
+    const replied = msg.reply_to_message;
+    const quotedText = (replied?.text ?? replied?.caption ?? "").trim();
+
+    const hasOwnMedia = Boolean(
+      msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
+    );
+    const hasRepliedMedia = Boolean(
+      replied &&
+        (replied.photo ||
+          replied.voice ||
+          replied.audio ||
+          replied.document ||
+          replied.video ||
+          replied.video_note)
+    );
+
+    const state = store.get(userId);
+    const effectiveSystemPrompt = state.systemPrompt ?? config.defaultSystemPrompt;
+
+    // 先立刻占位回复，拿到 inline_message_id 后再流式刷新
+    const sent = await ctx.api.answerGuestQuery(guestQueryId, {
+      type: "article",
+      id: `guest_${msg.message_id}`,
+      title: "Gemini",
+      input_message_content: {
+        message_text: "⏳ 思考中...",
+      },
+    });
+
+    const inlineMessageId = sent.inline_message_id;
+
+    try {
+      const attachment = hasOwnMedia
+        ? await extractMediaAttachment(ctx, config, msg)
+        : hasRepliedMedia
+          ? await extractMediaAttachment(ctx, config, replied)
+          : undefined;
+
+      let promptText = rawText;
+      if (quotedText) {
+        promptText = `[引用的聊天消息：${quotedText}]\n\n${rawText || "请根据上方引用的消息回复。"}`;
+      } else if (!promptText) {
+        promptText = attachment
+          ? "请分析这张图片或文件并简洁回复。"
+          : "你好！对方刚才 @ 了你但没写具体内容，请自然简短地打个招呼。";
+      }
+
+      let lastEditTime = 0;
+      let lastEditedLen = 0;
+
+      const result = await gemini.streamReply({
+        model: state.model,
+        history: [],
+        userText: promptText,
+        attachment,
+        systemPrompt: effectiveSystemPrompt,
+        searchEnabled: state.searchEnabled,
+        onTextDelta: async (accumulated) => {
+          const now = Date.now();
+          if (
+            now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
+            accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
+          ) {
+            return;
+          }
+          lastEditTime = now;
+          lastEditedLen = accumulated.length;
+
+          const preview = truncateText(`${accumulated} ▌`, 3900);
+          await ctx.api
+            .editMessageTextInline(inlineMessageId, preview, {
+              link_preview_options: { is_disabled: true },
+            })
+            .catch(() => undefined);
+        },
+      });
+
+      const finalAnswer = `${result.text}${formatSourcesMarkdown(result.sources)}`;
+      const plainFinal = truncateText(finalAnswer, 4050);
+      const htmlFinal = markdownToTelegramHtml(truncateText(finalAnswer, 3900));
+
+      try {
+        await ctx.api.editMessageTextInline(inlineMessageId, htmlFinal, {
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+        });
+      } catch {
+        await ctx.api.editMessageTextInline(inlineMessageId, plainFinal, {
+          link_preview_options: { is_disabled: true },
+        });
+      }
+
+      store.recordUsage(userId, result.inputTokens, result.outputTokens);
+    } catch (error) {
+      const errText = truncateText(formatGeminiError(error), 4050);
+      await ctx.api.editMessageTextInline(inlineMessageId, errText).catch(() => undefined);
+    }
+  });
+
+  // 处理普通文本及多模态附件（图片/语音/音频/文档/视频）
+  bot.on("message", async (ctx) => {
+    const msg = ctx.message;
+    const chatId = ctx.chat.id;
+
+    // 群聊中只有 @机器人 或回复机器人消息时才触发，平时聊天不打扰
+    if (isGroupChat(ctx) && !isBotAddressedInGroup(ctx)) {
+      return;
+    }
+
+    // 跳过未识别的斜杠命令
+    if (msg.text?.startsWith("/")) {
+      await ctx.reply("❓ 未知命令，发送 /help 查看可用命令。");
+      return;
+    }
+
+    const hasSupportedMedia = Boolean(
+      msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
+    );
+    const rawText = isGroupChat(ctx)
+      ? stripBotMention(msg.text ?? msg.caption ?? "", ctx.me.username)
+      : (msg.text ?? msg.caption ?? "").trim();
+
+    if (!rawText && !hasSupportedMedia) {
+      if (!isGroupChat(ctx)) {
+        await ctx.reply("暂不支持这种消息类型，请发送文字、图片、语音、音频、文档或短视频。");
+      }
+      return;
+    }
+
+    await withChatLock(chatId, async () => {
+      await ctx.api.sendChatAction(chatId, "typing").catch(() => undefined);
+      const placeholder = await ctx.reply("⏳ 思考中...");
+
+      try {
+        const attachment = hasSupportedMedia
+          ? await extractMediaAttachment(ctx, config)
+          : undefined;
+
+        const promptText =
+          rawText ||
+          (msg.voice || msg.audio
+            ? "请听懂并准确回应这段语音/音频内容。"
+            : "请分析我发送的这个文件或图片，并给出清晰总结。");
+
+        const state = store.get(chatId);
+        const effectiveSystemPrompt = state.systemPrompt ?? config.defaultSystemPrompt;
+
+        let lastEditTime = 0;
+        let lastEditedLen = 0;
+
+        const result = await gemini.streamReply({
+          model: state.model,
+          history: state.history,
+          userText: promptText,
+          attachment,
+          systemPrompt: effectiveSystemPrompt,
+          searchEnabled: state.searchEnabled,
+          onTextDelta: async (accumulated) => {
+            const now = Date.now();
+            if (
+              now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
+              accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
+            ) {
+              return;
+            }
+            lastEditTime = now;
+            lastEditedLen = accumulated.length;
+
+            // 流式预览仅展示前 3800 字符纯文本，避免半截 Markdown 标签导致 HTML 报错
+            const preview =
+              accumulated.length > 3800
+                ? `${accumulated.slice(0, 3800)}...\n\n⏳ 生成中...`
+                : `${accumulated} ▌`;
+
+            await ctx.api
+              .editMessageText(chatId, placeholder.message_id, preview, {
+                link_preview_options: { is_disabled: true },
+              })
+              .catch(() => undefined);
+          },
+        });
+
+        const finalMarkdown = `${result.text}${formatSourcesMarkdown(result.sources)}`;
+        await sendFormattedReply(ctx, finalMarkdown, placeholder.message_id);
+
+        // 历史记录里仅保存紧凑的附件占位符，避免后续每轮重复携带大文件烧 Token
+        const historyUserEntry = attachment
+          ? `${attachment.label}${rawText ? ` ${rawText}` : ""}`
+          : promptText;
+
+        store.appendTurn(
+          chatId,
+          historyUserEntry,
+          result.text,
+          result.inputTokens,
+          result.outputTokens
+        );
+      } catch (error) {
+        const errText = formatGeminiError(error);
+        await ctx.api
+          .editMessageText(chatId, placeholder.message_id, errText)
+          .catch(async () => {
+            await ctx.reply(errText);
+          });
+      }
+    });
+  });
+
+  bot.catch((err) => {
+    console.error("[Bot Error]", err.error);
+  });
+
+  return bot;
+}
