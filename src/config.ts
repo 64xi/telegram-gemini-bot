@@ -30,6 +30,44 @@ export function parseAllowedUserIds(raw: string | undefined): Set<number> {
   return result;
 }
 
+export function parseAdminUserIds(
+  raw: string | undefined,
+  allowedUserIds: Set<number>
+): Set<number> {
+  if (raw && raw.trim()) {
+    return parseAllowedUserIds(raw);
+  }
+  const firstAllowed = allowedUserIds.values().next().value;
+  return firstAllowed !== undefined ? new Set([firstAllowed]) : new Set();
+}
+
+export function parseStickerSetList(raw: string | undefined, fallback: string[]): string[] {
+  if (raw === undefined) {
+    return [...fallback];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of trimmed.split(",")) {
+    let item = part.trim();
+    if (!item) continue;
+    item = item
+      .replace(/^https?:\/\/t\.me\/(?:addstickers|addemoji)\//i, "")
+      .replace(/^t\.me\/(?:addstickers|addemoji)\//i, "")
+      .replace(/[?#].*$/, "")
+      .replace(/\/+$/, "")
+      .trim();
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+  }
+  return result;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const telegramBotToken = env.TELEGRAM_BOT_TOKEN?.trim() ?? "";
   const geminiApiKey = env.GEMINI_API_KEY?.trim() ?? "";
@@ -50,16 +88,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : rawDefaultModel
     : rawDefaultModel || "gemini-flash-latest";
 
+  const allowedUserIds = parseAllowedUserIds(env.ALLOWED_USER_IDS);
+  const adminUserIds = parseAdminUserIds(env.ADMIN_USER_IDS, allowedUserIds);
+
   return {
     telegramBotToken,
     geminiApiKey,
     useVertexAi,
-    allowedUserIds: parseAllowedUserIds(env.ALLOWED_USER_IDS),
+    allowedUserIds,
+    adminUserIds,
     defaultModel,
     maxHistoryTurns: parsePositiveInt(env.MAX_HISTORY_TURNS, 12),
     maxHistoryChars: parsePositiveInt(env.MAX_HISTORY_CHARS, 36000),
     maxFileBytes: parsePositiveInt(env.MAX_FILE_BYTES, 15 * 1024 * 1024),
     defaultSearchEnabled: parseBoolean(env.DEFAULT_SEARCH_ENABLED, false),
+    defaultStickerEnabled: parseBoolean(env.DEFAULT_STICKER_ENABLED, true),
+    stickerSetNames: parseStickerSetList(env.STICKER_SET_NAMES, [
+      "ccpyyds",
+      "AnimatedEmojies",
+      "Animals",
+      "Duck",
+    ]),
+    customEmojiSetNames: parseStickerSetList(env.CUSTOM_EMOJI_SET_NAMES, ["RestrictedEmoji"]),
     defaultSystemPrompt:
       env.SYSTEM_PROMPT?.trim() ||
       "你是一个简洁、准确、乐于助人的个人 AI 助手。默认使用中文回复（除非用户使用其他语言提问）。",

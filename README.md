@@ -8,7 +8,7 @@
 - **支持 Gemini 4 全系模型**：原生接入 `@google/genai` v3，支持 `gemini-4-hydrogen` / `gemini-4-argon` / `gemini-4-neon` / `gemini-4-carbon` 及 Gemini 2.5/3 系列；同时兼容 Google AI Studio（默认）与 Vertex AI Express Mode（`GEMINI_USE_VERTEXAI=true`）。
 - **访客模式（Guest Mode，类似 Mira Bot）**：在 `@BotFather` 开启 Guest Mode 后，无需拉群，直接在与好友的私聊或任意群聊中发送 `@机器人 问题`（支持引用好友文字/图片消息），机器人自带头像引用回复并流式刷新。
 - **内联模式 & 群聊 `@` 触发**：支持任意聊天框 `@机器人 问题` 内联卡片召唤（含单次强制联网搜索选项），以及拉入群聊后仅在 `@机器人` 或回复机器人时触发。
-- **严格白名单保护**：仅 `ALLOWED_USER_IDS` 中的用户可调用 Gemini API（支持多人英文逗号分隔），内置 `/id` 方便快速查询 Telegram User ID。
+- **严格白名单与管理员权限**：仅 `ALLOWED_USER_IDS` 中的用户可调用 Gemini API（支持多人英文逗号分隔），内置 `/id` 方便快速查询 Telegram User ID；支持 `ADMIN_USER_IDS`（未配置时默认首位白名单用户），仅管理员可通过 `/system` 统一控制全局与指定用户的系统提示词。
 - **多轮记忆与防膨胀裁剪**：按聊天持久化到 `data/chats/*.json`（原子写入，重启不丢失），支持 `/reset` 清空与轮数/字符上限自动裁剪。
 - **流式打字机回复 & 503 自动重试**：实时刷新回答内容，支持 Markdown 转 Telegram HTML、超长消息自动分段，以及遇到 Google `503` 高负载时自动退避重试。
 - **全多模态支持**：支持图片、语音条、音频、PDF、代码/文本文件与短视频理解。
@@ -77,6 +77,9 @@ sudo systemctl enable --now telegram-gemini-bot
 1. 打开 `@BotFather` → 点击左下角 **`Open`** 打开 BotFather 小程序。
 2. 选择你的机器人 → **Settings** → 开启 **`Guest Mode`**。
 3. 在你和朋友的私聊窗口直接发送 `@你的机器人 问题`（或引用朋友发的消息/图片再 `@你的机器人`），机器人即可带着自己的头像直接引用回复。
+4. **访客模式原生表情包玩法**：
+   - **直出官方动态贴纸**：发送 `@机器人 /st 开心`、`@机器人 发个无语表情包` 或直接 `@机器人 😂`（1~2 个纯 Emoji），机器人会跳过文字占位直接发出一张 Telegram 官方/公开贴纸包中的贴纸。
+   - **文字内嵌动态表情（`<tg-emoji>`）**：启动时自动索引 `CUSTOM_EMOJI_SET_NAMES`（默认 `RestrictedEmoji`），若 Bot 创建者开通了 Telegram Premium，文字回复中的匹配 Emoji 会自动升级为 Telegram 动态表情；未开通或受限时自动安全降级为普通 Emoji。
 
 ---
 
@@ -88,9 +91,20 @@ sudo systemctl enable --now telegram-gemini-bot
 | `/reset` | 清空当前多轮对话记忆 |
 | `/model` | 弹出按钮一键切换 Gemini 模型，或 `/model 模型ID` 手动指定 |
 | `/search` | 开关 Google 联网搜索（`/search on` / `/search off`） |
-| `/system` | 查看或自定义系统提示词（`/system reset` 恢复默认） |
+| `/sticker` | 开关表情包与动态表情（`/sticker on` / `off` / `status`） |
+| `/system` | **仅管理员**：管理全局及指定用户/群聊系统提示词（支持 `global`、`user <ID>`、`list`、`reset`、`resetall`） |
 | `/usage` | 查看累计 Token 消耗、请求次数与当前记忆轮数 |
-| `/id` | 查看自己的 Telegram User ID 与授权状态 |
+| `/id` | 查看自己的 Telegram User ID 与授权/管理员状态 |
+
+### 管理员系统提示词管理（`/system`）
+
+仅管理员（`ADMIN_USER_IDS`，留空时默认取 `ALLOWED_USER_IDS` 的第一位用户）可执行 `/system` 命令，支持实时修改并持久化到 `data/global.json` 与各会话配置（无需重启）：
+
+- **查看状态**：`/system`（查看全局与当前生效提示词）、`/system list`（查看全局与所有专属覆盖及白名单用户）
+- **全局控制**：`/system global <提示词>` 设置全局提示词（对所有未单独设置专属提示词的用户和会话生效），`/system global reset` 恢复为 `.env` 中的 `SYSTEM_PROMPT`
+- **精准控制单人/群聊**：`/system user <UserID或群ID> <提示词>` 为指定用户或群聊设置专属提示词，`/system user <ID>` 查看，`/system user <ID> reset` 清除专属并恢复跟随全局
+- **统一重置**：`/system resetall` 清空所有专属提示词，让全体用户统一跟随全局设置
+- **优先级**：群聊专属 > 用户专属 > 动态全局（`/system global`） > `.env` 的 `SYSTEM_PROMPT`
 
 ## 省额度小贴士
 

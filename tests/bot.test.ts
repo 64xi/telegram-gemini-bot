@@ -3,13 +3,24 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBot } from "../src/bot.js";
-import { loadConfig, parseAllowedUserIds } from "../src/config.js";
+import {
+  loadConfig,
+  parseAdminUserIds,
+  parseAllowedUserIds,
+  parseStickerSetList,
+} from "../src/config.js";
 import {
   formatSourcesMarkdown,
   markdownToTelegramHtml,
   splitTextChunks,
 } from "../src/formatting.js";
 import { formatGeminiError, type GeminiClientLike, type StreamReplyInput } from "../src/gemini.js";
+import {
+  StickerCatalog,
+  extractReplyDirectives,
+  parseGuestStickerIntent,
+  stripPendingControlTags,
+} from "../src/stickers.js";
 import { ChatStore, trimHistory } from "../src/storage.js";
 import type { AppConfig, GeminiReplyResult } from "../src/types.js";
 
@@ -32,6 +43,29 @@ describe("config & formatting utilities", () => {
   it("parses comma-separated allowlist user IDs safely", () => {
     const ids = parseAllowedUserIds("12345, 67890, invalid, -1, 0, 999");
     expect(Array.from(ids)).toEqual([12345, 67890, 999]);
+  });
+
+  it("defaults ADMIN_USER_IDS to the first allowed user when unset and honors explicit ADMIN_USER_IDS", () => {
+    const allowed = parseAllowedUserIds("111, 222, 333");
+    expect(Array.from(parseAdminUserIds(undefined, allowed))).toEqual([111]);
+    expect(Array.from(parseAdminUserIds("  ", allowed))).toEqual([111]);
+    expect(Array.from(parseAdminUserIds("222, 333", allowed))).toEqual([222, 333]);
+    expect(Array.from(parseAdminUserIds(undefined, new Set()))).toEqual([]);
+
+    const cfgDefaultAdmin = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      GEMINI_API_KEY: "AQ.test",
+      ALLOWED_USER_IDS: "111,222",
+    });
+    expect(Array.from(cfgDefaultAdmin.adminUserIds)).toEqual([111]);
+
+    const cfgExplicitAdmin = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      GEMINI_API_KEY: "AQ.test",
+      ALLOWED_USER_IDS: "111,222",
+      ADMIN_USER_IDS: "222,999",
+    });
+    expect(Array.from(cfgExplicitAdmin.adminUserIds)).toEqual([222, 999]);
   });
 
   it("uses Google AI Studio by default for AQ. keys and switches to Vertex AI when explicitly enabled", () => {
@@ -140,21 +174,92 @@ describe("ChatStore & history trimming", () => {
     );
     expect(history.map((m) => m.text)).toEqual(["short-q", "short-a"]);
   });
+
+  it("persists global system prompt and resolves priority chat > user > global > default", () => {
+    const dataDir = createTempDir();
+    const storeOptions = {
+      dataDir,
+      defaultModel: "gemini-flash-latest",
+      defaultSearchEnabled: false,
+      maxHistoryTurns: 10,
+      maxHistoryChars: 20000,
+    };
+    const store = new ChatStore(storeOptions);
+
+    expect(store.resolveSystemPrompt(222, "env默认", 222)).toEqual({
+      prompt: "env默认",
+      source: "default",
+    });
+
+    store.setGlobalSystemPrompt("全局人设");
+    // 重新实例化验证持久化到 global.json
+    const reloadedStore = new ChatStore(storeOptions);
+    expect(reloadedStore.getGlobalSystemPrompt()).toBe("全局人设");
+    expect(reloadedStore.resolveSystemPrompt(222, "env默认", 222)).toEqual({
+      prompt: "全局人设",
+      source: "global",
+    });
+
+    reloadedStore.setSystemPrompt(222, "用户222专属");
+    expect(reloadedStore.resolveSystemPrompt(222, "env默认", 222)).toEqual({
+      prompt: "用户222专属",
+      source: "user",
+    });
+    // 群聊无专属时回落到发言用户的专属设置
+    expect(reloadedStore.resolveSystemPrompt(-1001, "env默认", 222)).toEqual({
+      prompt: "用户222专属",
+      source: "user",
+    });
+    // 群聊有专属时优先使用群聊专属
+    reloadedStore.setSystemPrompt(-1001, "群聊专属");
+    expect(reloadedStore.resolveSystemPrompt(-1001, "env默认", 222)).toEqual({
+      prompt: "群聊专属",
+      source: "chat",
+    });
+
+    expect(reloadedStore.listCustomSystemPrompts().map((e) => e.chatId)).toEqual([222, -1001]);
+    expect(reloadedStore.clearAllCustomSystemPrompts()).toBe(2);
+    expect(reloadedStore.listCustomSystemPrompts()).toEqual([]);
+    expect(reloadedStore.resolveSystemPrompt(-1001, "env默认", 222)).toEqual({
+      prompt: "全局人设",
+      source: "global",
+    });
+
+    reloadedStore.setGlobalSystemPrompt(null);
+    expect(reloadedStore.resolveSystemPrompt(222, "env默认", 222)).toEqual({
+      prompt: "env默认",
+      source: "default",
+    });
+  });
 });
 
 describe("Telegram bot integration", () => {
-  function setupTestBot(allowedUserIds: number[], geminiOverride?: Partial<GeminiClientLike>) {
+  function setupTestBot(
+    allowedUserIds: number[],
+    options?: {
+      adminUserIds?: number[];
+      geminiOverride?: Partial<GeminiClientLike>;
+      stickers?: StickerCatalog;
+      onApiCall?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
+    }
+  ) {
     const dataDir = createTempDir();
+    const adminIds =
+      options?.adminUserIds ?? (allowedUserIds.length > 0 ? [allowedUserIds[0]] : []);
     const config: AppConfig = {
       telegramBotToken: "123456:TEST_TOKEN",
       geminiApiKey: "test-key",
       useVertexAi: false,
       allowedUserIds: new Set(allowedUserIds),
+      adminUserIds: new Set(adminIds),
       defaultModel: "gemini-flash-latest",
       maxHistoryTurns: 10,
       maxHistoryChars: 20000,
       maxFileBytes: 10 * 1024 * 1024,
       defaultSearchEnabled: false,
+      defaultStickerEnabled: true,
+      stickerSetNames: ["AnimatedEmojies"],
+      customEmojiSetNames: ["RestrictedEmoji"],
       defaultSystemPrompt: "默认提示词",
       dataDir,
     };
@@ -163,6 +268,7 @@ describe("Telegram bot integration", () => {
       dataDir,
       defaultModel: config.defaultModel,
       defaultSearchEnabled: config.defaultSearchEnabled,
+      defaultStickerEnabled: config.defaultStickerEnabled,
       maxHistoryTurns: config.maxHistoryTurns,
       maxHistoryChars: config.maxHistoryChars,
     });
@@ -182,10 +288,10 @@ describe("Telegram bot integration", () => {
         };
       }),
       listAvailableModels: vi.fn(async () => ["gemini-flash-latest", "gemini-2.5-pro"]),
-      ...geminiOverride,
+      ...options?.geminiOverride,
     };
 
-    const bot = createBot({ config, store, gemini });
+    const bot = createBot({ config, store, gemini, stickers: options?.stickers });
     bot.botInfo = {
       id: 999999,
       is_bot: true,
@@ -202,15 +308,22 @@ describe("Telegram bot integration", () => {
     let nextMessageId = 100;
 
     bot.api.config.use(async (_prev, method, payload) => {
-      apiCalls.push({ method, payload: payload as Record<string, unknown> });
-      if (method === "sendMessage") {
+      const typedPayload = payload as Record<string, unknown>;
+      apiCalls.push({ method, payload: typedPayload });
+      if (options?.onApiCall) {
+        const customResult = await options.onApiCall(method, typedPayload);
+        if (customResult !== undefined) {
+          return customResult as never;
+        }
+      }
+      if (method === "sendMessage" || method === "sendSticker") {
         return {
           ok: true,
           result: {
             message_id: nextMessageId++,
             date: Math.floor(Date.now() / 1000),
-            chat: { id: (payload as { chat_id: number }).chat_id, type: "private" },
-            text: (payload as { text: string }).text,
+            chat: { id: (typedPayload as { chat_id: number }).chat_id, type: "private" },
+            text: (typedPayload as { text?: string }).text,
           },
         } as never;
       }
@@ -402,5 +515,505 @@ describe("Telegram bot integration", () => {
     );
     expect(guestEdit).toBeDefined();
     expect(store.get(111).usage.requestCount).toBe(1);
+  });
+
+  it("supports Guest Mode direct sticker replies without calling Gemini", async () => {
+    const stickers = new StickerCatalog();
+    await stickers.loadSets(
+      {
+        getStickerSet: async (name) => ({
+          name,
+          sticker_type: "regular",
+          stickers: [
+            { file_id: "sticker_laugh_1", emoji: "😂" },
+            { file_id: "sticker_thumb_1", emoji: "👍" },
+          ],
+        }),
+      },
+      ["AnimatedEmojies"],
+      []
+    );
+
+    const { bot, streamCalls, apiCalls } = setupTestBot([111], { stickers });
+
+    await bot.handleUpdate({
+      update_id: 30,
+      guest_message: {
+        message_id: 30,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_st_1",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 发个笑死表情包",
+      },
+    });
+
+    await bot.handleUpdate({
+      update_id: 31,
+      guest_message: {
+        message_id: 31,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_st_2",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot /st 赞",
+      },
+    });
+
+    expect(streamCalls).toHaveLength(0);
+    const st1 = apiCalls.find(
+      (c) => c.method === "answerGuestQuery" && c.payload.guest_query_id === "gq_st_1"
+    );
+    const st2 = apiCalls.find(
+      (c) => c.method === "answerGuestQuery" && c.payload.guest_query_id === "gq_st_2"
+    );
+    expect(st1?.payload.result).toMatchObject({
+      type: "sticker",
+      sticker_file_id: "sticker_laugh_1",
+    });
+    expect(st2?.payload.result).toMatchObject({
+      type: "sticker",
+      sticker_file_id: "sticker_thumb_1",
+    });
+  });
+
+  it("enhances Guest Mode text with <tg-emoji> and falls back cleanly if Telegram rejects custom emoji", async () => {
+    const stickers = new StickerCatalog();
+    await stickers.loadSets(
+      {
+        getStickerSet: async (name) => ({
+          name,
+          sticker_type: "custom_emoji",
+          stickers: [{ file_id: "ce_file_1", emoji: "😂", custom_emoji_id: "999888777" }],
+        }),
+      },
+      [],
+      ["RestrictedEmoji"]
+    );
+
+    const { bot, apiCalls } = setupTestBot([111], {
+      stickers,
+      geminiOverride: {
+        streamReply: vi.fn(async () => ({
+          text: "哈哈 😂 这确实很棒",
+          sources: [],
+          inputTokens: 10,
+          outputTokens: 12,
+        })),
+      },
+      onApiCall: (method, payload) => {
+        if (method === "editMessageText" && String(payload.text).includes("<tg-emoji")) {
+          return {
+            ok: false,
+            error_code: 400,
+            description: "Bad Request: CUSTOM_EMOJI_INVALID",
+          };
+        }
+        return undefined;
+      },
+    });
+
+    await bot.handleUpdate({
+      update_id: 40,
+      guest_message: {
+        message_id: 40,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_ce_1",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 讲个笑话",
+      },
+    });
+
+    const edits = apiCalls.filter(
+      (c) => c.method === "editMessageText" && c.payload.inline_message_id === "guest_inline_msg_1"
+    );
+    expect(edits.some((c) => String(c.payload.text).includes('<tg-emoji emoji-id="999888777">😂'))).toBe(
+      true
+    );
+    const fallbackEdit = edits.find(
+      (c) =>
+        c.payload.parse_mode === "HTML" &&
+        !String(c.payload.text).includes("<tg-emoji") &&
+        String(c.payload.text).includes("哈哈 😂 这确实很棒")
+    );
+    expect(fallbackEdit).toBeDefined();
+  });
+
+  it("handles private chat sticker/reaction directives, incoming user stickers, and /sticker off", async () => {
+    const stickers = new StickerCatalog();
+    await stickers.loadSets(
+      {
+        getStickerSet: async (name) => ({
+          name,
+          sticker_type: "regular",
+          stickers: [{ file_id: "st_laugh_99", emoji: "😂" }],
+        }),
+      },
+      ["AnimatedEmojies"],
+      []
+    );
+
+    const { bot, store, streamCalls, apiCalls } = setupTestBot([111], {
+      stickers,
+      geminiOverride: {
+        streamReply: vi.fn(async (input) => {
+          streamCalls.push(input);
+          await input.onTextDelta?.("太逗了 [[sticker:😂");
+          return {
+            text: "太逗了！\n[[sticker:😂]] [[react:👍]]",
+            sources: [],
+            inputTokens: 15,
+            outputTokens: 10,
+          };
+        }),
+      },
+    });
+
+    // 1. 普通私聊：解析贴纸+表态，并确保预览和历史都不带控制标签
+    await bot.handleUpdate(makeTextUpdate(50, 111, "讲个冷笑话"));
+    expect(apiCalls.some((c) => c.method === "sendSticker" && c.payload.sticker === "st_laugh_99")).toBe(
+      true
+    );
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "setMessageReaction" &&
+          c.payload.message_id === 50 &&
+          JSON.stringify(c.payload.reaction).includes("👍")
+      )
+    ).toBe(true);
+    const previews = apiCalls.filter(
+      (c) => c.method === "editMessageText" && String(c.payload.text).includes("▌")
+    );
+    expect(previews.every((p) => !String(p.payload.text).includes("[["))).toBe(true);
+    expect(store.get(111).history[1].text).toBe("太逗了！");
+
+    // 2. 用户直接发来一张贴纸
+    await bot.handleUpdate({
+      update_id: 51,
+      message: {
+        message_id: 51,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 111, type: "private", first_name: "User" },
+        from: { id: 111, is_bot: false, first_name: "User" },
+        sticker: {
+          file_id: "user_st_1",
+          file_unique_id: "uniq_1",
+          type: "regular",
+          width: 512,
+          height: 512,
+          is_animated: true,
+          is_video: false,
+          emoji: "🦆",
+          set_name: "Duck",
+        },
+      },
+    });
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[1].userText).toContain("🦆");
+    expect(streamCalls[1].userText).toContain("Duck");
+
+    // 3. /sticker off 关闭后不再发送贴纸与表态
+    const stickerCountBefore = apiCalls.filter((c) => c.method === "sendSticker").length;
+    await bot.handleUpdate(makeTextUpdate(52, 111, "/sticker off"));
+    expect(store.get(111).stickerEnabled).toBe(false);
+    await bot.handleUpdate(makeTextUpdate(53, 111, "再来一个"));
+    expect(apiCalls.filter((c) => c.method === "sendSticker").length).toBe(stickerCountBefore);
+  });
+
+  it("matches synonym emojis in higher-priority sticker set for Guest Mode phrases and falls back on sticker API error", async () => {
+    const stickers = new StickerCatalog();
+    await stickers.loadSets(
+      {
+        getStickerSet: async (name) => {
+          if (name === "ccpyyds") {
+            return {
+              name,
+              sticker_type: "regular",
+              stickers: [{ file_id: "ccp_cat_scared", emoji: "🙀" }],
+            };
+          }
+          return {
+            name,
+            sticker_type: "regular",
+            stickers: [{ file_id: "official_scared", emoji: "😱" }],
+          };
+        },
+      },
+      ["ccpyyds", "AnimatedEmojies"],
+      []
+    );
+
+    const { bot, streamCalls, apiCalls } = setupTestBot([111], { stickers });
+    await bot.handleUpdate({
+      update_id: 60,
+      guest_message: {
+        message_id: 60,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_scared_1",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 发个害怕的表情",
+      },
+    });
+
+    expect(streamCalls).toHaveLength(0);
+    const scaredCall = apiCalls.find(
+      (c) => c.method === "answerGuestQuery" && c.payload.guest_query_id === "gq_scared_1"
+    );
+    expect(scaredCall?.payload.result).toMatchObject({
+      type: "sticker",
+      sticker_file_id: "ccp_cat_scared",
+    });
+
+    // 若 answerGuestQuery(sticker) 失败，自动回退为正常文字回复
+    const fallbackSetup = setupTestBot([111], {
+      stickers,
+      onApiCall: (method, payload) => {
+        const res = payload.result as { type?: string } | undefined;
+        if (method === "answerGuestQuery" && res?.type === "sticker") {
+          return {
+            ok: false,
+            error_code: 400,
+            description: "Bad Request: STICKER_DOCUMENT_INVALID",
+          };
+        }
+        return undefined;
+      },
+    });
+    await fallbackSetup.bot.handleUpdate({
+      update_id: 61,
+      guest_message: {
+        message_id: 61,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_scared_fallback",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 发个害怕的表情",
+      },
+    });
+
+    expect(fallbackSetup.streamCalls).toHaveLength(1);
+    expect(
+      fallbackSetup.apiCalls.some(
+        (c) =>
+          c.method === "answerGuestQuery" &&
+          c.payload.guest_query_id === "gq_scared_fallback" &&
+          (c.payload.result as { type?: string }).type === "article"
+      )
+    ).toBe(true);
+  });
+
+  it("restricts /system to admins and lets admin manage global and per-user system prompts", async () => {
+    const { bot, store, streamCalls, apiCalls } = setupTestBot([111, 222, 333], {
+      adminUserIds: [111],
+    });
+
+    // 1. 普通白名单用户 222 无法使用 /system（包括查看、全局、指定用户）
+    await bot.handleUpdate(makeTextUpdate(100, 222, "/system"));
+    await bot.handleUpdate(makeTextUpdate(101, 222, "/system global 越权修改"));
+    await bot.handleUpdate(makeTextUpdate(102, 222, "/system user 333 越权修改"));
+    expect(store.getGlobalSystemPrompt()).toBeNull();
+    expect(store.get(333).systemPrompt).toBeNull();
+    expect(
+      apiCalls.filter(
+        (c) => c.method === "sendMessage" && String(c.payload.text).includes("仅管理员可使用 /system")
+      ).length
+    ).toBe(3);
+
+    // /id 显示管理员与普通用户标识；/help 对普通用户隐藏 /system
+    await bot.handleUpdate(makeTextUpdate(103, 111, "/id"));
+    await bot.handleUpdate(makeTextUpdate(104, 222, "/id"));
+    await bot.handleUpdate(makeTextUpdate(105, 222, "/help"));
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "sendMessage" &&
+          c.payload.chat_id === 111 &&
+          String(c.payload.text).includes("管理员")
+      )
+    ).toBe(true);
+    const nonAdminHelp = apiCalls.find(
+      (c) =>
+        c.method === "sendMessage" &&
+        c.payload.chat_id === 222 &&
+        String(c.payload.text).includes("常用命令")
+    );
+    expect(String(nonAdminHelp?.payload.text)).not.toContain("/system");
+
+    // 2. 管理员 111 设置多行全局 system，所有用户（私聊/群聊/内联/访客模式）均立即生效
+    await bot.handleUpdate(makeTextUpdate(106, 111, "/system global 第一行全局规则\n第二行全局规则"));
+    expect(store.getGlobalSystemPrompt()).toBe("第一行全局规则\n第二行全局规则");
+
+    await bot.handleUpdate(makeTextUpdate(107, 222, "你好"));
+    expect(streamCalls[0].systemPrompt).toContain("第一行全局规则\n第二行全局规则");
+
+    // 3. 管理员 111 为用户 222 设置专属 system，用户 222 在私聊、访客模式、内联和无专属群聊中均生效，而 333 仍使用全局
+    await bot.handleUpdate(makeTextUpdate(108, 111, "/system user 222 你是用户222的专属助手"));
+    expect(store.get(222).systemPrompt).toBe("你是用户222的专属助手");
+
+    await bot.handleUpdate(makeTextUpdate(109, 222, "测试私聊专属"));
+    expect(streamCalls[1].systemPrompt).toContain("你是用户222的专属助手");
+
+    await bot.handleUpdate({
+      update_id: 110,
+      guest_message: {
+        message_id: 110,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_sys_222",
+        chat: { id: 888, type: "private", first_name: "Friend" },
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        text: "@gemini_test_bot 访客模式测试",
+      },
+    });
+    expect(streamCalls[2].systemPrompt).toContain("你是用户222的专属助手");
+
+    await bot.handleUpdate({
+      update_id: 111,
+      chosen_inline_result: {
+        result_id: "ask_default",
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        inline_message_id: "inline_sys_222",
+        query: "内联模式测试",
+      },
+    });
+    expect(streamCalls[3].systemPrompt).toContain("你是用户222的专属助手");
+
+    await bot.handleUpdate(makeTextUpdate(112, 333, "测试用户333跟随全局"));
+    expect(streamCalls[4].systemPrompt).toContain("第一行全局规则\n第二行全局规则");
+
+    // 4. 管理员设置群聊 -1001 专属后，群内优先使用群聊专属；/system list 能完整展示
+    await bot.handleUpdate(makeTextUpdate(113, 111, "/system user -1001 群聊专属人设"));
+    await bot.handleUpdate({
+      update_id: 114,
+      message: {
+        message_id: 114,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: -1001, type: "supergroup", title: "Team" },
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        text: "@gemini_test_bot 群里你好",
+      },
+    });
+    expect(streamCalls[5].systemPrompt).toContain("群聊专属人设");
+
+    await bot.handleUpdate(makeTextUpdate(115, 111, "/system list"));
+    const listReply = apiCalls
+      .filter((c) => c.method === "sendMessage" && c.payload.chat_id === 111)
+      .at(-1);
+    expect(String(listReply?.payload.text)).toContain("222");
+    expect(String(listReply?.payload.text)).toContain("-1001");
+    expect(String(listReply?.payload.text)).toContain("333");
+
+    // 5. 清除用户 222 专属 -> 恢复全局；resetall 清空剩余专属；global reset 恢复 .env 默认
+    await bot.handleUpdate(makeTextUpdate(116, 111, "/system user 222 reset"));
+    expect(store.get(222).systemPrompt).toBeNull();
+    await bot.handleUpdate(makeTextUpdate(117, 222, "清除后测试"));
+    expect(streamCalls[6].systemPrompt).toContain("第一行全局规则\n第二行全局规则");
+
+    await bot.handleUpdate(makeTextUpdate(118, 111, "/system resetall"));
+    expect(store.listCustomSystemPrompts()).toEqual([]);
+
+    await bot.handleUpdate(makeTextUpdate(119, 111, "/system global reset"));
+    expect(store.getGlobalSystemPrompt()).toBeNull();
+    await bot.handleUpdate(makeTextUpdate(120, 222, "全部重置后测试"));
+    expect(streamCalls[7].systemPrompt).toContain("默认提示词");
+  });
+});
+
+describe("StickerCatalog & intent utilities", () => {
+  it("parses sticker set lists from names or t.me URLs", () => {
+    expect(parseStickerSetList(undefined, ["AnimatedEmojies"])).toEqual(["AnimatedEmojies"]);
+    expect(parseStickerSetList("  ", ["AnimatedEmojies"])).toEqual([]);
+    expect(
+      parseStickerSetList(
+        "https://t.me/addstickers/AnimatedEmojies, t.me/addemoji/RestrictedEmoji/, Animals, Animals",
+        []
+      )
+    ).toEqual(["AnimatedEmojies", "RestrictedEmoji", "Animals"]);
+  });
+
+  it("detects Guest Mode sticker intent without hijacking normal questions", () => {
+    expect(parseGuestStickerIntent("/st 无语")).toEqual({ query: "无语" });
+    expect(parseGuestStickerIntent("/sticker 😂")).toEqual({ query: "😂" });
+    expect(parseGuestStickerIntent("😂")).toEqual({ query: "😂" });
+    expect(parseGuestStickerIntent("发个搞笑表情包")).toEqual({ query: "搞笑" });
+    expect(parseGuestStickerIntent("发个害怕的表情")).toEqual({ query: "害怕" });
+    expect(parseGuestStickerIntent("来个无语表情吧")).toEqual({ query: "无语" });
+    expect(parseGuestStickerIntent("给我整一个开心的表情")).toEqual({ query: "开心" });
+    expect(parseGuestStickerIntent("Telegram 表情包怎么制作？")).toBeNull();
+    expect(parseGuestStickerIntent("这个贴纸是什么梗")).toBeNull();
+    expect(parseGuestStickerIntent("这个表情是什么意思")).toBeNull();
+    expect(parseGuestStickerIntent("帮我解释一下这个表情")).toBeNull();
+  });
+
+  it("strips pending control tags and extracts directives cleanly", () => {
+    expect(stripPendingControlTags("你好呀 [[sticker:😂")).toBe("你好呀");
+    expect(stripPendingControlTags("你好呀 [[sticker:😂]]")).toBe("你好呀");
+    expect(extractReplyDirectives("太棒了！\n[[sticker:🎉]] [[react:❤️]]")).toEqual({
+      cleanText: "太棒了！",
+      stickerEmoji: "🎉",
+      reactEmoji: "❤️",
+    });
+  });
+
+  it("enhances HTML with <tg-emoji> without touching code blocks or HTML attributes", async () => {
+    const catalog = new StickerCatalog();
+    await catalog.loadSets(
+      {
+        getStickerSet: async (name) => ({
+          name,
+          sticker_type: "custom_emoji",
+          stickers: [{ file_id: "f1", emoji: "😂", custom_emoji_id: "123456" }],
+        }),
+      },
+      [],
+      ["RestrictedEmoji"]
+    );
+
+    const html = '<b>哈哈 😂</b> <code>const e = "😂";</code> <pre>😂</pre>';
+    const enhanced = catalog.enhanceHtmlWithCustomEmojis(html);
+    expect(enhanced).toBe(
+      '<b>哈哈 <tg-emoji emoji-id="123456">😂</tg-emoji></b> <code>const e = "😂";</code> <pre>😂</pre>'
+    );
+  });
+
+  it("includes ccpyyds first by default and prioritizes earlier sticker sets", async () => {
+    const cfg = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      GEMINI_API_KEY: "AQ.test",
+    });
+    expect(cfg.stickerSetNames[0]).toBe("ccpyyds");
+
+    const catalog = new StickerCatalog();
+    await catalog.loadSets(
+      {
+        getStickerSet: async (name) => {
+          if (name === "ccpyyds") {
+            return {
+              name,
+              sticker_type: "regular",
+              stickers: [{ file_id: "ccp_laugh", emoji: "😂" }],
+            };
+          }
+          return {
+            name,
+            sticker_type: "regular",
+            stickers: [
+              { file_id: "official_laugh", emoji: "😂" },
+              { file_id: "official_party", emoji: "🎉" },
+            ],
+          };
+        },
+      },
+      ["ccpyyds", "AnimatedEmojies"],
+      []
+    );
+
+    for (let i = 0; i < 10; i += 1) {
+      expect(catalog.pickStickerByEmoji("😂")).toBe("ccp_laugh");
+      expect(catalog.resolveStickerForQuery("")).toBe("ccp_laugh");
+    }
+    expect(catalog.pickStickerByEmoji("🎉")).toBe("official_party");
   });
 });

@@ -6,7 +6,13 @@ import {
   splitTextChunks,
 } from "./formatting.js";
 import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
-import type { ChatStore } from "./storage.js";
+import {
+  StickerCatalog,
+  extractReplyDirectives,
+  parseGuestStickerIntent,
+  stripPendingControlTags,
+} from "./stickers.js";
+import type { ChatStore, SystemPromptSource } from "./storage.js";
 import type { AppConfig, MediaAttachment } from "./types.js";
 
 const STREAM_EDIT_INTERVAL_MS = 900;
@@ -16,6 +22,7 @@ export interface BotDependencies {
   config: AppConfig;
   store: ChatStore;
   gemini: GeminiClientLike;
+  stickers?: StickerCatalog;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -87,13 +94,88 @@ function truncateText(text: string, maxLength: number): string {
 
 function isUserAllowed(config: AppConfig, userId: number | undefined): boolean {
   if (!userId) return false;
-  if (config.allowedUserIds.size === 0) return false;
-  return config.allowedUserIds.has(userId);
+  return config.allowedUserIds.has(userId) || config.adminUserIds.has(userId);
+}
+
+function isUserAdmin(config: AppConfig, userId: number | undefined): boolean {
+  if (!userId) return false;
+  return config.adminUserIds.has(userId);
+}
+
+function formatSystemPromptSource(source: SystemPromptSource): string {
+  switch (source) {
+    case "chat":
+      return "当前会话专属";
+    case "user":
+      return "用户专属";
+    case "global":
+      return "全局动态设置";
+    case "default":
+      return ".env 默认配置";
+  }
+}
+
+function buildHtmlVariants(
+  markdownText: string,
+  stickers: StickerCatalog,
+  stickerEnabled: boolean
+): { primaryHtml: string; fallbackHtml: string } {
+  const fallbackHtml = markdownToTelegramHtml(markdownText);
+  const primaryHtml = stickerEnabled
+    ? stickers.enhanceHtmlWithCustomEmojis(fallbackHtml)
+    : fallbackHtml;
+  return { primaryHtml, fallbackHtml };
+}
+
+async function editInlineWithHtmlFallback(
+  ctx: Context,
+  inlineMessageId: string,
+  primaryHtml: string,
+  fallbackHtml: string,
+  plainText: string,
+  replyMarkup?: { inline_keyboard: [] }
+): Promise<void> {
+  const baseOptions = {
+    link_preview_options: { is_disabled: true },
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  };
+
+  try {
+    await ctx.api.editMessageTextInline(inlineMessageId, primaryHtml, {
+      ...baseOptions,
+      parse_mode: "HTML",
+    });
+    return;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("message is not modified")) {
+      return;
+    }
+  }
+
+  if (primaryHtml !== fallbackHtml) {
+    try {
+      await ctx.api.editMessageTextInline(inlineMessageId, fallbackHtml, {
+        ...baseOptions,
+        parse_mode: "HTML",
+      });
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("message is not modified")) {
+        return;
+      }
+    }
+  }
+
+  await ctx.api.editMessageTextInline(inlineMessageId, plainText, baseOptions);
 }
 
 async function sendFormattedReply(
   ctx: Context,
   markdownText: string,
+  stickers: StickerCatalog,
+  stickerEnabled: boolean,
   placeholderMessageId?: number
 ): Promise<void> {
   const chunks = splitTextChunks(markdownText);
@@ -102,38 +184,56 @@ async function sendFormattedReply(
 
   for (let i = 0; i < chunks.length; i += 1) {
     const chunk = chunks[i];
-    const html = markdownToTelegramHtml(chunk);
+    const { primaryHtml, fallbackHtml } = buildHtmlVariants(chunk, stickers, stickerEnabled);
 
     if (i === 0 && placeholderMessageId) {
+      let edited = false;
+      const htmlCandidates = primaryHtml !== fallbackHtml ? [primaryHtml, fallbackHtml] : [fallbackHtml];
+      for (const htmlCandidate of htmlCandidates) {
+        try {
+          await ctx.api.editMessageText(chatId, placeholderMessageId, htmlCandidate, {
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+          });
+          edited = true;
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("message is not modified")) {
+            edited = true;
+            break;
+          }
+        }
+      }
+      if (edited) continue;
+
       try {
-        await ctx.api.editMessageText(chatId, placeholderMessageId, html, {
-          parse_mode: "HTML",
+        await ctx.api.editMessageText(chatId, placeholderMessageId, chunk, {
           link_preview_options: { is_disabled: true },
         });
         continue;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("message is not modified")) {
-          continue;
-        }
-        // HTML 解析异常时降级为纯文本编辑
-        try {
-          await ctx.api.editMessageText(chatId, placeholderMessageId, chunk, {
-            link_preview_options: { is_disabled: true },
-          });
-          continue;
-        } catch {
-          // 如果原消息已被删除或无法编辑，退回发送新消息
-        }
+      } catch {
+        // 如果原消息已被删除或无法编辑，退回发送新消息
       }
     }
 
     try {
-      await ctx.reply(html, {
+      await ctx.reply(primaryHtml, {
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
       });
     } catch {
+      if (primaryHtml !== fallbackHtml) {
+        try {
+          await ctx.reply(fallbackHtml, {
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        } catch {
+          // 继续降级为纯文本
+        }
+      }
       await ctx.reply(chunk, {
         link_preview_options: { is_disabled: true },
       });
@@ -271,7 +371,12 @@ async function extractMediaAttachment(
   return undefined;
 }
 
-export function createBot({ config, store, gemini }: BotDependencies): Bot {
+export function createBot({
+  config,
+  store,
+  gemini,
+  stickers = new StickerCatalog(),
+}: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
   // 每个 chat 串行处理请求，防止并发消息打乱多轮上下文顺序
@@ -296,10 +401,12 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
     const userId = ctx.from?.id;
     const chatId = ctx.chat?.id;
     const allowed = isUserAllowed(config, userId);
+    const admin = isUserAdmin(config, userId);
     await ctx.reply(
       `🆔 你的 Telegram User ID：<code>${userId ?? "未知"}</code>\n` +
         `💬 当前 Chat ID：<code>${chatId ?? "未知"}</code>\n` +
-        `🔐 白名单状态：${allowed ? "✅ 已授权" : "⛔ 未授权（请将上方 User ID 加入 .env 的 ALLOWED_USER_IDS 并重启）"}`,
+        `🔐 白名单状态：${allowed ? "✅ 已授权" : "⛔ 未授权（请将上方 User ID 加入 .env 的 ALLOWED_USER_IDS 并重启）"}\n` +
+        `👑 管理员权限：${admin ? "✅ 管理员" : "👤 普通用户"}`,
       { parse_mode: "HTML" }
     );
   });
@@ -330,7 +437,7 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
           return;
         }
         const hint =
-          config.allowedUserIds.size === 0
+          config.allowedUserIds.size === 0 && config.adminUserIds.size === 0
             ? `机器人尚未配置白名单。\n你的 User ID 是 <code>${userId ?? "未知"}</code>，请将其填入 VPS 上 <code>.env</code> 的 <code>ALLOWED_USER_IDS</code> 后重启服务。`
             : `⛔ 抱歉，这是一个私人 Gemini 机器人（你的 User ID：<code>${userId ?? "未知"}</code>）。`;
         await ctx.reply(hint, { parse_mode: "HTML" });
@@ -347,17 +454,21 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
       "",
       `当前模型：<code>${escapeHtml(state.model)}</code>`,
       `联网搜索：${state.searchEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+      `表情功能：${state.stickerEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
       "",
       "<b>常用命令：</b>",
       "• /reset — 清空当前多轮对话记忆",
       "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
-      "• /system — 查看或自定义人设提示词（<code>/system reset</code> 恢复默认）",
+      "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
+      ...(isUserAdmin(config, ctx.from?.id)
+        ? ["• /system — 管理全局及指定用户的系统提示词（仅管理员）"]
+        : []),
       "• /usage — 查看累计 Token 消耗与当前上下文轮数",
       "• /id — 查看你的 Telegram ID",
       "",
       "<b>直接发送即可对话：</b>",
-      "支持纯文本、图片、语音条、音频、PDF/代码/文档与短视频。",
+      "支持纯文本、图片、语音条、音频、PDF/代码/文档、短视频与贴纸。",
     ].join("\n");
 
     await ctx.reply(helpText, { parse_mode: "HTML" });
@@ -388,28 +499,231 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
     );
   });
 
-  bot.command("system", async (ctx) => {
-    const arg = ctx.match?.trim();
-    if (!arg) {
-      const state = store.get(ctx.chat.id);
-      const effective = state.systemPrompt ?? config.defaultSystemPrompt;
+  bot.command("sticker", async (ctx) => {
+    const arg = ctx.match?.trim().toLowerCase();
+    const current = store.get(ctx.chat.id);
+    const stats = stickers.getStats();
+
+    if (arg === "status") {
       await ctx.reply(
-        `🧠 <b>当前系统提示词：</b>\n${escapeHtml(effective)}\n\n` +
-          `修改方式：<code>/system 你是一位资深的架构师</code>\n` +
-          `恢复默认：<code>/system reset</code>`,
+        [
+          `🎭 <b>表情包与动态表情状态：</b>${current.stickerEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+          `• 已加载贴纸包：${stats.loadedStickerSets.length > 0 ? stats.loadedStickerSets.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ") : "无"}（共 ${stats.stickerCount} 张）`,
+          `• 已加载动态表情包：${stats.loadedCustomEmojiSets.length > 0 ? stats.loadedCustomEmojiSets.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ") : "无"}（共 ${stats.customEmojiCount} 个）`,
+          "",
+          "<b>访客模式直出贴纸触发示例：</b>",
+          "• <code>@机器人 /st 开心</code> 或 <code>@机器人 /st 😂</code>",
+          "• <code>@机器人 发个无语表情包</code>",
+          "• <code>@机器人 😂</code>（纯发 1~2 个 Emoji）",
+        ].join("\n"),
         { parse_mode: "HTML" }
       );
       return;
     }
 
-    if (arg.toLowerCase() === "reset") {
+    let nextState = !current.stickerEnabled;
+    if (["on", "1", "true", "开", "开启"].includes(arg)) {
+      nextState = true;
+    } else if (["off", "0", "false", "关", "关闭"].includes(arg)) {
+      nextState = false;
+    }
+
+    store.setStickerEnabled(ctx.chat.id, nextState);
+    await ctx.reply(
+      nextState
+        ? `🎭 表情包与动态表情已 <b>开启</b>（已加载 ${stats.stickerCount} 张贴纸、${stats.customEmojiCount} 个动态表情）。`
+        : "⚪ 表情包与动态表情已 <b>关闭</b>。",
+      { parse_mode: "HTML" }
+    );
+  });
+
+  bot.command("system", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.reply("⛔ 仅管理员可使用 /system 管理系统提示词。");
+      return;
+    }
+
+    const arg = ctx.match?.trim() ?? "";
+    if (!arg) {
+      const globalPrompt = store.getGlobalSystemPrompt();
+      const resolved = store.resolveSystemPrompt(
+        ctx.chat.id,
+        config.defaultSystemPrompt,
+        ctx.from?.id
+      );
+      const customCount = store.listCustomSystemPrompts().length;
+      const lines = [
+        `🌐 <b>全局系统提示词</b>（${globalPrompt ? "动态全局" : ".env 默认"}）：`,
+        escapeHtml(truncateText(globalPrompt ?? config.defaultSystemPrompt, 800)),
+        "",
+        `🧠 <b>当前会话生效提示词</b>（来源：${formatSystemPromptSource(resolved.source)}）：`,
+        escapeHtml(truncateText(resolved.prompt, 800)),
+        ...(customCount > 0
+          ? ["", `📌 当前共有 <b>${customCount}</b> 个用户/群聊专属覆盖（发送 <code>/system list</code> 查看）`]
+          : []),
+        "",
+        "<b>管理员用法：</b>",
+        "• <code>/system global 提示词</code> — 设置全局系统提示词",
+        "• <code>/system global reset</code> — 恢复全局为 .env 默认",
+        "• <code>/system user 用户ID 提示词</code> — 控制指定用户/群聊提示词",
+        "• <code>/system user 用户ID reset</code> — 清除指定用户专属（跟随全局）",
+        "• <code>/system user 用户ID</code> — 查看指定用户当前提示词",
+        "• <code>/system list</code> — 查看全局及全部专属列表",
+        "• <code>/system resetall</code> — 清空所有专属，全体跟随全局",
+        "• <code>/system 提示词</code> / <code>/system reset</code> — 设置或重置当前会话",
+      ];
+      await ctx.reply(lines.join("\n"), { parse_mode: "HTML" });
+      return;
+    }
+
+    const parsed = arg.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    const sub = (parsed?.[1] ?? "").toLowerCase();
+    const rest = (parsed?.[2] ?? "").trim();
+
+    if (sub === "global") {
+      if (!rest) {
+        const globalPrompt = store.getGlobalSystemPrompt();
+        await ctx.reply(
+          `🌐 <b>当前全局系统提示词</b>（${globalPrompt ? "动态全局" : ".env 默认"}）：\n` +
+            `${escapeHtml(truncateText(globalPrompt ?? config.defaultSystemPrompt, 2000))}\n\n` +
+            `修改：<code>/system global 你的全局提示词</code>\n` +
+            `恢复默认：<code>/system global reset</code>`,
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+
+      if (rest.toLowerCase() === "reset") {
+        store.setGlobalSystemPrompt(null);
+        await ctx.reply(
+          `✅ 全局系统提示词已恢复为 .env 默认配置：\n${escapeHtml(truncateText(config.defaultSystemPrompt, 1500))}`,
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+
+      store.setGlobalSystemPrompt(rest);
+      const customCount = store.listCustomSystemPrompts().length;
+      const overrideHint =
+        customCount > 0
+          ? `\n\n💡 当前仍有 <b>${customCount}</b> 个用户/群聊专属提示词优先级高于全局，如需全体统一覆盖可执行 <code>/system resetall</code>。`
+          : "";
+      await ctx.reply(
+        `✅ 全局系统提示词已更新为：\n${escapeHtml(truncateText(rest, 2000))}${overrideHint}`,
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    if (sub === "user") {
+      const targetMatch = rest.match(/^(-?\d+)(?:\s+([\s\S]+))?$/);
+      const targetId = targetMatch ? Number.parseInt(targetMatch[1], 10) : Number.NaN;
+      const targetArg = (targetMatch?.[2] ?? "").trim();
+
+      if (!targetMatch || !Number.isSafeInteger(targetId) || targetId === 0) {
+        await ctx.reply(
+          "⚠️ 请提供有效的 Telegram User ID（或群聊 Chat ID）：\n" +
+            "• 查看：<code>/system user 123456789</code>\n" +
+            "• 设置：<code>/system user 123456789 你是一位资深架构师</code>\n" +
+            "• 重置：<code>/system user 123456789 reset</code>",
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+
+      if (!targetArg) {
+        const targetState = store.get(targetId);
+        const resolved = store.resolveSystemPrompt(
+          targetId,
+          config.defaultSystemPrompt,
+          targetId > 0 ? targetId : undefined
+        );
+        const label = targetId > 0 ? "用户" : "群聊";
+        await ctx.reply(
+          [
+            `👤 <b>${label} <code>${targetId}</code> 的系统提示词状态</b>`,
+            `• 专属设置：${targetState.systemPrompt ? "已设置" : "未设置（跟随全局）"}`,
+            `• 当前生效（${formatSystemPromptSource(resolved.source)}）：`,
+            escapeHtml(truncateText(resolved.prompt, 2000)),
+          ].join("\n"),
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+
+      if (targetArg.toLowerCase() === "reset") {
+        store.setSystemPrompt(targetId, null);
+        await ctx.reply(
+          `✅ 已清除 <code>${targetId}</code> 的专属系统提示词，现已恢复跟随全局设置。`,
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+
+      store.setSystemPrompt(targetId, targetArg);
+      await ctx.reply(
+        `✅ 已更新 <code>${targetId}</code> 的专属系统提示词：\n${escapeHtml(truncateText(targetArg, 2000))}`,
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    if (sub === "list" && !rest) {
+      const globalPrompt = store.getGlobalSystemPrompt();
+      const customEntries = store.listCustomSystemPrompts();
+      const customIdSet = new Set(customEntries.map((item) => item.chatId));
+      const knownUsers = Array.from(new Set([...config.adminUserIds, ...config.allowedUserIds]));
+      const followingGlobalUsers = knownUsers.filter((id) => !customIdSet.has(id));
+
+      const lines = [
+        `🌐 <b>全局系统提示词</b>（${globalPrompt ? "动态全局" : ".env 默认"}）：`,
+        escapeHtml(truncateText(globalPrompt ?? config.defaultSystemPrompt, 600)),
+        "",
+        `📌 <b>专属系统提示词列表（${customEntries.length}）：</b>`,
+      ];
+
+      if (customEntries.length === 0) {
+        lines.push("• （无，所有用户与会话均跟随全局设置）");
+      } else {
+        for (const entry of customEntries) {
+          const kind = entry.chatId > 0 ? "用户" : "群聊";
+          const preview = entry.systemPrompt.replace(/\s+/g, " ").trim();
+          lines.push(
+            `• ${kind} <code>${entry.chatId}</code>：${escapeHtml(truncateText(preview, 140))}`
+          );
+        }
+      }
+
+      if (followingGlobalUsers.length > 0) {
+        lines.push(
+          "",
+          `👥 <b>当前跟随全局的白名单用户：</b>${followingGlobalUsers.map((id) => `<code>${id}</code>`).join(", ")}`
+        );
+      }
+
+      await ctx.reply(truncateText(lines.join("\n"), 3900), { parse_mode: "HTML" });
+      return;
+    }
+
+    if (sub === "resetall" && !rest) {
+      const cleared = store.clearAllCustomSystemPrompts();
+      await ctx.reply(
+        `✅ 已清空 ${cleared} 个专属系统提示词，目前所有用户与会话均统一跟随全局系统提示词。`
+      );
+      return;
+    }
+
+    if (sub === "reset" && !rest) {
       store.setSystemPrompt(ctx.chat.id, null);
-      await ctx.reply("✅ 已恢复默认系统提示词。");
+      await ctx.reply("✅ 已清除当前会话的专属系统提示词，现已恢复跟随全局设置。");
       return;
     }
 
     store.setSystemPrompt(ctx.chat.id, arg);
-    await ctx.reply(`✅ 系统提示词已更新为：\n${escapeHtml(arg)}`, { parse_mode: "HTML" });
+    await ctx.reply(
+      `✅ 当前会话系统提示词已更新为：\n${escapeHtml(truncateText(arg, 2000))}`,
+      { parse_mode: "HTML" }
+    );
   });
 
   bot.command("usage", async (ctx) => {
@@ -423,6 +737,7 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
         "",
         `• 当前模型：<code>${escapeHtml(state.model)}</code>`,
         `• 联网搜索：${state.searchEnabled ? "🟢 开启" : "⚪ 关闭"}`,
+        `• 表情功能：${state.stickerEnabled ? "🟢 开启" : "⚪ 关闭"}`,
         `• 记忆轮数：${turns} / ${config.maxHistoryTurns} 轮`,
         `• 累计请求：${state.usage.requestCount} 次`,
         `• 累计输入 Token：<code>${state.usage.totalInputTokens.toLocaleString()}</code>`,
@@ -556,7 +871,14 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
 
     const userId = chosen.from.id;
     const state = store.get(userId);
-    const effectiveSystemPrompt = state.systemPrompt ?? config.defaultSystemPrompt;
+    const { prompt: baseSystemPrompt } = store.resolveSystemPrompt(
+      userId,
+      config.defaultSystemPrompt,
+      userId
+    );
+    const effectiveSystemPrompt = state.stickerEnabled
+      ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
+      : baseSystemPrompt;
     const searchEnabled = chosen.result_id === "ask_search" ? true : state.searchEnabled;
     const pendingKeyboard = new InlineKeyboard().text("⏳ Gemini 正在生成...", "inline_busy");
 
@@ -581,7 +903,8 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
           lastEditTime = now;
           lastEditedLen = accumulated.length;
 
-          const preview = truncateText(`💬 ${query}\n\n${accumulated} ▌`, 3900);
+          const cleanPreview = stripPendingControlTags(accumulated);
+          const preview = truncateText(`💬 ${query}\n\n${cleanPreview} ▌`, 3900);
           await ctx.api
             .editMessageTextInline(inlineMessageId, preview, {
               reply_markup: pendingKeyboard,
@@ -591,26 +914,26 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
         },
       });
 
-      const finalAnswer = `${result.text}${formatSourcesMarkdown(result.sources)}`;
+      const directives = extractReplyDirectives(result.text);
+      const bodyText = directives.cleanText || directives.stickerEmoji || result.text;
+      const finalAnswer = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
       const plainFinal = truncateText(`💬 ${query}\n\n${finalAnswer}`, 4050);
       const htmlHeader = `<b>💬 ${escapeHtml(query)}</b>\n\n`;
-      const htmlAnswer = markdownToTelegramHtml(
-        truncateText(finalAnswer, Math.max(500, 3900 - query.length))
+      const htmlAnswerMarkdown = truncateText(finalAnswer, Math.max(500, 3900 - query.length));
+      const { primaryHtml: bodyPrimaryHtml, fallbackHtml: bodyFallbackHtml } = buildHtmlVariants(
+        htmlAnswerMarkdown,
+        stickers,
+        state.stickerEnabled
       );
-      const htmlFinal = `${htmlHeader}${htmlAnswer}`;
 
-      try {
-        await ctx.api.editMessageTextInline(inlineMessageId, htmlFinal, {
-          parse_mode: "HTML",
-          reply_markup: { inline_keyboard: [] },
-          link_preview_options: { is_disabled: true },
-        });
-      } catch {
-        await ctx.api.editMessageTextInline(inlineMessageId, plainFinal, {
-          reply_markup: { inline_keyboard: [] },
-          link_preview_options: { is_disabled: true },
-        });
-      }
+      await editInlineWithHtmlFallback(
+        ctx,
+        inlineMessageId,
+        `${htmlHeader}${bodyPrimaryHtml}`,
+        `${htmlHeader}${bodyFallbackHtml}`,
+        plainFinal,
+        { inline_keyboard: [] }
+      );
 
       store.recordUsage(userId, result.inputTokens, result.outputTokens);
     } catch (error) {
@@ -651,7 +974,35 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
     );
 
     const state = store.get(userId);
-    const effectiveSystemPrompt = state.systemPrompt ?? config.defaultSystemPrompt;
+
+    // 访客模式双通道：命中明确贴纸指令/纯表情/短贴纸请求时，跳过文字占位直接回官方贴纸
+    if (state.stickerEnabled && stickers.hasStickers() && !hasOwnMedia) {
+      const stickerIntent = parseGuestStickerIntent(rawText);
+      if (stickerIntent) {
+        const stickerFileId = stickers.resolveStickerForQuery(stickerIntent.query, quotedText);
+        if (stickerFileId) {
+          try {
+            await ctx.api.answerGuestQuery(guestQueryId, {
+              type: "sticker",
+              id: `guest_st_${msg.message_id}`,
+              sticker_file_id: stickerFileId,
+            });
+            return;
+          } catch (err) {
+            console.warn("⚠️ 访客模式直出贴纸失败，回退为文字回复：", err);
+          }
+        }
+      }
+    }
+
+    const { prompt: baseSystemPrompt } = store.resolveSystemPrompt(
+      userId,
+      config.defaultSystemPrompt,
+      userId
+    );
+    const effectiveSystemPrompt = state.stickerEnabled
+      ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
+      : baseSystemPrompt;
 
     // 先立刻占位回复，拿到 inline_message_id 后再流式刷新
     const sent = await ctx.api.answerGuestQuery(guestQueryId, {
@@ -702,7 +1053,8 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
           lastEditTime = now;
           lastEditedLen = accumulated.length;
 
-          const preview = truncateText(`${accumulated} ▌`, 3900);
+          const cleanPreview = stripPendingControlTags(accumulated);
+          const preview = truncateText(`${cleanPreview} ▌`, 3900);
           await ctx.api
             .editMessageTextInline(inlineMessageId, preview, {
               link_preview_options: { is_disabled: true },
@@ -711,20 +1063,17 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
         },
       });
 
-      const finalAnswer = `${result.text}${formatSourcesMarkdown(result.sources)}`;
+      const directives = extractReplyDirectives(result.text);
+      const bodyText = directives.cleanText || directives.stickerEmoji || result.text;
+      const finalAnswer = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
       const plainFinal = truncateText(finalAnswer, 4050);
-      const htmlFinal = markdownToTelegramHtml(truncateText(finalAnswer, 3900));
+      const { primaryHtml, fallbackHtml } = buildHtmlVariants(
+        truncateText(finalAnswer, 3900),
+        stickers,
+        state.stickerEnabled
+      );
 
-      try {
-        await ctx.api.editMessageTextInline(inlineMessageId, htmlFinal, {
-          parse_mode: "HTML",
-          link_preview_options: { is_disabled: true },
-        });
-      } catch {
-        await ctx.api.editMessageTextInline(inlineMessageId, plainFinal, {
-          link_preview_options: { is_disabled: true },
-        });
-      }
+      await editInlineWithHtmlFallback(ctx, inlineMessageId, primaryHtml, fallbackHtml, plainFinal);
 
       store.recordUsage(userId, result.inputTokens, result.outputTokens);
     } catch (error) {
@@ -752,13 +1101,14 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
     const hasSupportedMedia = Boolean(
       msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
     );
+    const hasUserSticker = Boolean(msg.sticker);
     const rawText = isGroupChat(ctx)
       ? stripBotMention(msg.text ?? msg.caption ?? "", ctx.me.username)
       : (msg.text ?? msg.caption ?? "").trim();
 
-    if (!rawText && !hasSupportedMedia) {
+    if (!rawText && !hasSupportedMedia && !hasUserSticker) {
       if (!isGroupChat(ctx)) {
-        await ctx.reply("暂不支持这种消息类型，请发送文字、图片、语音、音频、文档或短视频。");
+        await ctx.reply("暂不支持这种消息类型，请发送文字、图片、语音、音频、文档、短视频或贴纸。");
       }
       return;
     }
@@ -772,14 +1122,26 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
           ? await extractMediaAttachment(ctx, config)
           : undefined;
 
+        const stickerPrompt = hasUserSticker
+          ? `[用户发送了一张贴纸${msg.sticker?.emoji ? `（对应表情：${msg.sticker.emoji}）` : ""}${msg.sticker?.set_name ? `，来自贴纸包 ${msg.sticker.set_name}` : ""}] 请自然回应这张表情包。`
+          : "";
+
         const promptText =
           rawText ||
+          stickerPrompt ||
           (msg.voice || msg.audio
             ? "请听懂并准确回应这段语音/音频内容。"
             : "请分析我发送的这个文件或图片，并给出清晰总结。");
 
         const state = store.get(chatId);
-        const effectiveSystemPrompt = state.systemPrompt ?? config.defaultSystemPrompt;
+        const { prompt: baseSystemPrompt } = store.resolveSystemPrompt(
+          chatId,
+          config.defaultSystemPrompt,
+          ctx.from?.id
+        );
+        const effectiveSystemPrompt = state.stickerEnabled
+          ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+          : baseSystemPrompt;
 
         let lastEditTime = 0;
         let lastEditedLen = 0;
@@ -803,10 +1165,11 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
             lastEditedLen = accumulated.length;
 
             // 流式预览仅展示前 3800 字符纯文本，避免半截 Markdown 标签导致 HTML 报错
+            const cleanPreview = stripPendingControlTags(accumulated);
             const preview =
-              accumulated.length > 3800
-                ? `${accumulated.slice(0, 3800)}...\n\n⏳ 生成中...`
-                : `${accumulated} ▌`;
+              cleanPreview.length > 3800
+                ? `${cleanPreview.slice(0, 3800)}...\n\n⏳ 生成中...`
+                : `${cleanPreview} ▌`;
 
             await ctx.api
               .editMessageText(chatId, placeholder.message_id, preview, {
@@ -816,18 +1179,48 @@ export function createBot({ config, store, gemini }: BotDependencies): Bot {
           },
         });
 
-        const finalMarkdown = `${result.text}${formatSourcesMarkdown(result.sources)}`;
-        await sendFormattedReply(ctx, finalMarkdown, placeholder.message_id);
+        const directives = extractReplyDirectives(result.text);
+        const stickerFileId =
+          state.stickerEnabled && directives.stickerEmoji
+            ? stickers.pickStickerByEmoji(directives.stickerEmoji)
+            : undefined;
+        const bodyText = directives.cleanText || (!stickerFileId ? directives.stickerEmoji || result.text : "");
+
+        if (bodyText) {
+          const finalMarkdown = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
+          await sendFormattedReply(
+            ctx,
+            finalMarkdown,
+            stickers,
+            state.stickerEnabled,
+            placeholder.message_id
+          );
+        } else {
+          await ctx.api.deleteMessage(chatId, placeholder.message_id).catch(() => undefined);
+        }
+
+        if (stickerFileId) {
+          await ctx.replyWithSticker(stickerFileId).catch(() => undefined);
+        }
+
+        if (state.stickerEnabled && directives.reactEmoji) {
+          await ctx.api
+            .setMessageReaction(chatId, msg.message_id, [
+              { type: "emoji", emoji: directives.reactEmoji as never },
+            ])
+            .catch(() => undefined);
+        }
 
         // 历史记录里仅保存紧凑的附件占位符，避免后续每轮重复携带大文件烧 Token
         const historyUserEntry = attachment
           ? `${attachment.label}${rawText ? ` ${rawText}` : ""}`
           : promptText;
+        const historyModelEntry = directives.cleanText || directives.stickerEmoji || result.text;
 
         store.appendTurn(
           chatId,
           historyUserEntry,
-          result.text,
+          historyModelEntry,
           result.inputTokens,
           result.outputTokens
         );

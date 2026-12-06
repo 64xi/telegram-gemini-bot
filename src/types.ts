@@ -10,10 +10,16 @@ export interface UsageStats {
   requestCount: number;
 }
 
+export interface GlobalSettings {
+  systemPrompt: string | null;
+  updatedAt: number;
+}
+
 export interface ChatState {
   chatId: number;
   model: string;
   searchEnabled: boolean;
+  stickerEnabled: boolean;
   systemPrompt: string | null;
   history: HistoryMessage[];
   usage: UsageStats;
@@ -43,11 +49,15 @@ export interface AppConfig {
   geminiApiKey: string;
   useVertexAi: boolean;
   allowedUserIds: Set<number>;
+  adminUserIds: Set<number>;
   defaultModel: string;
   maxHistoryTurns: number;
   maxHistoryChars: number;
   maxFileBytes: number;
   defaultSearchEnabled: boolean;
+  defaultStickerEnabled: boolean;
+  stickerSetNames: string[];
+  customEmojiSetNames: string[];
   defaultSystemPrompt: string;
   dataDir: string;
 }
