@@ -1184,6 +1184,55 @@ describe("Telegram bot integration", () => {
     expect(store.getBusinessState(111, 555).summary).toBe("");
     expect(store.getBusinessState(111, 555).recentMessages).toEqual([]);
   });
+
+  it("deduplicates @bot mentions when both Guest Mode and Business Mode fire, while sharing Business memory", async () => {
+    const { bot, store, streamCalls } = setupTestBot([111]);
+
+    // 先由 Business 模式静默记录 2 条私聊原文
+    await bot.handleUpdate({
+      update_id: 1,
+      business_message: {
+        message_id: 1,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private", first_name: "小美" },
+        from: { id: 555, is_bot: false, first_name: "小美" },
+        text: "今晚九点打瓦罗兰特",
+      },
+    });
+    expect(streamCalls).toHaveLength(0);
+
+    // 模拟 Telegram 对同一条 "@gemini_test_bot 今晚几点打游戏" 同时下发 guest_message 和 business_message
+    await Promise.all([
+      bot.handleUpdate({
+        update_id: 2,
+        guest_message: {
+          message_id: 2,
+          date: Math.floor(Date.now() / 1000),
+          guest_query_id: "gq_dedup_1",
+          chat: { id: 555, type: "private", first_name: "小美" },
+          from: { id: 111, is_bot: false, first_name: "Owner" },
+          text: "@gemini_test_bot 今晚几点打游戏",
+        },
+      }),
+      bot.handleUpdate({
+        update_id: 3,
+        business_message: {
+          message_id: 2,
+          date: Math.floor(Date.now() / 1000),
+          business_connection_id: "bc_owner_111",
+          chat: { id: 555, type: "private", first_name: "小美" },
+          from: { id: 111, is_bot: false, first_name: "Owner" },
+          text: "@gemini_test_bot 今晚几点打游戏",
+        },
+      }),
+    ]);
+
+    // 只应调用 Gemini 1 次（绝不双回复），且 Guest Mode 回复里能看到 Business 旁听记录！
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].userText).toContain("今晚九点打瓦罗兰特");
+    expect(store.getBusinessState(111, 555).recentMessages.at(-1)?.isBot).toBe(true);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {

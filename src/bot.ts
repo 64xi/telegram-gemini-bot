@@ -636,6 +636,55 @@ export function createBot({
   // 缓存 Telegram Business 连接 ID -> 归属用户 ID（重启后按需通过 getBusinessConnection 恢复）
   const businessConnectionOwners = new Map<string, number>();
 
+  // 防重缓存：当 Guest Mode 与 Business Mode 同时开启且用户 @机器人用户名 时，避免双回复
+  const recentGuestTriggers = new Map<string, number>();
+  const GUEST_DEDUP_TTL_MS = 15_000;
+  const GUEST_WAIT_WINDOW_MS = 250;
+
+  const makeSharedTriggerKey = (fromId: number | undefined, rawText: string): string | null => {
+    const clean = rawText.trim();
+    if (!fromId || !clean) return null;
+    return `${fromId}:${clean}`;
+  };
+
+  const markGuestTriggerHandled = (fromId: number | undefined, rawText: string): void => {
+    const key = makeSharedTriggerKey(fromId, rawText);
+    if (!key) return;
+    const now = Date.now();
+    recentGuestTriggers.set(key, now);
+    for (const [k, ts] of recentGuestTriggers.entries()) {
+      if (now - ts > GUEST_DEDUP_TTL_MS) {
+        recentGuestTriggers.delete(k);
+      }
+    }
+  };
+
+  const wasHandledByGuestRecently = (fromId: number | undefined, rawText: string): boolean => {
+    const key = makeSharedTriggerKey(fromId, rawText);
+    if (!key) return false;
+    const ts = recentGuestTriggers.get(key);
+    if (!ts) return false;
+    if (Date.now() - ts > GUEST_DEDUP_TTL_MS) {
+      recentGuestTriggers.delete(key);
+      return false;
+    }
+    return true;
+  };
+
+  const findLinkedBusinessPair = (
+    callerUserId: number,
+    chatId: number
+  ): { ownerUserId: number; peerChatId: number } | null => {
+    if (callerUserId === chatId) return null;
+    if (store.hasBusinessState(callerUserId, chatId)) {
+      return { ownerUserId: callerUserId, peerChatId: chatId };
+    }
+    if (store.hasBusinessState(chatId, callerUserId)) {
+      return { ownerUserId: chatId, peerChatId: callerUserId };
+    }
+    return null;
+  };
+
   const resolveBusinessOwnerId = async (
     ctx: Context,
     businessConnectionId: string
@@ -1654,7 +1703,10 @@ export function createBot({
     const userId = msg.from?.id;
     if (!userId) return;
 
-    const rawText = stripBotMention(msg.text ?? msg.caption ?? "", ctx.me.username);
+    const fullRawText = (msg.text ?? msg.caption ?? "").trim();
+    markGuestTriggerHandled(userId, fullRawText);
+
+    const rawText = stripBotMention(fullRawText, ctx.me.username);
     const replied = msg.reply_to_message;
     const quotedText = (replied?.text ?? replied?.caption ?? "").trim();
 
@@ -1730,15 +1782,35 @@ export function createBot({
           ? await extractMediaAttachment(ctx, config, replied)
           : undefined;
 
-      let promptText = rawText;
+      const linkedBiz = findLinkedBusinessPair(userId, msg.chat.id);
+      const bizState = linkedBiz
+        ? await maybeCompressBusinessSummary(
+            linkedBiz.ownerUserId,
+            linkedBiz.peerChatId,
+            state.model
+          )
+        : null;
+
+      let baseQuestion = rawText;
       if (urls.allUrls.length > 0 && (!rawText || isBareUrlText(rawText))) {
-        promptText = buildLinkSummaryPrompt(urls);
-      } else if (quotedText) {
-        promptText = `[引用的聊天消息：${quotedText}]\n\n${rawText || "请根据上方引用的消息回复。"}`;
-      } else if (!promptText) {
-        promptText = attachment
+        baseQuestion = buildLinkSummaryPrompt(urls);
+      } else if (!baseQuestion) {
+        baseQuestion = attachment
           ? "请分析这张图片或文件并简洁回复。"
           : "你好！对方刚才 @ 了你但没写具体内容，请自然简短地打个招呼。";
+      }
+
+      let promptText = baseQuestion;
+      if (bizState && (bizState.summary || bizState.recentMessages.length > 0)) {
+        const callerName = formatBusinessSenderName(msg.from, linkedBiz!.ownerUserId);
+        promptText = buildBusinessContextPrompt(
+          bizState,
+          callerName,
+          baseQuestion,
+          quotedText || undefined
+        );
+      } else if (quotedText && !(urls.allUrls.length > 0 && (!rawText || isBareUrlText(rawText)))) {
+        promptText = `[引用的聊天消息：${quotedText}]\n\n${rawText || "请根据上方引用的消息回复。"}`;
       }
 
       let lastEditTime = 0;
@@ -1786,6 +1858,26 @@ export function createBot({
       );
 
       await editInlineWithHtmlFallback(ctx, inlineMessageId, primaryHtml, fallbackHtml, plainFinal);
+
+      // 若当前聊天已绑定 Business 静默记忆，同步记录本轮问答以便后续连贯接话
+      if (linkedBiz) {
+        const callerName = formatBusinessSenderName(msg.from, linkedBiz.ownerUserId);
+        const guestLog = describeBusinessMessageForLog(msg);
+        if (guestLog) {
+          store.appendBusinessMessage(linkedBiz.ownerUserId, linkedBiz.peerChatId, {
+            senderName: callerName,
+            isBot: false,
+            text: guestLog,
+            timestamp: Date.now(),
+          });
+        }
+        store.appendBusinessMessage(linkedBiz.ownerUserId, linkedBiz.peerChatId, {
+          senderName: ctx.me.first_name || "AI",
+          isBot: true,
+          text: bodyText,
+          timestamp: Date.now(),
+        });
+      }
 
       store.recordUsage(userId, result.inputTokens, result.outputTokens, state.model);
     } catch (error) {
@@ -2026,6 +2118,20 @@ export function createBot({
         });
       }
       return;
+    }
+
+    // 若消息包含 @机器人用户名 且同时开启了 Guest Mode，短暂等待让 guest_message 抢先去重，避免双回复
+    const mentionsBotUsername = Boolean(
+      ctx.me.username && new RegExp(`@${escapeRegExp(ctx.me.username)}\\b`, "i").test(rawText)
+    );
+    if (mentionsBotUsername) {
+      if (wasHandledByGuestRecently(msg.from?.id, rawText)) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, GUEST_WAIT_WINDOW_MS));
+      if (wasHandledByGuestRecently(msg.from?.id, rawText)) {
+        return;
+      }
     }
 
     const cleanedQuestion = stripBusinessTriggers(rawText, ctx.me.username, config.businessTriggers);

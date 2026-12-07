@@ -471,6 +471,10 @@ export class ChatStore {
     return result;
   }
 
+  hasBusinessState(ownerUserId: number, peerChatId: number): boolean {
+    return fs.existsSync(this.getBusinessFilePath(ownerUserId, peerChatId));
+  }
+
   getBusinessState(ownerUserId: number, peerChatId: number): BusinessChatState {
     const filePath = this.getBusinessFilePath(ownerUserId, peerChatId);
     if (!fs.existsSync(filePath)) {
