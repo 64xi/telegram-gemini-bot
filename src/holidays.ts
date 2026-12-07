@@ -22,6 +22,7 @@ export interface DayWorkdayInfo {
 }
 
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const FAILED_RETRY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 6000;
 
 function formatDateKey(year: number, month: number, day: number): string {
@@ -82,6 +83,8 @@ export class CnHolidayCalendar {
   private readonly fetcher: HolidayFetcher;
   private readonly dayMap = new Map<string, HolidayDayRecord>();
   private readonly loadedYears = new Set<number>();
+  private readonly freshUntilByYear = new Map<number, number>();
+  private readonly lastFailedAtByYear = new Map<number, number>();
 
   constructor(options: CnHolidayCalendarOptions = {}) {
     this.holidaysDir = options.dataDir ? path.join(options.dataDir, "holidays") : null;
@@ -151,21 +154,36 @@ export class CnHolidayCalendar {
       return false;
     }
 
+    const now = Date.now();
+    const freshUntil = this.freshUntilByYear.get(year) ?? 0;
+    if (this.loadedYears.has(year) && now < freshUntil) {
+      return true;
+    }
+
     const cached = this.readCache(year);
     if (cached) {
       this.ingestDays(year, cached.days);
       if (cached.fresh) {
+        this.freshUntilByYear.set(year, now + CACHE_TTL_MS);
         return true;
       }
+    }
+
+    const lastFailedAt = this.lastFailedAtByYear.get(year) ?? 0;
+    if (now - lastFailedAt < FAILED_RETRY_COOLDOWN_MS) {
+      return Boolean(cached) || this.loadedYears.has(year);
     }
 
     const fetched = await this.fetcher(year);
     if (fetched) {
       this.ingestDays(year, fetched);
       this.writeCache(year, fetched);
+      this.freshUntilByYear.set(year, now + CACHE_TTL_MS);
+      this.lastFailedAtByYear.delete(year);
       return true;
     }
 
+    this.lastFailedAtByYear.set(year, now);
     return Boolean(cached) || this.loadedYears.has(year);
   }
 
