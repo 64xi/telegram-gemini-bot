@@ -21,6 +21,7 @@ import {
   type StreamReplyInput,
 } from "../src/gemini.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
+import { extractUrls, isBareUrlText, isPrivateOrUnsafeHost, isYouTubeUrl } from "../src/urls.js";
 import {
   StickerCatalog,
   extractReplyDirectives,
@@ -1005,6 +1006,52 @@ describe("Telegram bot integration", () => {
     expect(personalUsageText).toContain("gemini-4-hydrogen");
     expect(personalUsageText).toContain("思考深度");
   });
+
+  it("summarizes web & YouTube links via /sum, bare links, and Guest Mode quoted links", async () => {
+    const { bot, streamCalls, apiCalls } = setupTestBot([111]);
+
+    // 1. 直接丢一条纯网页链接 -> 自动启用 urlContext 并注入结构化总结提示词
+    await bot.handleUpdate(makeTextUpdate(1, 111, "https://example.com/blog/ai-2026"));
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].urlContextEnabled).toBe(true);
+    expect(streamCalls[0].youtubeUrls).toEqual([]);
+    expect(streamCalls[0].userText).toContain("一句话核心结论");
+    expect(
+      apiCalls.some((c) => c.method === "sendMessage" && String(c.payload.text).includes("正在读取链接"))
+    ).toBe(true);
+
+    // 2. /sum 总结 YouTube 链接 + 补充要求 -> 通过 youtubeUrls (fileData) 传入
+    await bot.handleUpdate(
+      makeTextUpdate(2, 111, "/sum https://youtu.be/dQw4w9WgXcQ 用三句话讲重点")
+    );
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[1].urlContextEnabled).toBe(false);
+    expect(streamCalls[1].youtubeUrls).toEqual(["https://youtu.be/dQw4w9WgXcQ"]);
+    expect(streamCalls[1].userText).toContain("用三句话讲重点");
+
+    // 3. 访客模式引用朋友发的一条网页链接 + @机器人 总结一下
+    await bot.handleUpdate({
+      update_id: 3,
+      guest_message: {
+        message_id: 3,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_url_1",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 帮我总结一下这篇",
+        reply_to_message: {
+          message_id: 2,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 999, type: "private", first_name: "Friend" },
+          from: { id: 999, is_bot: false, first_name: "Friend" },
+          text: "快看这个开源项目 https://github.com/64xi/telegram-gemini-bot",
+        },
+      },
+    });
+    expect(streamCalls).toHaveLength(3);
+    expect(streamCalls[2].urlContextEnabled).toBe(true);
+    expect(streamCalls[2].userText).toContain("https://github.com/64xi/telegram-gemini-bot");
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1139,5 +1186,26 @@ describe("StickerCatalog & intent utilities", () => {
     expect(breakdown.unattributedCostUsd).toBeCloseTo(1.05, 6);
     expect(formatUsd(breakdown.totalCostUsd)).toBe("$1.58");
     expect(formatUsd(0.0042)).toBe("$0.0042");
+  });
+
+  it("extracts public web & YouTube URLs safely while blocking private/SSRF hosts", () => {
+    expect(isYouTubeUrl("https://www.youtube.com/watch?v=abc123")).toBe(true);
+    expect(isYouTubeUrl("https://youtu.be/abc123")).toBe(true);
+    expect(isYouTubeUrl("https://youtube.com/shorts/xyz789")).toBe(true);
+    expect(isYouTubeUrl("https://github.com/64xi/telegram-gemini-bot")).toBe(false);
+
+    expect(isPrivateOrUnsafeHost("localhost")).toBe(true);
+    expect(isPrivateOrUnsafeHost("127.0.0.1")).toBe(true);
+    expect(isPrivateOrUnsafeHost("169.254.169.254")).toBe(true);
+    expect(isPrivateOrUnsafeHost("192.168.1.10")).toBe(true);
+    expect(isPrivateOrUnsafeHost("example.com")).toBe(false);
+
+    const extracted = extractUrls(
+      "看看 https://example.com/post，还有 http://127.0.0.1:8080/secret 和 https://youtu.be/abc123。"
+    );
+    expect(extracted.webUrls).toEqual(["https://example.com/post"]);
+    expect(extracted.youtubeUrls).toEqual(["https://youtu.be/abc123"]);
+    expect(isBareUrlText("https://example.com/post")).toBe(true);
+    expect(isBareUrlText("https://example.com/post 这篇靠谱吗")).toBe(false);
   });
 });

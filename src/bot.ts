@@ -21,6 +21,7 @@ import type {
   MemoryItem,
   ThinkingLevelSetting,
 } from "./types.js";
+import { buildLinkSummaryPrompt, extractUrls, isBareUrlText } from "./urls.js";
 
 const STREAM_EDIT_INTERVAL_MS = 900;
 const STREAM_MIN_DELTA_CHARS = 30;
@@ -504,6 +505,7 @@ export function createBot({
       "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
       "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
+      "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
       ...(isAdmin ? ["• /system — 管理全局及指定用户的系统提示词（仅管理员）"] : []),
@@ -691,6 +693,126 @@ export function createBot({
       const msg = error instanceof Error ? error.message : String(error);
       await ctx.reply(`⚠️ ${msg}`);
     }
+  });
+
+  bot.command(["sum", "summary"], async (ctx) => {
+    const chatId = ctx.chat.id;
+    const arg = ctx.match?.trim() ?? "";
+    const repliedText = (
+      ctx.message?.reply_to_message?.text ??
+      ctx.message?.reply_to_message?.caption ??
+      ""
+    ).trim();
+    const urls = extractUrls(arg, repliedText);
+
+    if (urls.allUrls.length === 0) {
+      await ctx.reply(
+        [
+          "🌐 <b>链接总结用法：</b>",
+          "• <code>/sum https://example.com/article</code> — 总结网页、GitHub 或 YouTube 链接",
+          "• <code>/sum https://... 用三句话讲重点</code> — 按指定要求总结",
+          "• 回复一条包含链接的消息并发送 <code>/sum</code>",
+          "",
+          "💡 平时也可以直接把链接丢给机器人（或在朋友聊天框引用链接 <code>@机器人 总结一下</code>），会自动识别并读取！",
+        ].join("\n"),
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    const extraInstruction = arg
+      .replace(/https?:\/\/[^\s<>()[\]{}"'，。！？；：、]+/gi, "")
+      .trim();
+    const promptText = buildLinkSummaryPrompt(urls, extraInstruction);
+
+    await withChatLock(chatId, async () => {
+      await ctx.api.sendChatAction(chatId, "typing").catch(() => undefined);
+      const placeholderText =
+        urls.youtubeUrls.length > 0 && urls.webUrls.length === 0
+          ? "🎬 正在解析 YouTube 视频..."
+          : "🌐 正在读取链接并总结...";
+      const placeholder = await ctx.reply(placeholderText);
+
+      try {
+        const state = store.get(chatId);
+        const memoryOwnerId = ctx.from?.id ?? chatId;
+        const userMemories =
+          memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
+        const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
+          chatId,
+          config.defaultSystemPrompt,
+          ctx.from?.id
+        );
+        const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
+        const effectiveSystemPrompt = state.stickerEnabled
+          ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+          : baseSystemPrompt;
+
+        let lastEditTime = 0;
+        let lastEditedLen = 0;
+
+        const result = await gemini.streamReply({
+          model: state.model,
+          history: state.history,
+          userText: promptText,
+          youtubeUrls: urls.youtubeUrls,
+          urlContextEnabled: urls.webUrls.length > 0,
+          systemPrompt: effectiveSystemPrompt,
+          searchEnabled: state.searchEnabled,
+          thinkingLevel: state.thinkingLevel,
+          onTextDelta: async (accumulated) => {
+            const now = Date.now();
+            if (
+              now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
+              accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
+            ) {
+              return;
+            }
+            lastEditTime = now;
+            lastEditedLen = accumulated.length;
+
+            const cleanPreview = stripPendingControlTags(accumulated);
+            const preview =
+              cleanPreview.length > 3800
+                ? `${cleanPreview.slice(0, 3800)}...\n\n⏳ 生成中...`
+                : `${cleanPreview} ▌`;
+
+            await ctx.api
+              .editMessageText(chatId, placeholder.message_id, preview, {
+                link_preview_options: { is_disabled: true },
+              })
+              .catch(() => undefined);
+          },
+        });
+
+        const directives = extractReplyDirectives(result.text);
+        const bodyText = directives.cleanText || directives.stickerEmoji || result.text;
+        const finalMarkdown = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
+        await sendFormattedReply(
+          ctx,
+          finalMarkdown,
+          stickers,
+          state.stickerEnabled,
+          placeholder.message_id
+        );
+
+        store.appendTurn(
+          chatId,
+          `[链接总结] ${urls.allUrls.join(" ")}${extraInstruction ? ` (${extraInstruction})` : ""}`,
+          bodyText,
+          result.inputTokens,
+          result.outputTokens,
+          state.model
+        );
+      } catch (error) {
+        const errText = formatGeminiError(error);
+        await ctx.api
+          .editMessageText(chatId, placeholder.message_id, errText)
+          .catch(async () => {
+            await ctx.reply(errText);
+          });
+      }
+    });
   });
 
   bot.command("search", async (ctx) => {
@@ -1188,6 +1310,9 @@ export function createBot({
       : baseSystemPrompt;
     const searchEnabled = chosen.result_id === "ask_search" ? true : state.searchEnabled;
     const pendingKeyboard = new InlineKeyboard().text("⏳ Gemini 正在生成...", "inline_busy");
+    const urls = extractUrls(query);
+    const effectiveQuery =
+      urls.allUrls.length > 0 && isBareUrlText(query) ? buildLinkSummaryPrompt(urls) : query;
 
     let lastEditTime = 0;
     let lastEditedLen = 0;
@@ -1196,7 +1321,9 @@ export function createBot({
       const result = await gemini.streamReply({
         model: state.model,
         history: [],
-        userText: query,
+        userText: effectiveQuery,
+        youtubeUrls: urls.youtubeUrls,
+        urlContextEnabled: urls.webUrls.length > 0,
         systemPrompt: effectiveSystemPrompt,
         searchEnabled,
         thinkingLevel: state.thinkingLevel,
@@ -1313,13 +1440,21 @@ export function createBot({
       ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
       : baseSystemPrompt;
 
+    const urls = extractUrls(rawText, quotedText);
+    const guestPlaceholderText =
+      urls.allUrls.length > 0 && !hasOwnMedia && !hasRepliedMedia
+        ? urls.youtubeUrls.length > 0 && urls.webUrls.length === 0
+          ? "🎬 正在解析 YouTube 视频..."
+          : "🌐 正在读取链接并分析..."
+        : "⏳ 思考中...";
+
     // 先立刻占位回复，拿到 inline_message_id 后再流式刷新
     const sent = await ctx.api.answerGuestQuery(guestQueryId, {
       type: "article",
       id: `guest_${msg.message_id}`,
       title: "Gemini",
       input_message_content: {
-        message_text: "⏳ 思考中...",
+        message_text: guestPlaceholderText,
       },
     });
 
@@ -1333,7 +1468,9 @@ export function createBot({
           : undefined;
 
       let promptText = rawText;
-      if (quotedText) {
+      if (urls.allUrls.length > 0 && (!rawText || isBareUrlText(rawText))) {
+        promptText = buildLinkSummaryPrompt(urls);
+      } else if (quotedText) {
         promptText = `[引用的聊天消息：${quotedText}]\n\n${rawText || "请根据上方引用的消息回复。"}`;
       } else if (!promptText) {
         promptText = attachment
@@ -1349,6 +1486,8 @@ export function createBot({
         history: [],
         userText: promptText,
         attachment,
+        youtubeUrls: urls.youtubeUrls,
+        urlContextEnabled: urls.webUrls.length > 0,
         systemPrompt: effectiveSystemPrompt,
         searchEnabled: state.searchEnabled,
         thinkingLevel: state.thinkingLevel,
@@ -1425,7 +1564,19 @@ export function createBot({
 
     await withChatLock(chatId, async () => {
       await ctx.api.sendChatAction(chatId, "typing").catch(() => undefined);
-      const placeholder = await ctx.reply("⏳ 思考中...");
+      const repliedText = (
+        msg.reply_to_message?.text ??
+        msg.reply_to_message?.caption ??
+        ""
+      ).trim();
+      const urls = extractUrls(rawText, repliedText);
+      const placeholderText =
+        urls.allUrls.length > 0 && !hasSupportedMedia && !hasUserSticker
+          ? urls.youtubeUrls.length > 0 && urls.webUrls.length === 0
+            ? "🎬 正在解析 YouTube 视频..."
+            : "🌐 正在读取链接并分析..."
+          : "⏳ 思考中...";
+      const placeholder = await ctx.reply(placeholderText);
 
       try {
         const attachment = hasSupportedMedia
@@ -1436,12 +1587,20 @@ export function createBot({
           ? `[用户发送了一张贴纸${msg.sticker?.emoji ? `（对应表情：${msg.sticker.emoji}）` : ""}${msg.sticker?.set_name ? `，来自贴纸包 ${msg.sticker.set_name}` : ""}] 请自然回应这张表情包。`
           : "";
 
-        const promptText =
+        let promptText =
           rawText ||
           stickerPrompt ||
           (msg.voice || msg.audio
             ? "请听懂并准确回应这段语音/音频内容。"
             : "请分析我发送的这个文件或图片，并给出清晰总结。");
+
+        if (!hasSupportedMedia && !hasUserSticker && urls.allUrls.length > 0) {
+          if (isBareUrlText(rawText)) {
+            promptText = buildLinkSummaryPrompt(urls);
+          } else if (repliedText && extractUrls(rawText).allUrls.length === 0) {
+            promptText = `[引用的聊天消息：${repliedText}]\n\n${rawText}`;
+          }
+        }
 
         const state = store.get(chatId);
         const memoryOwnerId = ctx.from?.id ?? chatId;
@@ -1465,6 +1624,8 @@ export function createBot({
           history: state.history,
           userText: promptText,
           attachment,
+          youtubeUrls: urls.youtubeUrls,
+          urlContextEnabled: urls.webUrls.length > 0,
           systemPrompt: effectiveSystemPrompt,
           searchEnabled: state.searchEnabled,
           thinkingLevel: state.thinkingLevel,

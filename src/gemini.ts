@@ -4,6 +4,7 @@ import {
   type Content,
   type Part,
   type ThinkingConfig,
+  type Tool,
 } from "@google/genai";
 import type {
   GeminiReplyResult,
@@ -12,6 +13,7 @@ import type {
   MediaAttachment,
   ThinkingLevelSetting,
 } from "./types.js";
+import { extractUrls, fetchFallbackWebContext } from "./urls.js";
 
 export const FALLBACK_MODELS = [
   "gemini-4-hydrogen",
@@ -37,6 +39,8 @@ export interface StreamReplyInput {
   history: HistoryMessage[];
   userText: string;
   attachment?: MediaAttachment;
+  youtubeUrls?: string[];
+  urlContextEnabled?: boolean;
   systemPrompt: string;
   searchEnabled: boolean;
   thinkingLevel?: ThinkingLevelSetting;
@@ -115,6 +119,14 @@ export class GeminiService implements GeminiClientLike {
         },
       });
     }
+    for (const ytUrl of input.youtubeUrls ?? []) {
+      currentParts.push({
+        fileData: {
+          fileUri: ytUrl,
+          mimeType: "video/mp4",
+        },
+      });
+    }
     currentParts.push({ text: input.userText });
     contents.push({ role: "user", parts: currentParts });
 
@@ -125,15 +137,25 @@ export class GeminiService implements GeminiClientLike {
     const sourcesMap = new Map<string, GroundingSource>();
 
     const thinkingConfig = buildThinkingConfig(input.model, input.thinkingLevel);
+    let useUrlContextTool = Boolean(input.urlContextEnabled);
+    let usedFallbackWebFetch = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const tools: Tool[] = [];
+      if (input.searchEnabled) {
+        tools.push({ googleSearch: {} });
+      }
+      if (useUrlContextTool) {
+        tools.push({ urlContext: {} });
+      }
+
       try {
         const stream = await this.ai.models.generateContentStream({
           model: input.model,
           contents,
           config: {
             systemInstruction: input.systemPrompt,
-            tools: input.searchEnabled ? [{ googleSearch: {} }] : undefined,
+            tools: tools.length > 0 ? tools : undefined,
             thinkingConfig,
           },
         });
@@ -174,11 +196,42 @@ export class GeminiService implements GeminiClientLike {
                 title: item.web?.title?.trim() || uri,
               });
             }
+
+            const urlMetadataList = candidate.urlContextMetadata?.urlMetadata ?? [];
+            for (const meta of urlMetadataList) {
+              const uri = meta.retrievedUrl;
+              if (!uri || sourcesMap.has(uri)) continue;
+              sourcesMap.set(uri, {
+                uri,
+                title: uri,
+              });
+            }
           }
         }
         break;
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
+        const isUrlContextUnsupported =
+          useUrlContextTool &&
+          !usedFallbackWebFetch &&
+          accumulated.length === 0 &&
+          /url_context|urlContext|Tool use with|INVALID_ARGUMENT/i.test(msg);
+
+        if (isUrlContextUnsupported) {
+          useUrlContextTool = false;
+          usedFallbackWebFetch = true;
+          const extracted = extractUrls(input.userText);
+          const fallbackContent = await fetchFallbackWebContext(extracted.webUrls);
+          if (fallbackContent) {
+            const lastContent = contents[contents.length - 1];
+            const lastTextPart = lastContent?.parts?.[lastContent.parts.length - 1];
+            if (lastTextPart && "text" in lastTextPart && typeof lastTextPart.text === "string") {
+              lastTextPart.text = `${lastTextPart.text}\n\n以下是抓取到的网页正文供参考：\n${fallbackContent}`;
+            }
+          }
+          continue;
+        }
+
         const isTransient503 = /503|UNAVAILABLE|Service Unavailable|high demand/i.test(msg);
         if (isTransient503 && accumulated.length === 0 && attempt < maxAttempts) {
           await new Promise((resolve) => setTimeout(resolve, attempt * 1500));

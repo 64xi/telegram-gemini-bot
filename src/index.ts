@@ -32,6 +32,7 @@ async function main(): Promise<void> {
     { command: "model", description: "查看并一键切换 Gemini 模型" },
     { command: "think", description: "调节思考深度（low 省钱极速 / medium / high / xhigh）" },
     { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
+    { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
     { command: "search", description: "开关 Google 联网搜索" },
     { command: "sticker", description: "开关表情包与动态表情功能" },
     { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
