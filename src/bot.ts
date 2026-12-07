@@ -636,10 +636,11 @@ export function createBot({
   // 缓存 Telegram Business 连接 ID -> 归属用户 ID（重启后按需通过 getBusinessConnection 恢复）
   const businessConnectionOwners = new Map<string, number>();
 
-  // 防重缓存：当 Guest Mode 与 Business Mode 同时开启且用户 @机器人用户名 时，避免双回复
+  // 防重缓存：当 Guest Mode 与 Business Mode 同时开启时，双向去重彻底杜绝双回复
   const recentGuestTriggers = new Map<string, number>();
-  const GUEST_DEDUP_TTL_MS = 15_000;
-  const GUEST_WAIT_WINDOW_MS = 250;
+  const recentBusinessTriggers = new Map<string, number>();
+  const SHARED_DEDUP_TTL_MS = 20_000;
+  const GUEST_WAIT_WINDOW_MS = 500;
 
   const makeSharedTriggerKey = (fromId: number | undefined, rawText: string): string | null => {
     const clean = rawText.trim();
@@ -647,29 +648,51 @@ export function createBot({
     return `${fromId}:${clean}`;
   };
 
+  const pruneDedupMap = (map: Map<string, number>, now: number): void => {
+    for (const [k, ts] of map.entries()) {
+      if (now - ts > SHARED_DEDUP_TTL_MS) {
+        map.delete(k);
+      }
+    }
+  };
+
   const markGuestTriggerHandled = (fromId: number | undefined, rawText: string): void => {
     const key = makeSharedTriggerKey(fromId, rawText);
     if (!key) return;
     const now = Date.now();
     recentGuestTriggers.set(key, now);
-    for (const [k, ts] of recentGuestTriggers.entries()) {
-      if (now - ts > GUEST_DEDUP_TTL_MS) {
-        recentGuestTriggers.delete(k);
-      }
-    }
+    pruneDedupMap(recentGuestTriggers, now);
   };
 
-  const wasHandledByGuestRecently = (fromId: number | undefined, rawText: string): boolean => {
+  const markBusinessTriggerHandled = (fromId: number | undefined, rawText: string): void => {
+    const key = makeSharedTriggerKey(fromId, rawText);
+    if (!key) return;
+    const now = Date.now();
+    recentBusinessTriggers.set(key, now);
+    pruneDedupMap(recentBusinessTriggers, now);
+  };
+
+  const wasHandledInMapRecently = (
+    map: Map<string, number>,
+    fromId: number | undefined,
+    rawText: string
+  ): boolean => {
     const key = makeSharedTriggerKey(fromId, rawText);
     if (!key) return false;
-    const ts = recentGuestTriggers.get(key);
+    const ts = map.get(key);
     if (!ts) return false;
-    if (Date.now() - ts > GUEST_DEDUP_TTL_MS) {
-      recentGuestTriggers.delete(key);
+    if (Date.now() - ts > SHARED_DEDUP_TTL_MS) {
+      map.delete(key);
       return false;
     }
     return true;
   };
+
+  const wasHandledByGuestRecently = (fromId: number | undefined, rawText: string): boolean =>
+    wasHandledInMapRecently(recentGuestTriggers, fromId, rawText);
+
+  const wasHandledByBusinessRecently = (fromId: number | undefined, rawText: string): boolean =>
+    wasHandledInMapRecently(recentBusinessTriggers, fromId, rawText);
 
   const findLinkedBusinessPair = (
     callerUserId: number,
@@ -1704,6 +1727,9 @@ export function createBot({
     if (!userId) return;
 
     const fullRawText = (msg.text ?? msg.caption ?? "").trim();
+    if (wasHandledByBusinessRecently(userId, fullRawText)) {
+      return;
+    }
     markGuestTriggerHandled(userId, fullRawText);
 
     const rawText = stripBotMention(fullRawText, ctx.me.username);
@@ -2100,8 +2126,11 @@ export function createBot({
     const senderName = formatBusinessSenderName(msg.from, ownerUserId);
     const rawText = (msg.text ?? msg.caption ?? "").trim();
     const replied = msg.reply_to_message;
-    const isReplyToBot =
-      replied?.sender_business_bot?.id === ctx.me.id || replied?.from?.id === ctx.me.id;
+    const isReplyToBusinessBot = replied?.sender_business_bot?.id === ctx.me.id;
+    const isReplyToGuestBot = Boolean(
+      replied && replied.from?.id === ctx.me.id && !replied.sender_business_bot
+    );
+    const isReplyToBot = isReplyToBusinessBot || isReplyToGuestBot;
     const isTriggered =
       isReplyToBot || matchesBusinessTrigger(rawText, ctx.me.username, config.businessTriggers);
 
@@ -2120,251 +2149,264 @@ export function createBot({
       return;
     }
 
-    // 若消息包含 @机器人用户名 且同时开启了 Guest Mode，短暂等待让 guest_message 抢先去重，避免双回复
-    const mentionsBotUsername = Boolean(
-      ctx.me.username && new RegExp(`@${escapeRegExp(ctx.me.username)}\\b`, "i").test(rawText)
-    );
-    if (mentionsBotUsername) {
+    const executeBusinessReply = async (): Promise<void> => {
       if (wasHandledByGuestRecently(msg.from?.id, rawText)) {
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, GUEST_WAIT_WINDOW_MS));
-      if (wasHandledByGuestRecently(msg.from?.id, rawText)) {
-        return;
-      }
-    }
+      markBusinessTriggerHandled(msg.from?.id, rawText);
 
-    const cleanedQuestion = stripBusinessTriggers(rawText, ctx.me.username, config.businessTriggers);
-    const lowerCmd = cleanedQuestion.toLowerCase();
+      const cleanedQuestion = stripBusinessTriggers(rawText, ctx.me.username, config.businessTriggers);
+      const lowerCmd = cleanedQuestion.toLowerCase();
 
-    // 快捷查看该好友私聊的旁听记忆状态
-    if (["/status", "状态", "记忆状态"].includes(lowerCmd)) {
-      const bizState = store.getBusinessState(ownerUserId, peerChatId);
-      const summaryInfo = bizState.summary
-        ? `已生成（约 ${bizState.summary.length} 字）`
-        : "暂无（超过上限自动压缩生成）";
-      await ctx.api
-        .sendMessage(
-          peerChatId,
-          [
-            "📊 <b>当前私聊共享记忆状态</b>",
-            `• 近期原文缓冲：<b>${bizState.recentMessages.length}</b> / ${config.businessMaxRecentMessages} 条`,
-            `• 待压缩溢出队列：<b>${bizState.pendingOverflow.length}</b> / ${config.businessSummarizeBatchSize} 条`,
-            `• 远期前情提要：${summaryInfo}`,
-            `• 当前触发词：${[...config.businessTriggers, ctx.me.username ? `@${ctx.me.username}` : ""].filter(Boolean).map((t) => `<code>${escapeHtml(t)}</code>`).join(" / ")}`,
-          ].join("\n"),
-          {
-            business_connection_id: businessConnectionId,
-            parse_mode: "HTML",
-            reply_parameters: { message_id: msg.message_id },
-          }
-        )
-        .catch(() => undefined);
-      return;
-    }
-
-    // 清空该好友私聊的旁听缓冲与前情摘要（仅 Business 主人可执行）
-    if (["/reset", "/clear", "清空记忆", "重置记忆"].includes(lowerCmd)) {
-      if (msg.from?.id !== ownerUserId) {
+      // 快捷查看该好友私聊的旁听记忆状态
+      if (["/status", "状态", "记忆状态"].includes(lowerCmd)) {
+        const bizState = store.getBusinessState(ownerUserId, peerChatId);
+        const summaryInfo = bizState.summary
+          ? `已生成（约 ${bizState.summary.length} 字）`
+          : "暂无（超过上限自动压缩生成）";
         await ctx.api
-          .sendMessage(peerChatId, "⛔ 仅账号主人可以清空当前私聊的共享记忆。", {
+          .sendMessage(
+            peerChatId,
+            [
+              "📊 <b>当前私聊共享记忆状态</b>",
+              `• 近期原文缓冲：<b>${bizState.recentMessages.length}</b> / ${config.businessMaxRecentMessages} 条`,
+              `• 待压缩溢出队列：<b>${bizState.pendingOverflow.length}</b> / ${config.businessSummarizeBatchSize} 条`,
+              `• 远期前情提要：${summaryInfo}`,
+              `• 当前触发词：${[...config.businessTriggers, ctx.me.username ? `@${ctx.me.username}` : ""].filter(Boolean).map((t) => `<code>${escapeHtml(t)}</code>`).join(" / ")}`,
+            ].join("\n"),
+            {
+              business_connection_id: businessConnectionId,
+              parse_mode: "HTML",
+              reply_parameters: { message_id: msg.message_id },
+            }
+          )
+          .catch(() => undefined);
+        return;
+      }
+
+      // 清空该好友私聊的旁听缓冲与前情摘要（仅 Business 主人可执行）
+      if (["/reset", "/clear", "清空记忆", "重置记忆"].includes(lowerCmd)) {
+        if (msg.from?.id !== ownerUserId) {
+          await ctx.api
+            .sendMessage(peerChatId, "⛔ 仅账号主人可以清空当前私聊的共享记忆。", {
+              business_connection_id: businessConnectionId,
+              reply_parameters: { message_id: msg.message_id },
+            })
+            .catch(() => undefined);
+          return;
+        }
+        store.resetBusinessState(ownerUserId, peerChatId);
+        await ctx.api
+          .sendMessage(peerChatId, "🧹 已清空当前私聊的旁听记录与前情提要。", {
             business_connection_id: businessConnectionId,
             reply_parameters: { message_id: msg.message_id },
           })
           .catch(() => undefined);
         return;
       }
-      store.resetBusinessState(ownerUserId, peerChatId);
-      await ctx.api
-        .sendMessage(peerChatId, "🧹 已清空当前私聊的旁听记录与前情提要。", {
+
+      await withKeyLock(`biz:${ownerUserId}:${peerChatId}`, async () => {
+        const ownerState = store.get(ownerUserId);
+        const quotedText =
+          replied && !isReplyToBot ? (replied.text ?? replied.caption ?? "").trim() : "";
+
+        const hasOwnMedia = Boolean(
+          msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
+        );
+        const hasRepliedMedia = Boolean(
+          replied &&
+            (replied.photo ||
+              replied.voice ||
+              replied.audio ||
+              replied.document ||
+              replied.video ||
+              replied.video_note)
+        );
+
+        const urls = extractUrls(cleanedQuestion, quotedText);
+        const placeholderText =
+          urls.allUrls.length > 0 && !hasOwnMedia && !hasRepliedMedia
+            ? urls.youtubeUrls.length > 0 && urls.webUrls.length === 0
+              ? "🎬 正在解析 YouTube 视频..."
+              : "🌐 正在读取链接并分析..."
+            : "⏳ 思考中...";
+
+        await ctx.api
+          .sendChatAction(peerChatId, "typing", { business_connection_id: businessConnectionId })
+          .catch(() => undefined);
+
+        const placeholder = await ctx.api.sendMessage(peerChatId, placeholderText, {
           business_connection_id: businessConnectionId,
           reply_parameters: { message_id: msg.message_id },
-        })
-        .catch(() => undefined);
+        });
+
+        try {
+          // 先检查溢出旧消息是否达到压缩批次，达到则顺手压缩合并进前情提要
+          const bizState = await maybeCompressBusinessSummary(
+            ownerUserId,
+            peerChatId,
+            ownerState.model
+          );
+
+          const attachment = hasOwnMedia
+            ? await extractMediaAttachment(ctx, config, msg)
+            : hasRepliedMedia
+              ? await extractMediaAttachment(ctx, config, replied)
+              : undefined;
+
+          let effectiveQuestion = cleanedQuestion;
+          if (urls.allUrls.length > 0 && (!cleanedQuestion || isBareUrlText(cleanedQuestion))) {
+            effectiveQuestion = buildLinkSummaryPrompt(urls);
+          } else if (!effectiveQuestion) {
+            effectiveQuestion = attachment
+              ? "请结合聊天语境分析这张图片或文件并自然回复。"
+              : "对方刚才叫了你但没写具体问题，请结合上面的聊天语境自然简短地接一句。";
+          }
+
+          const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
+            peerChatId,
+            config.defaultSystemPrompt,
+            ownerUserId
+          );
+          const withMemory = buildSystemPromptWithMemories(resolvedSystemPrompt, ownerState.memories);
+          const businessRolePrompt = `${withMemory}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」，请结合上下文自然、简明地回应当前提问，不要机械复述聊天记录。`;
+          const effectiveSystemPrompt = ownerState.stickerEnabled
+            ? `${businessRolePrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+            : businessRolePrompt;
+
+          const promptText = buildBusinessContextPrompt(
+            bizState,
+            senderName,
+            effectiveQuestion,
+            quotedText || undefined
+          );
+
+          let lastEditTime = 0;
+          let lastEditedLen = 0;
+
+          const result = await gemini.streamReply({
+            model: ownerState.model,
+            history: [],
+            userText: promptText,
+            attachment,
+            youtubeUrls: urls.youtubeUrls,
+            urlContextEnabled: urls.webUrls.length > 0,
+            systemPrompt: effectiveSystemPrompt,
+            searchEnabled: ownerState.searchEnabled,
+            thinkingLevel: ownerState.thinkingLevel,
+            onTextDelta: async (accumulated) => {
+              const now = Date.now();
+              if (
+                now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
+                accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
+              ) {
+                return;
+              }
+              lastEditTime = now;
+              lastEditedLen = accumulated.length;
+
+              const cleanPreview = stripPendingControlTags(accumulated);
+              const preview =
+                cleanPreview.length > 3800
+                  ? `${cleanPreview.slice(0, 3800)}...\n\n⏳ 生成中...`
+                  : `${cleanPreview} ▌`;
+
+              await ctx.api
+                .editMessageText(peerChatId, placeholder.message_id, preview, {
+                  business_connection_id: businessConnectionId,
+                  link_preview_options: { is_disabled: true },
+                })
+                .catch(() => undefined);
+            },
+          });
+
+          const directives = extractReplyDirectives(result.text);
+          const stickerFileId =
+            ownerState.stickerEnabled && directives.stickerEmoji
+              ? stickers.pickStickerByEmoji(directives.stickerEmoji)
+              : undefined;
+          const bodyText =
+            directives.cleanText || (!stickerFileId ? directives.stickerEmoji || result.text : "");
+
+          if (bodyText) {
+            const finalMarkdown = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
+            await sendBusinessFormattedReply(
+              ctx,
+              peerChatId,
+              businessConnectionId,
+              finalMarkdown,
+              stickers,
+              ownerState.stickerEnabled,
+              placeholder.message_id
+            );
+          } else {
+            await ctx.api
+              .editMessageText(peerChatId, placeholder.message_id, directives.stickerEmoji || "✨", {
+                business_connection_id: businessConnectionId,
+              })
+              .catch(() => undefined);
+          }
+
+          if (stickerFileId) {
+            await ctx.api
+              .sendSticker(peerChatId, stickerFileId, {
+                business_connection_id: businessConnectionId,
+              })
+              .catch(() => undefined);
+          }
+
+          // 把本轮触发消息和机器人回复都记入共享原文缓冲，方便后续追问
+          if (logText) {
+            store.appendBusinessMessage(ownerUserId, peerChatId, {
+              senderName,
+              isBot: false,
+              text: logText,
+              timestamp: Date.now(),
+            });
+          }
+          const botReplyLog = directives.cleanText || directives.stickerEmoji || result.text;
+          store.appendBusinessMessage(ownerUserId, peerChatId, {
+            senderName: ctx.me.first_name || "AI",
+            isBot: true,
+            text: botReplyLog,
+            timestamp: Date.now(),
+          });
+
+          store.recordUsage(ownerUserId, result.inputTokens, result.outputTokens, ownerState.model);
+        } catch (error) {
+          const errText = formatGeminiError(error);
+          await ctx.api
+            .editMessageText(peerChatId, placeholder.message_id, errText, {
+              business_connection_id: businessConnectionId,
+            })
+            .catch(async () => {
+              await ctx.api
+                .sendMessage(peerChatId, errText, { business_connection_id: businessConnectionId })
+                .catch(() => undefined);
+            });
+        }
+      });
+    };
+
+    // 若消息包含 @机器人用户名 或 回复的是 Guest Mode 气泡，Telegram 很可能同时推送 guest_message：
+    // 采用「非阻塞短延时让位」——不卡住 grammy 轮询队列，让紧随其后的 guest_message 抢先完成去重；
+    // 若 Guest Mode 未开启或调用者不在白名单导致 guest_message 未接管，延时后自动由 Business Mode 兜底回复。
+    const mentionsBotUsername = Boolean(
+      ctx.me.username && new RegExp(`@${escapeRegExp(ctx.me.username)}\\b`, "i").test(rawText)
+    );
+    if (mentionsBotUsername || isReplyToGuestBot) {
+      if (wasHandledByGuestRecently(msg.from?.id, rawText)) {
+        return;
+      }
+      setTimeout(() => {
+        void executeBusinessReply().catch((err) => {
+          console.error("[Business Deferred Reply Error]", err);
+        });
+      }, GUEST_WAIT_WINDOW_MS);
       return;
     }
 
-    await withKeyLock(`biz:${ownerUserId}:${peerChatId}`, async () => {
-      const ownerState = store.get(ownerUserId);
-      const quotedText =
-        replied && !isReplyToBot ? (replied.text ?? replied.caption ?? "").trim() : "";
-
-      const hasOwnMedia = Boolean(
-        msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
-      );
-      const hasRepliedMedia = Boolean(
-        replied &&
-          (replied.photo ||
-            replied.voice ||
-            replied.audio ||
-            replied.document ||
-            replied.video ||
-            replied.video_note)
-      );
-
-      const urls = extractUrls(cleanedQuestion, quotedText);
-      const placeholderText =
-        urls.allUrls.length > 0 && !hasOwnMedia && !hasRepliedMedia
-          ? urls.youtubeUrls.length > 0 && urls.webUrls.length === 0
-            ? "🎬 正在解析 YouTube 视频..."
-            : "🌐 正在读取链接并分析..."
-          : "⏳ 思考中...";
-
-      await ctx.api
-        .sendChatAction(peerChatId, "typing", { business_connection_id: businessConnectionId })
-        .catch(() => undefined);
-
-      const placeholder = await ctx.api.sendMessage(peerChatId, placeholderText, {
-        business_connection_id: businessConnectionId,
-        reply_parameters: { message_id: msg.message_id },
-      });
-
-      try {
-        // 先检查溢出旧消息是否达到压缩批次，达到则顺手压缩合并进前情提要
-        const bizState = await maybeCompressBusinessSummary(
-          ownerUserId,
-          peerChatId,
-          ownerState.model
-        );
-
-        const attachment = hasOwnMedia
-          ? await extractMediaAttachment(ctx, config, msg)
-          : hasRepliedMedia
-            ? await extractMediaAttachment(ctx, config, replied)
-            : undefined;
-
-        let effectiveQuestion = cleanedQuestion;
-        if (urls.allUrls.length > 0 && (!cleanedQuestion || isBareUrlText(cleanedQuestion))) {
-          effectiveQuestion = buildLinkSummaryPrompt(urls);
-        } else if (!effectiveQuestion) {
-          effectiveQuestion = attachment
-            ? "请结合聊天语境分析这张图片或文件并自然回复。"
-            : "对方刚才叫了你但没写具体问题，请结合上面的聊天语境自然简短地接一句。";
-        }
-
-        const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
-          peerChatId,
-          config.defaultSystemPrompt,
-          ownerUserId
-        );
-        const withMemory = buildSystemPromptWithMemories(resolvedSystemPrompt, ownerState.memories);
-        const businessRolePrompt = `${withMemory}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」，请结合上下文自然、简明地回应当前提问，不要机械复述聊天记录。`;
-        const effectiveSystemPrompt = ownerState.stickerEnabled
-          ? `${businessRolePrompt}\n\n${stickers.buildPromptAddendum("chat")}`
-          : businessRolePrompt;
-
-        const promptText = buildBusinessContextPrompt(
-          bizState,
-          senderName,
-          effectiveQuestion,
-          quotedText || undefined
-        );
-
-        let lastEditTime = 0;
-        let lastEditedLen = 0;
-
-        const result = await gemini.streamReply({
-          model: ownerState.model,
-          history: [],
-          userText: promptText,
-          attachment,
-          youtubeUrls: urls.youtubeUrls,
-          urlContextEnabled: urls.webUrls.length > 0,
-          systemPrompt: effectiveSystemPrompt,
-          searchEnabled: ownerState.searchEnabled,
-          thinkingLevel: ownerState.thinkingLevel,
-          onTextDelta: async (accumulated) => {
-            const now = Date.now();
-            if (
-              now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
-              accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
-            ) {
-              return;
-            }
-            lastEditTime = now;
-            lastEditedLen = accumulated.length;
-
-            const cleanPreview = stripPendingControlTags(accumulated);
-            const preview =
-              cleanPreview.length > 3800
-                ? `${cleanPreview.slice(0, 3800)}...\n\n⏳ 生成中...`
-                : `${cleanPreview} ▌`;
-
-            await ctx.api
-              .editMessageText(peerChatId, placeholder.message_id, preview, {
-                business_connection_id: businessConnectionId,
-                link_preview_options: { is_disabled: true },
-              })
-              .catch(() => undefined);
-          },
-        });
-
-        const directives = extractReplyDirectives(result.text);
-        const stickerFileId =
-          ownerState.stickerEnabled && directives.stickerEmoji
-            ? stickers.pickStickerByEmoji(directives.stickerEmoji)
-            : undefined;
-        const bodyText =
-          directives.cleanText || (!stickerFileId ? directives.stickerEmoji || result.text : "");
-
-        if (bodyText) {
-          const finalMarkdown = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
-          await sendBusinessFormattedReply(
-            ctx,
-            peerChatId,
-            businessConnectionId,
-            finalMarkdown,
-            stickers,
-            ownerState.stickerEnabled,
-            placeholder.message_id
-          );
-        } else {
-          await ctx.api
-            .editMessageText(peerChatId, placeholder.message_id, directives.stickerEmoji || "✨", {
-              business_connection_id: businessConnectionId,
-            })
-            .catch(() => undefined);
-        }
-
-        if (stickerFileId) {
-          await ctx.api
-            .sendSticker(peerChatId, stickerFileId, {
-              business_connection_id: businessConnectionId,
-            })
-            .catch(() => undefined);
-        }
-
-        // 把本轮触发消息和机器人回复都记入共享原文缓冲，方便后续追问
-        if (logText) {
-          store.appendBusinessMessage(ownerUserId, peerChatId, {
-            senderName,
-            isBot: false,
-            text: logText,
-            timestamp: Date.now(),
-          });
-        }
-        const botReplyLog = directives.cleanText || directives.stickerEmoji || result.text;
-        store.appendBusinessMessage(ownerUserId, peerChatId, {
-          senderName: ctx.me.first_name || "AI",
-          isBot: true,
-          text: botReplyLog,
-          timestamp: Date.now(),
-        });
-
-        store.recordUsage(ownerUserId, result.inputTokens, result.outputTokens, ownerState.model);
-      } catch (error) {
-        const errText = formatGeminiError(error);
-        await ctx.api
-          .editMessageText(peerChatId, placeholder.message_id, errText, {
-            business_connection_id: businessConnectionId,
-          })
-          .catch(async () => {
-            await ctx.api
-              .sendMessage(peerChatId, errText, { business_connection_id: businessConnectionId })
-              .catch(() => undefined);
-          });
-      }
-    });
+    await executeBusinessReply();
   });
 
   bot.catch((err) => {

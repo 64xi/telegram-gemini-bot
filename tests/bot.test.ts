@@ -1202,34 +1202,73 @@ describe("Telegram bot integration", () => {
     });
     expect(streamCalls).toHaveLength(0);
 
-    // 模拟 Telegram 对同一条 "@gemini_test_bot 今晚几点打游戏" 同时下发 guest_message 和 business_message
-    await Promise.all([
-      bot.handleUpdate({
-        update_id: 2,
-        guest_message: {
-          message_id: 2,
-          date: Math.floor(Date.now() / 1000),
-          guest_query_id: "gq_dedup_1",
-          chat: { id: 555, type: "private", first_name: "小美" },
-          from: { id: 111, is_bot: false, first_name: "Owner" },
-          text: "@gemini_test_bot 今晚几点打游戏",
-        },
-      }),
-      bot.handleUpdate({
-        update_id: 3,
-        business_message: {
-          message_id: 2,
-          date: Math.floor(Date.now() / 1000),
-          business_connection_id: "bc_owner_111",
-          chat: { id: 555, type: "private", first_name: "小美" },
-          from: { id: 111, is_bot: false, first_name: "Owner" },
-          text: "@gemini_test_bot 今晚几点打游戏",
-        },
-      }),
-    ]);
+    // 模拟真实 grammy 顺序轮询：business_message 先到达，紧接着 guest_message 到达
+    await bot.handleUpdate({
+      update_id: 2,
+      business_message: {
+        message_id: 2,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private", first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 今晚几点打游戏",
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 3,
+      guest_message: {
+        message_id: 2,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_dedup_1",
+        chat: { id: 555, type: "private", first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot 今晚几点打游戏",
+      },
+    });
 
-    // 只应调用 Gemini 1 次（绝不双回复），且 Guest Mode 回复里能看到 Business 旁听记录！
-    expect(streamCalls).toHaveLength(1);
+    // 同时测试「直接引用回复 Guest Mode 气泡（不含 @机器人）」且 business_message 先到达的场景
+    await bot.handleUpdate({
+      update_id: 4,
+      business_message: {
+        message_id: 4,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private", first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "好的喵",
+        reply_to_message: {
+          message_id: 3,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 555, type: "private", first_name: "小美" },
+          from: { id: 999999, is_bot: true, first_name: "GeminiTestBot" },
+          text: "别慌别慌",
+        },
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 5,
+      guest_message: {
+        message_id: 4,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_dedup_2",
+        chat: { id: 555, type: "private", first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "好的喵",
+        reply_to_message: {
+          message_id: 3,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 555, type: "private", first_name: "小美" },
+          from: { id: 999999, is_bot: true, first_name: "GeminiTestBot" },
+          text: "别慌别慌",
+        },
+      },
+    });
+
+    // 等待超过非阻塞让位窗口（500ms），确认 business_message 不会补发第二次回复
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    // 两轮都只应各调用 Gemini 1 次（总计 2 次，绝不双回复），且 Guest Mode 回复里能看到 Business 旁听记录！
+    expect(streamCalls).toHaveLength(2);
     expect(streamCalls[0].userText).toContain("今晚九点打瓦罗兰特");
     expect(store.getBusinessState(111, 555).recentMessages.at(-1)?.isBot).toBe(true);
   });
