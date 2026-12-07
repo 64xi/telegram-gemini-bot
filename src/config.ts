@@ -16,6 +16,16 @@ export function parseThinkingLevel(
   return fallback;
 }
 
+function validateTimeZone(raw: string | undefined): string {
+  const candidate = raw?.trim() || "Asia/Shanghai";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    return candidate;
+  } catch {
+    return "Asia/Shanghai";
+  }
+}
+
 function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
@@ -154,6 +164,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     businessMaxRecentMessages: parsePositiveInt(env.BUSINESS_MAX_RECENT_MESSAGES, 80),
     businessSummarizeBatchSize: parsePositiveInt(env.BUSINESS_SUMMARIZE_BATCH_SIZE, 30),
     businessSummaryModel: env.BUSINESS_SUMMARY_MODEL?.trim() || null,
+    timeZone: validateTimeZone(env.TIMEZONE),
+    maxRemindersPerUser: parsePositiveInt(env.MAX_REMINDERS_PER_USER, 30),
     dataDir: path.resolve(env.DATA_DIR?.trim() || "./data"),
   };
 }

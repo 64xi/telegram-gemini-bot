@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBot, matchesBusinessTrigger, stripBusinessTriggers } from "../src/bot.js";
+import {
+  createBot,
+  matchesBusinessTrigger,
+  processDueReminders,
+  stripBusinessTriggers,
+} from "../src/bot.js";
 import {
   loadConfig,
   parseAdminUserIds,
@@ -21,6 +26,12 @@ import {
   type StreamReplyInput,
 } from "../src/gemini.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
+import {
+  ReminderStore,
+  formatZonedDateTime,
+  parseReminderSpec,
+  shouldEnableSearchForAiReminder,
+} from "../src/reminders.js";
 import { extractUrls, isBareUrlText, isPrivateOrUnsafeHost, isYouTubeUrl } from "../src/urls.js";
 import {
   StickerCatalog,
@@ -281,6 +292,8 @@ describe("Telegram bot integration", () => {
       businessMaxRecentMessages: options?.businessMaxRecentMessages ?? 80,
       businessSummarizeBatchSize: options?.businessSummarizeBatchSize ?? 30,
       businessSummaryModel: null,
+      timeZone: "Asia/Shanghai",
+      maxRemindersPerUser: 30,
       dataDir,
     };
 
@@ -314,7 +327,13 @@ describe("Telegram bot integration", () => {
       ...options?.geminiOverride,
     };
 
-    const bot = createBot({ config, store, gemini, stickers: options?.stickers });
+    const reminders = new ReminderStore({
+      dataDir,
+      timeZone: config.timeZone,
+      maxRemindersPerUser: config.maxRemindersPerUser,
+    });
+
+    const bot = createBot({ config, store, gemini, stickers: options?.stickers, reminders });
     bot.botInfo = {
       id: 999999,
       is_bot: true,
@@ -374,7 +393,7 @@ describe("Telegram bot integration", () => {
       return { ok: true, result: true } as never;
     });
 
-    return { bot, store, gemini, streamCalls, apiCalls };
+    return { bot, config, store, gemini, reminders, streamCalls, apiCalls };
   }
 
   function makeTextUpdate(updateId: number, userId: number, text: string) {
@@ -1272,6 +1291,76 @@ describe("Telegram bot integration", () => {
     expect(streamCalls[0].userText).toContain("今晚九点打瓦罗兰特");
     expect(store.getBusinessState(111, 555).recentMessages.at(-1)?.isBot).toBe(true);
   });
+
+  it("creates, lists, deletes, and fires plain & daily AI reminders (including Business Mode)", async () => {
+    const { bot, config, store, gemini, reminders, streamCalls, apiCalls } = setupTestBot([111]);
+
+    // 1. 普通单次提醒
+    await bot.handleUpdate(makeTextUpdate(1, 111, "/remind 10m 取楼下快递"));
+    // 2. 每日 AI 早报提醒
+    await bot.handleUpdate(makeTextUpdate(2, 111, "/remind 每天 08:30 ai 联网汇总今日 AI 热点"));
+    // 3. 在好友私聊 Business 模式中用 @哈基米 /remind 创建提醒
+    await bot.handleUpdate({
+      update_id: 3,
+      business_message: {
+        message_id: 3,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private", first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@哈基米 /remind 5m 提醒点奶茶",
+      },
+    });
+
+    expect(reminders.listByUser(111)).toHaveLength(3);
+
+    // 列表查看
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(4, 111, "/remind list"));
+    const listText = String(apiCalls.at(-1)?.payload.text);
+    expect(listText).toContain("取楼下快递");
+    expect(listText).toContain("联网汇总今日 AI 热点");
+    expect(listText).toContain("提醒点奶茶");
+
+    // 模拟未来时间一次性到期触发所有 3 条提醒
+    apiCalls.length = 0;
+    const futureMs = Date.now() + 48 * 60 * 60 * 1000;
+    const fired = await processDueReminders(
+      bot,
+      { config, store, gemini, reminders },
+      futureMs
+    );
+    expect(fired).toBe(3);
+
+    // 普通提醒和 Business 提醒都已发出，且每日 AI 早报触发了 Gemini + 自动开启搜索 + 推进到下一天
+    expect(
+      apiCalls.some(
+        (c) => c.method === "sendMessage" && c.payload.chat_id === 111 && String(c.payload.text).includes("取楼下快递")
+      )
+    ).toBe(true);
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "sendMessage" &&
+          c.payload.chat_id === 555 &&
+          c.payload.business_connection_id === "bc_owner_111" &&
+          String(c.payload.text).includes("提醒点奶茶")
+      )
+    ).toBe(true);
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].searchEnabled).toBe(true);
+    expect(streamCalls[0].thinkingLevel).toBe("low");
+
+    // 两条单次提醒已自动清除，每日循环提醒已推进到未来时间继续保留
+    const remaining = reminders.listByUser(111);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].repeat).toBe("daily");
+    expect(remaining[0].nextRunAt).toBeGreaterThan(futureMs);
+
+    // 删除剩余提醒
+    await bot.handleUpdate(makeTextUpdate(5, 111, "/remind del 1"));
+    expect(reminders.listByUser(111)).toHaveLength(0);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1439,5 +1528,31 @@ describe("StickerCatalog & intent utilities", () => {
 
     expect(stripBusinessTriggers("@哈基米 帮我评评理", "hachimi_ai_bot", triggers)).toBe("帮我评评理");
     expect(stripBusinessTriggers("@AI 今天天气", "hachimi_ai_bot", triggers)).toBe("今天天气");
+  });
+
+  it("parses relative, absolute, daily, and AI reminder specs accurately in Asia/Shanghai", () => {
+    // 2026-12-07 15:00:00+08:00 == 2026-12-07T07:00:00Z
+    const nowMs = Date.parse("2026-12-07T07:00:00Z");
+
+    const rel = parseReminderSpec("1h30m 关火", nowMs, "Asia/Shanghai");
+    expect(rel).not.toBeNull();
+    expect(rel?.repeat).toBe("once");
+    expect(rel?.kind).toBe("plain");
+    expect(rel?.text).toBe("关火");
+    expect(formatZonedDateTime(rel!.nextRunAt, "Asia/Shanghai")).toBe("2026-12-07 16:30");
+
+    const clockLater = parseReminderSpec("18:30 下班打卡", nowMs, "Asia/Shanghai");
+    expect(formatZonedDateTime(clockLater!.nextRunAt, "Asia/Shanghai")).toBe("2026-12-07 18:30");
+
+    // 09:00 今天已过 -> 自动顺延明天 09:00
+    const dailyAi = parseReminderSpec("每天 09:00 [ai] 联网总结今日科技新闻", nowMs, "Asia/Shanghai");
+    expect(dailyAi?.repeat).toBe("daily");
+    expect(dailyAi?.kind).toBe("ai");
+    expect(dailyAi?.dailyTime).toBe("09:00");
+    expect(formatZonedDateTime(dailyAi!.nextRunAt, "Asia/Shanghai")).toBe("2026-12-08 09:00");
+    expect(shouldEnableSearchForAiReminder(dailyAi!.text)).toBe(true);
+
+    const explicitDate = parseReminderSpec("2026-12-10 10:15 牙医复诊", nowMs, "Asia/Shanghai");
+    expect(formatZonedDateTime(explicitDate!.nextRunAt, "Asia/Shanghai")).toBe("2026-12-10 10:15");
   });
 });

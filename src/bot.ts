@@ -9,6 +9,12 @@ import {
 import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
 import { estimateUsageCost, formatUsd } from "./pricing.js";
 import {
+  ReminderStore,
+  formatZonedDateTime,
+  parseReminderSpec,
+  shouldEnableSearchForAiReminder,
+} from "./reminders.js";
+import {
   StickerCatalog,
   extractReplyDirectives,
   parseGuestStickerIntent,
@@ -33,6 +39,7 @@ export interface BotDependencies {
   store: ChatStore;
   gemini: GeminiClientLike;
   stickers?: StickerCatalog;
+  reminders?: ReminderStore;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -611,6 +618,11 @@ export function createBot({
   store,
   gemini,
   stickers = new StickerCatalog(),
+  reminders = new ReminderStore({
+    dataDir: config.dataDir,
+    timeZone: config.timeZone,
+    maxRemindersPerUser: config.maxRemindersPerUser,
+  }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -840,6 +852,7 @@ export function createBot({
       "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
       "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
+      "• /remind — 定时提醒与每日 AI 早报（如 <code>/remind 30m 拿快递</code>、<code>/remind 每天 09:00 ai 早报</code>）",
       "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
@@ -1028,6 +1041,136 @@ export function createBot({
       const msg = error instanceof Error ? error.message : String(error);
       await ctx.reply(`⚠️ ${msg}`);
     }
+  });
+
+  const handleRemindSubcommand = async (params: {
+    rawArg: string;
+    chatId: number;
+    userId: number;
+    businessConnectionId?: string;
+    sendReply: (htmlText: string) => Promise<void>;
+  }): Promise<void> => {
+    const arg = params.rawArg.trim();
+    const scopeChatId = params.businessConnectionId ? params.chatId : undefined;
+
+    const renderList = (): string => {
+      const items =
+        scopeChatId !== undefined
+          ? reminders.listByChat(scopeChatId, params.userId)
+          : reminders.listByUser(params.userId);
+      const lines = [
+        `⏰ <b>定时提醒与 AI 任务列表（${items.length} / ${config.maxRemindersPerUser}）</b>`,
+        `<i>当前时区：${escapeHtml(config.timeZone)}</i>`,
+        "",
+      ];
+
+      if (items.length === 0) {
+        lines.push("• （当前暂无生效中的提醒）");
+      } else {
+        items.forEach((item, idx) => {
+          const repeatBadge = item.repeat === "daily" ? `🔁 每天 ${item.dailyTime}` : "⏰ 单次";
+          const kindBadge = item.kind === "ai" ? "🤖 AI任务" : "🔔 提醒";
+          const whenStr = formatZonedDateTime(item.nextRunAt, config.timeZone);
+          lines.push(
+            `${idx + 1}. [${repeatBadge} · ${kindBadge}] <code>${whenStr}</code>\n    ${escapeHtml(truncateText(item.text, 160))}`
+          );
+        });
+      }
+
+      lines.push(
+        "",
+        "<b>用法示例：</b>",
+        "• <code>/remind 30m 拿快递</code>（支持 <code>10s</code> / <code>30m</code> / <code>2h</code> / <code>1h30m</code> / <code>半小时</code> / <code>1天</code>）",
+        "• <code>/remind 18:30 下班打卡</code> 或 <code>/remind 明天 09:00 开会</code>",
+        "• <code>/remind 2026-12-08 09:00 体检</code>",
+        "• <code>/remind 每天 09:00 提醒我喝水</code>",
+        "• <code>/remind 每天 08:30 ai 联网汇总今日 AI 科技热点</code>（前缀加 <code>ai</code> 到点由 Gemini 生成推送）",
+        "• <code>/remind del 1</code> 删除 / <code>/remind clear</code> 清空"
+      );
+      return lines.join("\n");
+    };
+
+    if (!arg || arg.toLowerCase() === "list") {
+      await params.sendReply(renderList());
+      return;
+    }
+
+    const parsedHead = arg.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    const sub = (parsedHead?.[1] ?? "").toLowerCase();
+    const rest = (parsedHead?.[2] ?? "").trim();
+
+    if (["clear", "reset"].includes(sub) && !rest) {
+      const removedCount = reminders.clearForUser(params.userId, scopeChatId);
+      await params.sendReply(
+        removedCount > 0 ? `🧹 已清空 ${removedCount} 条定时提醒。` : "当前没有任何定时提醒需要清空。"
+      );
+      return;
+    }
+
+    if (["del", "rm", "delete", "remove", "cancel"].includes(sub)) {
+      const targetNum = Number.parseInt(rest, 10);
+      if (!Number.isSafeInteger(targetNum) || targetNum <= 0) {
+        await params.sendReply("⚠️ 请提供要删除的提醒编号，例如：<code>/remind del 1</code>");
+        return;
+      }
+      const removed = reminders.remove(params.userId, targetNum, scopeChatId);
+      if (!removed) {
+        await params.sendReply(`⚠️ 未找到编号为 ${targetNum} 的提醒，请先发 /remind 查看当前列表。`);
+        return;
+      }
+      await params.sendReply(`🗑️ 已取消提醒：${escapeHtml(removed.text)}`);
+      return;
+    }
+
+    const spec = parseReminderSpec(arg, Date.now(), config.timeZone);
+    if (!spec) {
+      await params.sendReply(
+        "⚠️ 未能识别提醒时间或时间已过期。\n" +
+          "示例：<code>/remind 30m 拿快递</code>、<code>/remind 18:30 打卡</code>、<code>/remind 每天 09:00 ai 联网总结今日热点</code>"
+      );
+      return;
+    }
+
+    try {
+      const created = reminders.add({
+        chatId: params.chatId,
+        userId: params.userId,
+        businessConnectionId: params.businessConnectionId,
+        kind: spec.kind,
+        repeat: spec.repeat,
+        text: spec.text,
+        dailyTime: spec.dailyTime,
+        nextRunAt: spec.nextRunAt,
+      });
+
+      const whenStr = formatZonedDateTime(created.nextRunAt, config.timeZone);
+      const modeLabel =
+        created.repeat === "daily" ? `🔁 每天 ${created.dailyTime}` : "⏰ 单次触发";
+      const kindLabel = created.kind === "ai" ? "🤖 AI 定时生成" : "🔔 定时文字提醒";
+
+      await params.sendReply(
+        [
+          `✅ <b>提醒已创建</b>（${modeLabel} · ${kindLabel}）`,
+          `• 下次触发：<code>${whenStr}</code>（${escapeHtml(config.timeZone)}）`,
+          `• 内容：${escapeHtml(created.text)}`,
+        ].join("\n")
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await params.sendReply(`⚠️ ${escapeHtml(msg)}`);
+    }
+  };
+
+  bot.command(["remind", "rem"], async (ctx) => {
+    const userId = ctx.from?.id ?? ctx.chat.id;
+    await handleRemindSubcommand({
+      rawArg: ctx.match?.trim() ?? "",
+      chatId: ctx.chat.id,
+      userId,
+      sendReply: async (htmlText) => {
+        await ctx.reply(htmlText, { parse_mode: "HTML" });
+      },
+    });
   });
 
   bot.command(["sum", "summary"], async (ctx) => {
@@ -2158,6 +2301,27 @@ export function createBot({
       const cleanedQuestion = stripBusinessTriggers(rawText, ctx.me.username, config.businessTriggers);
       const lowerCmd = cleanedQuestion.toLowerCase();
 
+      // 支持在好友私聊框里直接用 "@哈基米 /remind 30m 拿外卖" 设置/查看/删除提醒
+      const bizRemindMatch = cleanedQuestion.match(/^\/(?:remind|rem)(?:\s+([\s\S]*))?$/i);
+      if (bizRemindMatch) {
+        await handleRemindSubcommand({
+          rawArg: bizRemindMatch[1] ?? "",
+          chatId: peerChatId,
+          userId: ownerUserId,
+          businessConnectionId,
+          sendReply: async (htmlText) => {
+            await ctx.api
+              .sendMessage(peerChatId, htmlText, {
+                business_connection_id: businessConnectionId,
+                parse_mode: "HTML",
+                reply_parameters: { message_id: msg.message_id },
+              })
+              .catch(() => undefined);
+          },
+        });
+        return;
+      }
+
       // 快捷查看该好友私聊的旁听记忆状态
       if (["/status", "状态", "记忆状态"].includes(lowerCmd)) {
         const bizState = store.getBusinessState(ownerUserId, peerChatId);
@@ -2414,4 +2578,135 @@ export function createBot({
   });
 
   return bot;
+}
+
+export async function processDueReminders(
+  bot: Bot,
+  deps: Required<Pick<BotDependencies, "config" | "store" | "gemini" | "reminders">> & {
+    stickers?: StickerCatalog;
+  },
+  nowMs: number = Date.now()
+): Promise<number> {
+  const { config, store, gemini, reminders, stickers = new StickerCatalog() } = deps;
+  const dueItems = reminders.takeDue(nowMs);
+  if (dueItems.length === 0) return 0;
+
+  for (const item of dueItems) {
+    const baseOpts = item.businessConnectionId
+      ? { business_connection_id: item.businessConnectionId }
+      : {};
+
+    try {
+      if (item.kind === "plain") {
+        const prefix = item.repeat === "daily" ? "🔁 <b>每日提醒</b>" : "⏰ <b>定时提醒</b>";
+        await bot.api.sendMessage(item.chatId, `${prefix}\n\n${escapeHtml(item.text)}`, {
+          ...baseOpts,
+          parse_mode: "HTML",
+        });
+        continue;
+      }
+
+      // AI 定时任务 / 每日早报
+      const userState = store.get(item.userId);
+      const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
+        item.chatId,
+        config.defaultSystemPrompt,
+        item.userId
+      );
+      const effectiveSystemPrompt = buildSystemPromptWithMemories(
+        resolvedSystemPrompt,
+        userState.memories
+      );
+      const enableSearch =
+        userState.searchEnabled || shouldEnableSearchForAiReminder(item.text);
+      const urls = extractUrls(item.text);
+
+      const result = await gemini.streamReply({
+        model: userState.model,
+        history: [],
+        userText: item.text,
+        youtubeUrls: urls.youtubeUrls,
+        urlContextEnabled: urls.webUrls.length > 0,
+        systemPrompt: effectiveSystemPrompt,
+        searchEnabled: enableSearch,
+        thinkingLevel: userState.thinkingLevel === "default" ? "low" : userState.thinkingLevel,
+      });
+
+      const directives = extractReplyDirectives(result.text);
+      const bodyText = directives.cleanText || result.text;
+      const header =
+        item.repeat === "daily" ? "🌅 **每日 AI 定时推送**\n\n" : "🤖 **AI 定时任务完成**\n\n";
+      const fullMarkdown = `${header}${bodyText}${formatSourcesMarkdown(result.sources)}`;
+      const chunks = splitTextChunks(fullMarkdown);
+
+      for (const chunk of chunks) {
+        const { primaryHtml, fallbackHtml } = buildHtmlVariants(
+          chunk,
+          stickers,
+          userState.stickerEnabled
+        );
+        let sent = false;
+        for (const html of primaryHtml === fallbackHtml ? [primaryHtml] : [primaryHtml, fallbackHtml]) {
+          try {
+            await bot.api.sendMessage(item.chatId, html, {
+              ...baseOpts,
+              parse_mode: "HTML",
+              link_preview_options: { is_disabled: true },
+            });
+            sent = true;
+            break;
+          } catch {
+            continue;
+          }
+        }
+        if (!sent) {
+          await bot.api.sendMessage(item.chatId, chunk, {
+            ...baseOpts,
+            link_preview_options: { is_disabled: true },
+          });
+        }
+      }
+
+      store.recordUsage(item.userId, result.inputTokens, result.outputTokens, userState.model);
+    } catch (error) {
+      console.error(`[Reminder #${item.id} Error]`, error);
+      const errText =
+        item.kind === "ai"
+          ? `⚠️ 定时 AI 任务执行失败（${item.text.slice(0, 60)}）：\n${formatGeminiError(error)}`
+          : `⏰ 定时提醒：${item.text}`;
+      await bot.api.sendMessage(item.chatId, errText, baseOpts).catch(() => undefined);
+    }
+  }
+
+  return dueItems.length;
+}
+
+export function startReminderScheduler(
+  bot: Bot,
+  deps: Required<Pick<BotDependencies, "config" | "store" | "gemini" | "reminders">> & {
+    stickers?: StickerCatalog;
+  },
+  intervalMs: number = 15_000
+): () => void {
+  let ticking = false;
+  const tick = async () => {
+    if (ticking) return;
+    ticking = true;
+    try {
+      await processDueReminders(bot, deps);
+    } catch (err) {
+      console.error("[Reminder Scheduler Error]", err);
+    } finally {
+      ticking = false;
+    }
+  };
+
+  void tick();
+  const timer = setInterval(() => {
+    void tick();
+  }, intervalMs);
+
+  return () => {
+    clearInterval(timer);
+  };
 }

@@ -15,6 +15,7 @@
 - **流式打字机回复 & 503 自动重试**：实时刷新回答内容，支持 Markdown 转 Telegram HTML、超长消息自动分段，以及遇到 Google `503` 高负载时自动退避重试。
 - **全多模态支持**：支持图片、语音条、音频、PDF、代码/文本文件与短视频理解。
 - **链接 / 文章 / YouTube 自动总结（`/sum` 或直接发链接）**：自动识别网页、GitHub、技术文档与 YouTube 视频链接——普通网页通过 Gemini 原生 `urlContext` 直读（不支持的模型自动降级为带 SSRF 防护的正文抓取），YouTube 通过原生 `fileData` 直接看视频总结；在朋友聊天框引用链接 `@机器人` 同样生效。
+- **定时提醒 & 每日 AI 早报（`/remind`）**：基于 `data/reminders.json` 持久化（VPS 重启不丢），支持相对时间（`30m`、`1h30m`、`半小时`）、绝对时间（`18:30`、`明天 09:00`、`2026-12-08 09:00`）与每日循环（`每天 09:00`）；内容前加 `ai` 或 `[ai]` 可在到点时自动调用 Gemini（自动按关键词开启联网搜索）生成早报推送，也支持在好友私聊框用 `@哈基米 /remind 30m 拿外卖`。
 - **Google 联网搜索 & 美元费用账单**：`/search` 按需开关 Google Search Grounding（附带参考来源链接）；`/usage` 分模型统计累计 Token（含思考 Token）并自动折算美元估算费用，管理员支持 `/usage all` 查看全部用户全局账单排行。
 
 ---
@@ -109,6 +110,7 @@ sudo systemctl enable --now telegram-gemini-bot
 | `/model` | 弹出按钮一键切换 Gemini 模型，或 `/model 模型ID` 手动指定 |
 | `/think` | 弹出按钮或 `/think low \| medium \| high \| xhigh \| default` 调节思考深度 |
 | `/memory` | 管理跨 `/reset` 保留的长期个人记忆（`add` / `list` / `del <编号>` / `clear`，支持别名 `/mem`） |
+| `/remind` | 定时提醒与每日 AI 早报（如 `/remind 30m 拿快递`、`/remind 每天 08:30 ai 联网汇总热点`、`/remind list` / `del`） |
 | `/sum` | 总结网页、GitHub 或 YouTube 链接（支持 `/sum 链接`、回复含链接消息发 `/sum` 或直接丢链接） |
 | `/search` | 开关 Google 联网搜索（`/search on` / `/search off`） |
 | `/sticker` | 开关表情包与动态表情（`/sticker on` / `off` / `status`） |

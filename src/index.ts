@@ -1,6 +1,7 @@
-import { createBot } from "./bot.js";
+import { createBot, startReminderScheduler } from "./bot.js";
 import { loadConfig } from "./config.js";
 import { GeminiService } from "./gemini.js";
+import { ReminderStore } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
 
@@ -19,7 +20,12 @@ async function main(): Promise<void> {
   });
   const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi);
   const stickers = new StickerCatalog();
-  const bot = createBot({ config, store, gemini, stickers });
+  const reminders = new ReminderStore({
+    dataDir: config.dataDir,
+    timeZone: config.timeZone,
+    maxRemindersPerUser: config.maxRemindersPerUser,
+  });
+  const bot = createBot({ config, store, gemini, stickers, reminders });
 
   await stickers.loadSets(bot.api, config.stickerSetNames, config.customEmojiSetNames);
   const stickerStats = stickers.getStats();
@@ -33,6 +39,7 @@ async function main(): Promise<void> {
     { command: "model", description: "查看并一键切换 Gemini 模型" },
     { command: "think", description: "调节思考深度（low 省钱极速 / medium / high / xhigh）" },
     { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
+    { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
     { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
     { command: "search", description: "开关 Google 联网搜索" },
     { command: "sticker", description: "开关表情包与动态表情功能" },
@@ -41,8 +48,17 @@ async function main(): Promise<void> {
     { command: "id", description: "查看我的 Telegram User ID" },
   ]);
 
+  const stopReminders = startReminderScheduler(bot, {
+    config,
+    store,
+    gemini,
+    reminders,
+    stickers,
+  });
+
   const stop = (signal: string) => {
     console.log(`\n收到 ${signal}，正在优雅停止机器人...`);
+    stopReminders();
     bot.stop();
   };
 

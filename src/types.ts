@@ -30,6 +30,22 @@ export interface GlobalSettings {
   updatedAt: number;
 }
 
+export type ReminderKind = "plain" | "ai";
+export type ReminderRepeat = "once" | "daily";
+
+export interface ReminderItem {
+  id: number;
+  chatId: number;
+  userId: number;
+  businessConnectionId?: string;
+  kind: ReminderKind;
+  repeat: ReminderRepeat;
+  text: string;
+  dailyTime?: string;
+  nextRunAt: number;
+  createdAt: number;
+}
+
 export interface BusinessLogEntry {
   senderName: string;
   isBot: boolean;
@@ -99,5 +115,7 @@ export interface AppConfig {
   businessMaxRecentMessages: number;
   businessSummarizeBatchSize: number;
   businessSummaryModel: string | null;
+  timeZone: string;
+  maxRemindersPerUser: number;
   dataDir: string;
 }
