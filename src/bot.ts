@@ -1,4 +1,5 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
+import { parseThinkingLevel } from "./config.js";
 import {
   escapeHtml,
   formatSourcesMarkdown,
@@ -6,6 +7,7 @@ import {
   splitTextChunks,
 } from "./formatting.js";
 import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
+import { estimateUsageCost, formatUsd } from "./pricing.js";
 import {
   StickerCatalog,
   extractReplyDirectives,
@@ -13,7 +15,12 @@ import {
   stripPendingControlTags,
 } from "./stickers.js";
 import type { ChatStore, SystemPromptSource } from "./storage.js";
-import type { AppConfig, MediaAttachment } from "./types.js";
+import type {
+  AppConfig,
+  MediaAttachment,
+  MemoryItem,
+  ThinkingLevelSetting,
+} from "./types.js";
 
 const STREAM_EDIT_INTERVAL_MS = 900;
 const STREAM_MIN_DELTA_CHARS = 30;
@@ -49,6 +56,37 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   ".mp4": "video/mp4",
   ".webm": "video/webm",
 };
+
+function formatThinkingLevel(level: ThinkingLevelSetting): string {
+  switch (level) {
+    case "low":
+      return "⚡ Low（省钱 / 快速）";
+    case "medium":
+      return "⚖️ Medium（均衡）";
+    case "high":
+      return "🧠 High（深度思考）";
+    case "xhigh":
+      return "🚀 XHigh（极限推理）";
+    default:
+      return "自动默认（跟随模型）";
+  }
+}
+
+function parseExplicitThinkingLevel(raw: string): ThinkingLevelSetting | null {
+  const normalized = raw.trim().toLowerCase();
+  if (["default", "auto", "reset", "默认", "自动"].includes(normalized)) return "default";
+  if (["low", "minimal", "min", "低", "省钱", "快"].includes(normalized)) return "low";
+  if (["medium", "med", "mid", "中", "均衡"].includes(normalized)) return "medium";
+  if (["high", "高", "深度"].includes(normalized)) return "high";
+  if (["xhigh", "max", "ultra", "极高", "极限"].includes(normalized)) return "xhigh";
+  return null;
+}
+
+function buildSystemPromptWithMemories(basePrompt: string, memories: MemoryItem[]): string {
+  if (memories.length === 0) return basePrompt;
+  const lines = memories.map((item) => `- ${item.text}`).join("\n");
+  return `${basePrompt}\n\n[用户长期记忆（跨 /reset 保留，请自然参考并遵守以下已知偏好，无需刻意复述）：]\n${lines}`;
+}
 
 function guessMimeType(fileName?: string, reportedMime?: string): string {
   if (reportedMime && reportedMime !== "application/octet-stream") {
@@ -449,22 +487,29 @@ export function createBot({
 
   bot.command(["start", "help"], async (ctx) => {
     const state = store.get(ctx.chat.id);
+    const memoryOwnerId = ctx.from?.id ?? ctx.chat.id;
+    const memoryCount = store.get(memoryOwnerId).memories.length;
+    const isAdmin = isUserAdmin(config, ctx.from?.id);
     const helpText = [
       "🤖 <b>Gemini 私人助手已就绪</b>",
       "",
       `当前模型：<code>${escapeHtml(state.model)}</code>`,
+      `思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
       `联网搜索：${state.searchEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
       `表情功能：${state.stickerEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+      `长期记忆：${memoryCount} / ${config.maxMemories} 条`,
       "",
       "<b>常用命令：</b>",
-      "• /reset — 清空当前多轮对话记忆",
+      "• /reset — 清空当前多轮对话记忆（保留长期记忆）",
       "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
+      "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
+      "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
-      ...(isUserAdmin(config, ctx.from?.id)
-        ? ["• /system — 管理全局及指定用户的系统提示词（仅管理员）"]
-        : []),
-      "• /usage — 查看累计 Token 消耗与当前上下文轮数",
+      ...(isAdmin ? ["• /system — 管理全局及指定用户的系统提示词（仅管理员）"] : []),
+      isAdmin
+        ? "• /usage — 查看 Token 消耗与美元估算（<code>/usage all</code> 查看全局账单）"
+        : "• /usage — 查看累计 Token 消耗、美元估算与记忆轮数",
       "• /id — 查看你的 Telegram ID",
       "",
       "<b>直接发送即可对话：</b>",
@@ -476,7 +521,176 @@ export function createBot({
 
   bot.command(["reset", "clear"], async (ctx) => {
     store.resetHistory(ctx.chat.id);
-    await ctx.reply("🧹 对话上下文已清空，现在开始全新的对话（节省 Token 额度）。");
+    const memoryOwnerId = ctx.from?.id ?? ctx.chat.id;
+    const memoryCount = store.get(memoryOwnerId).memories.length;
+    const memoryHint =
+      memoryCount > 0 ? `\n📌 你的 ${memoryCount} 条长期记忆已保留（发送 /memory 查看）。` : "";
+    await ctx.reply(`🧹 对话上下文已清空，现在开始全新的对话（节省 Token 额度）。${memoryHint}`);
+  });
+
+  bot.command("think", async (ctx) => {
+    const arg = ctx.match?.trim() ?? "";
+    const state = store.get(ctx.chat.id);
+
+    if (arg) {
+      const parsed = parseExplicitThinkingLevel(arg);
+      if (!parsed) {
+        await ctx.reply(
+          "⚠️ 无效的思考深度。可选值：<code>default</code> / <code>low</code> / <code>medium</code> / <code>high</code> / <code>xhigh</code>\n" +
+            "例如：<code>/think low</code>（日常聊天最省额度且更快）",
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+      store.setThinkingLevel(ctx.chat.id, parsed);
+      await ctx.reply(
+        `✅ 当前会话思考深度已切换为：<b>${escapeHtml(formatThinkingLevel(parsed))}</b>`,
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    const levels: Array<{ id: ThinkingLevelSetting; label: string }> = [
+      { id: "low", label: "⚡ Low（省钱极速）" },
+      { id: "medium", label: "⚖️ Medium（均衡）" },
+      { id: "high", label: "🧠 High（深度）" },
+      { id: "xhigh", label: "🚀 XHigh（极限）" },
+      { id: "default", label: "🔄 默认（跟随模型）" },
+    ];
+
+    const keyboard = new InlineKeyboard();
+    levels.forEach((item, idx) => {
+      const text = item.id === state.thinkingLevel ? `✅ ${item.label}` : item.label;
+      keyboard.text(text, `set_think:${item.id}`);
+      if (idx % 2 === 1) {
+        keyboard.row();
+      }
+    });
+
+    await ctx.reply(
+      [
+        `🧠 <b>当前思考深度：</b>${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
+        `当前模型：<code>${escapeHtml(state.model)}</code>`,
+        "",
+        "💡 <b>省钱提示：</b>Gemini 4 默认采用 High 深度思考，思考 Token 按输出单价计费；日常闲聊切 <b>Low</b> 回复更快且可省一半以上费用。",
+        "<i>注：gemini-4-carbon 最高支持 High（选 XHigh 时会自动安全降级为 High）。</i>",
+      ].join("\n"),
+      {
+        parse_mode: "HTML",
+        reply_markup: keyboard,
+      }
+    );
+  });
+
+  bot.callbackQuery(/^set_think:(.+)$/, async (ctx) => {
+    const level = parseThinkingLevel(ctx.match[1], "default");
+    const chatId = ctx.chat?.id;
+    if (!chatId) {
+      await ctx.answerCallbackQuery({ text: "无法识别会话" });
+      return;
+    }
+
+    store.setThinkingLevel(chatId, level);
+    await ctx.answerCallbackQuery({ text: `思考深度已设为 ${level}` });
+
+    const text = `✅ 当前会话思考深度已切换为：<b>${escapeHtml(formatThinkingLevel(level))}</b>`;
+    try {
+      await ctx.editMessageText(text, { parse_mode: "HTML" });
+    } catch {
+      await ctx.reply(text, { parse_mode: "HTML" });
+    }
+  });
+
+  bot.command(["memory", "mem"], async (ctx) => {
+    const ownerId = ctx.from?.id ?? ctx.chat.id;
+    const arg = ctx.match?.trim() ?? "";
+
+    const renderMemoryList = (): string => {
+      const memories = store.get(ownerId).memories;
+      const lines = [
+        `🗂️ <b>你的长期个人记忆（${memories.length} / ${config.maxMemories} 条）</b>`,
+        "<i>跨 /reset 与访客模式持久保留，自动注入对话背景。</i>",
+        "",
+      ];
+
+      if (memories.length === 0) {
+        lines.push("• （当前暂无长期记忆）");
+      } else {
+        memories.forEach((item, idx) => {
+          lines.push(`${idx + 1}. ${escapeHtml(item.text)}`);
+        });
+      }
+
+      lines.push(
+        "",
+        "<b>用法：</b>",
+        "• <code>/memory add 我叫小明，常住上海，写代码优先用 TypeScript</code>（也可省略 add 直接写内容）",
+        "• <code>/memory del 1</code> — 按序号删除某条记忆",
+        "• <code>/memory clear</code> — 清空全部长期记忆"
+      );
+      return lines.join("\n");
+    };
+
+    if (!arg || arg.toLowerCase() === "list") {
+      await ctx.reply(renderMemoryList(), { parse_mode: "HTML" });
+      return;
+    }
+
+    const parsed = arg.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    const sub = (parsed?.[1] ?? "").toLowerCase();
+    const rest = (parsed?.[2] ?? "").trim();
+
+    if (["clear", "reset"].includes(sub) && !rest) {
+      const removedCount = store.clearMemories(ownerId);
+      await ctx.reply(
+        removedCount > 0
+          ? `🧹 已清空你的全部 ${removedCount} 条长期记忆。`
+          : "当前没有任何长期记忆需要清空。"
+      );
+      return;
+    }
+
+    if (["del", "rm", "delete", "remove"].includes(sub)) {
+      const targetNum = Number.parseInt(rest, 10);
+      if (!Number.isSafeInteger(targetNum) || targetNum <= 0) {
+        await ctx.reply("⚠️ 请提供要删除的记忆编号，例如：<code>/memory del 1</code>", {
+          parse_mode: "HTML",
+        });
+        return;
+      }
+      const removed = store.removeMemory(ownerId, targetNum);
+      if (!removed) {
+        await ctx.reply(`⚠️ 未找到编号为 ${targetNum} 的记忆，请先发 /memory 查看当前列表。`);
+        return;
+      }
+      await ctx.reply(`🗑️ 已删除记忆：${escapeHtml(removed.text)}`, { parse_mode: "HTML" });
+      return;
+    }
+
+    const contentToAdd = sub === "add" ? rest : arg;
+    if (!contentToAdd) {
+      await ctx.reply("⚠️ 请填写要记住的内容，例如：<code>/memory add 我偏好简短直接的中文回答</code>", {
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    try {
+      const added = store.addMemory(ownerId, contentToAdd);
+      if (added.duplicate) {
+        await ctx.reply(`ℹ️ 这条长期记忆已经存在了：${escapeHtml(added.item.text)}`, {
+          parse_mode: "HTML",
+        });
+        return;
+      }
+      await ctx.reply(
+        `✅ 已写入长期记忆（${added.total} / ${added.max}）：\n• ${escapeHtml(added.item.text)}`,
+        { parse_mode: "HTML" }
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await ctx.reply(`⚠️ ${msg}`);
+    }
   });
 
   bot.command("search", async (ctx) => {
@@ -727,27 +941,119 @@ export function createBot({
   });
 
   bot.command("usage", async (ctx) => {
+    const arg = ctx.match?.trim().toLowerCase() ?? "";
+
+    if (arg === "all") {
+      if (!isUserAdmin(config, ctx.from?.id)) {
+        await ctx.reply("⛔ 仅管理员可使用 <code>/usage all</code> 查看全局用量账单。", {
+          parse_mode: "HTML",
+        });
+        return;
+      }
+
+      const allStates = store.listAllChatStates();
+      const rows = allStates
+        .map((s) => {
+          const cost = estimateUsageCost(s.usage, s.model);
+          const totalTokens = s.usage.totalInputTokens + s.usage.totalOutputTokens;
+          return {
+            state: s,
+            totalTokens,
+            costUsd: cost.totalCostUsd,
+          };
+        })
+        .filter((r) => r.state.usage.requestCount > 0 || r.totalTokens > 0)
+        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
+
+      const grandRequests = rows.reduce((sum, r) => sum + r.state.usage.requestCount, 0);
+      const grandInput = rows.reduce((sum, r) => sum + r.state.usage.totalInputTokens, 0);
+      const grandOutput = rows.reduce((sum, r) => sum + r.state.usage.totalOutputTokens, 0);
+      const grandTokens = grandInput + grandOutput;
+      const grandCost = rows.reduce((sum, r) => sum + r.costUsd, 0);
+
+      const lines = [
+        "💰 <b>全局用量账单汇总（仅管理员）</b>",
+        "",
+        `• 活跃会话/用户：<b>${rows.length}</b> 个`,
+        `• 全局累计请求：<b>${grandRequests.toLocaleString()}</b> 次`,
+        `• 全局输入 Token：<code>${grandInput.toLocaleString()}</code>`,
+        `• 全局输出 Token：<code>${grandOutput.toLocaleString()}</code>`,
+        `• 全局总 Token：<code>${grandTokens.toLocaleString()}</code>`,
+        `• 估算总费用：<b>${formatUsd(grandCost)}</b>`,
+        "",
+        "<b>各用户/群聊消耗排行：</b>",
+      ];
+
+      if (rows.length === 0) {
+        lines.push("• （暂无任何调用记录）");
+      } else {
+        for (const row of rows.slice(0, 20)) {
+          const kind = row.state.chatId > 0 ? "用户" : "群聊";
+          lines.push(
+            `• ${kind} <code>${row.state.chatId}</code>：${row.state.usage.requestCount} 次 · ` +
+              `<code>${row.totalTokens.toLocaleString()}</code> tok · <b>${formatUsd(row.costUsd)}</b> ` +
+              `（<code>${escapeHtml(row.state.model)}</code>）`
+          );
+        }
+        if (rows.length > 20) {
+          lines.push(`• … 其余 ${rows.length - 20} 个会话已省略`);
+        }
+      }
+
+      lines.push(
+        "",
+        "💡 提示：美元估算按官方公开单价计算（不含 Google 搜索附加费与免费层抵扣），精确余额请以 AI Studio / Cloud Billing 后台为准。"
+      );
+
+      await ctx.reply(truncateText(lines.join("\n"), 3900), { parse_mode: "HTML" });
+      return;
+    }
+
     const state = store.get(ctx.chat.id);
+    const memoryOwnerId = ctx.from?.id ?? ctx.chat.id;
+    const memoryCount = store.get(memoryOwnerId).memories.length;
     const turns = Math.floor(state.history.length / 2);
     const totalTokens = state.usage.totalInputTokens + state.usage.totalOutputTokens;
+    const cost = estimateUsageCost(state.usage, state.model);
 
-    await ctx.reply(
-      [
-        "📊 <b>当前会话状态与用量统计</b>",
-        "",
-        `• 当前模型：<code>${escapeHtml(state.model)}</code>`,
-        `• 联网搜索：${state.searchEnabled ? "🟢 开启" : "⚪ 关闭"}`,
-        `• 表情功能：${state.stickerEnabled ? "🟢 开启" : "⚪ 关闭"}`,
-        `• 记忆轮数：${turns} / ${config.maxHistoryTurns} 轮`,
-        `• 累计请求：${state.usage.requestCount} 次`,
-        `• 累计输入 Token：<code>${state.usage.totalInputTokens.toLocaleString()}</code>`,
-        `• 累计输出 Token：<code>${state.usage.totalOutputTokens.toLocaleString()}</code>`,
-        `• 累计总 Token：<code>${totalTokens.toLocaleString()}</code>`,
-        "",
-        "💡 提示：赠金实时余额请以 Google AI Studio / Google Cloud Billing 后台为准；长对话后及时发 /reset 可明显省 Token。",
-      ].join("\n"),
-      { parse_mode: "HTML" }
+    const lines = [
+      "📊 <b>当前会话状态与用量统计</b>",
+      "",
+      `• 当前模型：<code>${escapeHtml(state.model)}</code>`,
+      `• 思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
+      `• 联网搜索：${state.searchEnabled ? "🟢 开启" : "⚪ 关闭"}`,
+      `• 表情功能：${state.stickerEnabled ? "🟢 开启" : "⚪ 关闭"}`,
+      `• 长期记忆：${memoryCount} / ${config.maxMemories} 条（/memory）`,
+      `• 记忆轮数：${turns} / ${config.maxHistoryTurns} 轮`,
+      `• 累计请求：${state.usage.requestCount} 次`,
+      `• 累计输入 Token：<code>${state.usage.totalInputTokens.toLocaleString()}</code>`,
+      `• 累计输出 Token：<code>${state.usage.totalOutputTokens.toLocaleString()}</code>`,
+      `• 累计总 Token：<code>${totalTokens.toLocaleString()}</code>`,
+      `• 估算累计费用：<b>${formatUsd(cost.totalCostUsd)}</b>`,
+    ];
+
+    if (cost.byModel.length > 0) {
+      lines.push("", "<b>分模型消耗明细：</b>");
+      for (const item of cost.byModel.slice(0, 5)) {
+        const modelTokens = item.stats.inputTokens + item.stats.outputTokens;
+        lines.push(
+          `• <code>${escapeHtml(item.model)}</code>：${item.stats.requestCount} 次 · ` +
+            `<code>${modelTokens.toLocaleString()}</code> tok · <b>${formatUsd(item.costUsd)}</b>`
+        );
+      }
+      if (cost.unattributedCostUsd > 0) {
+        lines.push(`• 历史未分模型记录：约 <b>${formatUsd(cost.unattributedCostUsd)}</b>`);
+      }
+    }
+
+    lines.push(
+      "",
+      isUserAdmin(config, ctx.from?.id)
+        ? "💡 提示：赠金实时余额请以官方 Billing 后台为准；管理员可发 <code>/usage all</code> 查看全部用户账单，长对话后及时 /reset、闲聊开 <code>/think low</code> 可明显省钱。"
+        : "💡 提示：赠金实时余额请以官方 Billing 后台为准；长对话后及时 /reset、日常闲聊开 <code>/think low</code> 可明显省 Token。"
     );
+
+    await ctx.reply(lines.join("\n"), { parse_mode: "HTML" });
   });
 
   bot.command("model", async (ctx) => {
@@ -871,11 +1177,12 @@ export function createBot({
 
     const userId = chosen.from.id;
     const state = store.get(userId);
-    const { prompt: baseSystemPrompt } = store.resolveSystemPrompt(
+    const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
       userId,
       config.defaultSystemPrompt,
       userId
     );
+    const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
     const effectiveSystemPrompt = state.stickerEnabled
       ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
       : baseSystemPrompt;
@@ -892,6 +1199,7 @@ export function createBot({
         userText: query,
         systemPrompt: effectiveSystemPrompt,
         searchEnabled,
+        thinkingLevel: state.thinkingLevel,
         onTextDelta: async (accumulated) => {
           const now = Date.now();
           if (
@@ -935,7 +1243,7 @@ export function createBot({
         { inline_keyboard: [] }
       );
 
-      store.recordUsage(userId, result.inputTokens, result.outputTokens);
+      store.recordUsage(userId, result.inputTokens, result.outputTokens, state.model);
     } catch (error) {
       const errText = `💬 ${query}\n\n${formatGeminiError(error)}`;
       await ctx.api
@@ -995,11 +1303,12 @@ export function createBot({
       }
     }
 
-    const { prompt: baseSystemPrompt } = store.resolveSystemPrompt(
+    const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
       userId,
       config.defaultSystemPrompt,
       userId
     );
+    const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
     const effectiveSystemPrompt = state.stickerEnabled
       ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
       : baseSystemPrompt;
@@ -1042,6 +1351,7 @@ export function createBot({
         attachment,
         systemPrompt: effectiveSystemPrompt,
         searchEnabled: state.searchEnabled,
+        thinkingLevel: state.thinkingLevel,
         onTextDelta: async (accumulated) => {
           const now = Date.now();
           if (
@@ -1075,7 +1385,7 @@ export function createBot({
 
       await editInlineWithHtmlFallback(ctx, inlineMessageId, primaryHtml, fallbackHtml, plainFinal);
 
-      store.recordUsage(userId, result.inputTokens, result.outputTokens);
+      store.recordUsage(userId, result.inputTokens, result.outputTokens, state.model);
     } catch (error) {
       const errText = truncateText(formatGeminiError(error), 4050);
       await ctx.api.editMessageTextInline(inlineMessageId, errText).catch(() => undefined);
@@ -1134,11 +1444,15 @@ export function createBot({
             : "请分析我发送的这个文件或图片，并给出清晰总结。");
 
         const state = store.get(chatId);
-        const { prompt: baseSystemPrompt } = store.resolveSystemPrompt(
+        const memoryOwnerId = ctx.from?.id ?? chatId;
+        const userMemories =
+          memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
+        const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
           chatId,
           config.defaultSystemPrompt,
           ctx.from?.id
         );
+        const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
         const effectiveSystemPrompt = state.stickerEnabled
           ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
           : baseSystemPrompt;
@@ -1153,6 +1467,7 @@ export function createBot({
           attachment,
           systemPrompt: effectiveSystemPrompt,
           searchEnabled: state.searchEnabled,
+          thinkingLevel: state.thinkingLevel,
           onTextDelta: async (accumulated) => {
             const now = Date.now();
             if (
@@ -1222,7 +1537,8 @@ export function createBot({
           historyUserEntry,
           historyModelEntry,
           result.inputTokens,
-          result.outputTokens
+          result.outputTokens,
+          state.model
         );
       } catch (error) {
         const errText = formatGeminiError(error);

@@ -9,10 +9,12 @@ async function main(): Promise<void> {
   const store = new ChatStore({
     dataDir: config.dataDir,
     defaultModel: config.defaultModel,
+    defaultThinkingLevel: config.defaultThinkingLevel,
     defaultSearchEnabled: config.defaultSearchEnabled,
     defaultStickerEnabled: config.defaultStickerEnabled,
     maxHistoryTurns: config.maxHistoryTurns,
     maxHistoryChars: config.maxHistoryChars,
+    maxMemories: config.maxMemories,
   });
   const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi);
   const stickers = new StickerCatalog();
@@ -26,12 +28,14 @@ async function main(): Promise<void> {
 
   await bot.api.setMyCommands([
     { command: "help", description: "查看使用帮助与当前状态" },
-    { command: "reset", description: "清空多轮对话记忆" },
+    { command: "reset", description: "清空多轮对话记忆（保留长期记忆）" },
     { command: "model", description: "查看并一键切换 Gemini 模型" },
+    { command: "think", description: "调节思考深度（low 省钱极速 / medium / high / xhigh）" },
+    { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
     { command: "search", description: "开关 Google 联网搜索" },
     { command: "sticker", description: "开关表情包与动态表情功能" },
     { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
-    { command: "usage", description: "查看累计 Token 用量与记忆轮数" },
+    { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
     { command: "id", description: "查看我的 Telegram User ID" },
   ]);
 

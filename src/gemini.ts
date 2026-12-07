@@ -1,9 +1,16 @@
-import { GoogleGenAI, type Content, type Part } from "@google/genai";
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  type Content,
+  type Part,
+  type ThinkingConfig,
+} from "@google/genai";
 import type {
   GeminiReplyResult,
   GroundingSource,
   HistoryMessage,
   MediaAttachment,
+  ThinkingLevelSetting,
 } from "./types.js";
 
 export const FALLBACK_MODELS = [
@@ -32,7 +39,49 @@ export interface StreamReplyInput {
   attachment?: MediaAttachment;
   systemPrompt: string;
   searchEnabled: boolean;
+  thinkingLevel?: ThinkingLevelSetting;
   onTextDelta?: (accumulatedText: string) => void | Promise<void>;
+}
+
+export function buildThinkingConfig(
+  model: string,
+  level?: ThinkingLevelSetting
+): ThinkingConfig | undefined {
+  if (!level || level === "default") {
+    return undefined;
+  }
+
+  const normalized = model.trim().toLowerCase();
+
+  // Gemini 3 / 4 系列使用官方 thinkingLevel 参数
+  if (/^gemini-[34]\b|^gemini-[34][.-]/.test(normalized)) {
+    const isCarbon = normalized.startsWith("gemini-4-carbon");
+    const mappedLevel: ThinkingLevel =
+      level === "low"
+        ? ThinkingLevel.LOW
+        : level === "medium"
+          ? ThinkingLevel.MEDIUM
+          : level === "high"
+            ? ThinkingLevel.HIGH
+            : isCarbon
+              ? ThinkingLevel.HIGH
+              : ThinkingLevel.XHIGH;
+
+    return { thinkingLevel: mappedLevel };
+  }
+
+  // Gemini 2.5 系列使用 thinkingBudget（Token 预算）
+  if (normalized.startsWith("gemini-2.5")) {
+    const budgetMap: Record<Exclude<ThinkingLevelSetting, "default">, number> = {
+      low: 1024,
+      medium: 4096,
+      high: 12288,
+      xhigh: 24576,
+    };
+    return { thinkingBudget: budgetMap[level] };
+  }
+
+  return undefined;
 }
 
 export interface GeminiClientLike {
@@ -75,6 +124,8 @@ export class GeminiService implements GeminiClientLike {
     let outputTokens = 0;
     const sourcesMap = new Map<string, GroundingSource>();
 
+    const thinkingConfig = buildThinkingConfig(input.model, input.thinkingLevel);
+
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const stream = await this.ai.models.generateContentStream({
@@ -83,6 +134,7 @@ export class GeminiService implements GeminiClientLike {
           config: {
             systemInstruction: input.systemPrompt,
             tools: input.searchEnabled ? [{ googleSearch: {} }] : undefined,
+            thinkingConfig,
           },
         });
 
@@ -98,8 +150,16 @@ export class GeminiService implements GeminiClientLike {
             if (typeof chunk.usageMetadata.promptTokenCount === "number") {
               inputTokens = chunk.usageMetadata.promptTokenCount;
             }
-            if (typeof chunk.usageMetadata.candidatesTokenCount === "number") {
-              outputTokens = chunk.usageMetadata.candidatesTokenCount;
+            const candidatesTokens =
+              typeof chunk.usageMetadata.candidatesTokenCount === "number"
+                ? chunk.usageMetadata.candidatesTokenCount
+                : 0;
+            const thoughtsTokens =
+              typeof chunk.usageMetadata.thoughtsTokenCount === "number"
+                ? chunk.usageMetadata.thoughtsTokenCount
+                : 0;
+            if (candidatesTokens > 0 || thoughtsTokens > 0) {
+              outputTokens = candidatesTokens + thoughtsTokens;
             }
           }
 

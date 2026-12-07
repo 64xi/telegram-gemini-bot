@@ -1,6 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ChatState, GlobalSettings, HistoryMessage } from "./types.js";
+import { parseThinkingLevel } from "./config.js";
+import type {
+  ChatState,
+  GlobalSettings,
+  HistoryMessage,
+  MemoryItem,
+  ModelUsageStats,
+  ThinkingLevelSetting,
+} from "./types.js";
+
+const MAX_MEMORY_ITEM_CHARS = 240;
 
 export type SystemPromptSource = "chat" | "user" | "global" | "default";
 
@@ -18,10 +28,12 @@ export interface CustomSystemPromptEntry {
 export interface ChatStoreOptions {
   dataDir: string;
   defaultModel: string;
+  defaultThinkingLevel?: ThinkingLevelSetting;
   defaultSearchEnabled: boolean;
   defaultStickerEnabled?: boolean;
   maxHistoryTurns: number;
   maxHistoryChars: number;
+  maxMemories?: number;
 }
 
 export class ChatStore {
@@ -45,14 +57,17 @@ export class ChatStore {
     return {
       chatId,
       model: this.options.defaultModel,
+      thinkingLevel: this.options.defaultThinkingLevel ?? "default",
       searchEnabled: this.options.defaultSearchEnabled,
       stickerEnabled: this.options.defaultStickerEnabled ?? true,
       systemPrompt: null,
+      memories: [],
       history: [],
       usage: {
         totalInputTokens: 0,
         totalOutputTokens: 0,
         requestCount: 0,
+        byModel: {},
       },
       updatedAt: Date.now(),
     };
@@ -67,9 +82,42 @@ export class ChatStore {
       const raw = fs.readFileSync(filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<ChatState>;
       const fallback = this.createDefaultState(chatId);
+      const rawByModel = parsed.usage?.byModel;
+      const byModel: Record<string, ModelUsageStats> = {};
+      if (rawByModel && typeof rawByModel === "object") {
+        for (const [modelName, stats] of Object.entries(rawByModel)) {
+          if (!modelName.trim() || !stats || typeof stats !== "object") continue;
+          byModel[modelName] = {
+            inputTokens: Number(stats.inputTokens) || 0,
+            outputTokens: Number(stats.outputTokens) || 0,
+            requestCount: Number(stats.requestCount) || 0,
+          };
+        }
+      }
+
+      const memories: MemoryItem[] = Array.isArray(parsed.memories)
+        ? parsed.memories
+            .filter(
+              (item): item is MemoryItem =>
+                Boolean(item) &&
+                typeof item.id === "number" &&
+                typeof item.text === "string" &&
+                item.text.trim().length > 0
+            )
+            .map((item) => ({
+              id: item.id,
+              text: item.text.trim(),
+              createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
+            }))
+        : [];
+
       return {
         chatId,
         model: typeof parsed.model === "string" && parsed.model.trim() ? parsed.model : fallback.model,
+        thinkingLevel: parseThinkingLevel(
+          typeof parsed.thinkingLevel === "string" ? parsed.thinkingLevel : undefined,
+          fallback.thinkingLevel
+        ),
         searchEnabled:
           typeof parsed.searchEnabled === "boolean" ? parsed.searchEnabled : fallback.searchEnabled,
         stickerEnabled:
@@ -80,11 +128,13 @@ export class ChatStore {
           typeof parsed.systemPrompt === "string" && parsed.systemPrompt.trim()
             ? parsed.systemPrompt
             : null,
+        memories,
         history: Array.isArray(parsed.history) ? parsed.history : [],
         usage: {
           totalInputTokens: Number(parsed.usage?.totalInputTokens) || 0,
           totalOutputTokens: Number(parsed.usage?.totalOutputTokens) || 0,
           requestCount: Number(parsed.usage?.requestCount) || 0,
+          byModel,
         },
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       };
@@ -106,12 +156,35 @@ export class ChatStore {
     fs.renameSync(tmpPath, filePath);
   }
 
+  private addUsage(state: ChatState, inputTokens: number, outputTokens: number, model?: string): void {
+    const safeInput = Math.max(0, inputTokens);
+    const safeOutput = Math.max(0, outputTokens);
+    state.usage.totalInputTokens += safeInput;
+    state.usage.totalOutputTokens += safeOutput;
+    state.usage.requestCount += 1;
+
+    const bucketModel = (model?.trim() || state.model || this.options.defaultModel).trim();
+    if (!state.usage.byModel) {
+      state.usage.byModel = {};
+    }
+    const existing = state.usage.byModel[bucketModel] ?? {
+      inputTokens: 0,
+      outputTokens: 0,
+      requestCount: 0,
+    };
+    existing.inputTokens += safeInput;
+    existing.outputTokens += safeOutput;
+    existing.requestCount += 1;
+    state.usage.byModel[bucketModel] = existing;
+  }
+
   appendTurn(
     chatId: number,
     userText: string,
     modelText: string,
     inputTokens: number,
-    outputTokens: number
+    outputTokens: number,
+    model?: string
   ): ChatState {
     const state = this.get(chatId);
     const now = Date.now();
@@ -119,18 +192,19 @@ export class ChatStore {
       { role: "user", text: userText, timestamp: now },
       { role: "model", text: modelText, timestamp: now }
     );
-    state.usage.totalInputTokens += Math.max(0, inputTokens);
-    state.usage.totalOutputTokens += Math.max(0, outputTokens);
-    state.usage.requestCount += 1;
+    this.addUsage(state, inputTokens, outputTokens, model);
     this.save(state);
     return state;
   }
 
-  recordUsage(chatId: number, inputTokens: number, outputTokens: number): ChatState {
+  recordUsage(
+    chatId: number,
+    inputTokens: number,
+    outputTokens: number,
+    model?: string
+  ): ChatState {
     const state = this.get(chatId);
-    state.usage.totalInputTokens += Math.max(0, inputTokens);
-    state.usage.totalOutputTokens += Math.max(0, outputTokens);
-    state.usage.requestCount += 1;
+    this.addUsage(state, inputTokens, outputTokens, model);
     this.save(state);
     return state;
   }
@@ -147,6 +221,82 @@ export class ChatStore {
     state.model = model;
     this.save(state);
     return state;
+  }
+
+  setThinkingLevel(chatId: number, level: ThinkingLevelSetting): ChatState {
+    const state = this.get(chatId);
+    state.thinkingLevel = level;
+    this.save(state);
+    return state;
+  }
+
+  addMemory(chatId: number, text: string): { item: MemoryItem; total: number; max: number; duplicate: boolean } {
+    const state = this.get(chatId);
+    const maxMemories = this.options.maxMemories ?? 20;
+    const normalized = text.replace(/\s+/g, " ").trim().slice(0, MAX_MEMORY_ITEM_CHARS);
+
+    const existing = state.memories.find((m) => m.text === normalized);
+    if (existing) {
+      return { item: existing, total: state.memories.length, max: maxMemories, duplicate: true };
+    }
+
+    if (state.memories.length >= maxMemories) {
+      throw new Error(`长期记忆已达上限（最多 ${maxMemories} 条），请先用 /memory del <编号> 删除旧记忆。`);
+    }
+
+    const nextId = state.memories.reduce((maxId, m) => Math.max(maxId, m.id), 0) + 1;
+    const item: MemoryItem = {
+      id: nextId,
+      text: normalized,
+      createdAt: Date.now(),
+    };
+    state.memories.push(item);
+    this.save(state);
+    return { item, total: state.memories.length, max: maxMemories, duplicate: false };
+  }
+
+  removeMemory(chatId: number, indexOrId: number): MemoryItem | null {
+    const state = this.get(chatId);
+    if (state.memories.length === 0) return null;
+
+    // 优先按用户看到的列表序号（1..N）匹配，其次按内部 id 匹配
+    let targetIdx = -1;
+    if (indexOrId >= 1 && indexOrId <= state.memories.length) {
+      targetIdx = indexOrId - 1;
+    } else {
+      targetIdx = state.memories.findIndex((m) => m.id === indexOrId);
+    }
+
+    if (targetIdx === -1) return null;
+    const [removed] = state.memories.splice(targetIdx, 1);
+    this.save(state);
+    return removed;
+  }
+
+  clearMemories(chatId: number): number {
+    const state = this.get(chatId);
+    const count = state.memories.length;
+    if (count > 0) {
+      state.memories = [];
+      this.save(state);
+    }
+    return count;
+  }
+
+  listAllChatStates(): ChatState[] {
+    if (!fs.existsSync(this.chatsDir)) {
+      return [];
+    }
+    const states: ChatState[] = [];
+    for (const fileName of fs.readdirSync(this.chatsDir)) {
+      if (!fileName.endsWith(".json")) continue;
+      const baseName = fileName.slice(0, -5);
+      if (!/^-?\d+$/.test(baseName)) continue;
+      const chatId = Number.parseInt(baseName, 10);
+      if (!Number.isSafeInteger(chatId) || chatId === 0) continue;
+      states.push(this.get(chatId));
+    }
+    return states;
   }
 
   setSearchEnabled(chatId: number, enabled: boolean): ChatState {

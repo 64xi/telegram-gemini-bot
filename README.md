@@ -9,10 +9,11 @@
 - **访客模式（Guest Mode，类似 Mira Bot）**：在 `@BotFather` 开启 Guest Mode 后，无需拉群，直接在与好友的私聊或任意群聊中发送 `@机器人 问题`（支持引用好友文字/图片消息），机器人自带头像引用回复并流式刷新。
 - **内联模式 & 群聊 `@` 触发**：支持任意聊天框 `@机器人 问题` 内联卡片召唤（含单次强制联网搜索选项），以及拉入群聊后仅在 `@机器人` 或回复机器人时触发。
 - **严格白名单与管理员权限**：仅 `ALLOWED_USER_IDS` 中的用户可调用 Gemini API（支持多人英文逗号分隔），内置 `/id` 方便快速查询 Telegram User ID；支持 `ADMIN_USER_IDS`（未配置时默认首位白名单用户），仅管理员可通过 `/system` 统一控制全局与指定用户的系统提示词。
-- **多轮记忆与防膨胀裁剪**：按聊天持久化到 `data/chats/*.json`（原子写入，重启不丢失），支持 `/reset` 清空与轮数/字符上限自动裁剪。
+- **多轮记忆、跨 `/reset` 长期个人记忆与防膨胀裁剪**：按聊天持久化到 `data/chats/*.json`（原子写入，重启不丢失），支持 `/reset` 清空与轮数/字符上限自动裁剪；支持 `/memory` 管理跨 `/reset` 持久保留的个人长期记忆（并在私聊、群聊、内联与访客模式下自动生效）。
+- **思考深度调节（`/think`）**：支持一键切换 Gemini 4 的 `low` / `medium` / `high` / `xhigh` / `default` 思考深度（自动兼容 Gemini 2.5 预算与 `gemini-4-carbon` 上限），日常闲聊开 `low` 速度更快、费用立减。
 - **流式打字机回复 & 503 自动重试**：实时刷新回答内容，支持 Markdown 转 Telegram HTML、超长消息自动分段，以及遇到 Google `503` 高负载时自动退避重试。
 - **全多模态支持**：支持图片、语音条、音频、PDF、代码/文本文件与短视频理解。
-- **Google 联网搜索 & 用量统计**：`/search` 按需开关 Google Search Grounding（附带参考来源链接），`/usage` 查看累计 Token 消耗与记忆轮数。
+- **Google 联网搜索 & 美元费用账单**：`/search` 按需开关 Google Search Grounding（附带参考来源链接）；`/usage` 分模型统计累计 Token（含思考 Token）并自动折算美元估算费用，管理员支持 `/usage all` 查看全部用户全局账单排行。
 
 ---
 
@@ -87,13 +88,15 @@ sudo systemctl enable --now telegram-gemini-bot
 
 | 命令 | 说明 |
 | --- | --- |
-| `/help` | 查看帮助、当前模型与联网搜索状态 |
-| `/reset` | 清空当前多轮对话记忆 |
+| `/help` | 查看帮助、当前模型、思考深度、长期记忆与联网搜索状态 |
+| `/reset` | 清空当前多轮对话记忆（自动保留 `/memory` 长期个人记忆） |
 | `/model` | 弹出按钮一键切换 Gemini 模型，或 `/model 模型ID` 手动指定 |
+| `/think` | 弹出按钮或 `/think low \| medium \| high \| xhigh \| default` 调节思考深度 |
+| `/memory` | 管理跨 `/reset` 保留的长期个人记忆（`add` / `list` / `del <编号>` / `clear`，支持别名 `/mem`） |
 | `/search` | 开关 Google 联网搜索（`/search on` / `/search off`） |
 | `/sticker` | 开关表情包与动态表情（`/sticker on` / `off` / `status`） |
 | `/system` | **仅管理员**：管理全局及指定用户/群聊系统提示词（支持 `global`、`user <ID>`、`list`、`reset`、`resetall`） |
-| `/usage` | 查看累计 Token 消耗、请求次数与当前记忆轮数 |
+| `/usage` | 查看累计 Token、分模型美元估算与记忆轮数；**管理员**可用 `/usage all` 查看全局用户账单 |
 | `/id` | 查看自己的 Telegram User ID 与授权/管理员状态 |
 
 ### 管理员系统提示词管理（`/system`）

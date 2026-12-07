@@ -14,7 +14,13 @@ import {
   markdownToTelegramHtml,
   splitTextChunks,
 } from "../src/formatting.js";
-import { formatGeminiError, type GeminiClientLike, type StreamReplyInput } from "../src/gemini.js";
+import {
+  buildThinkingConfig,
+  formatGeminiError,
+  type GeminiClientLike,
+  type StreamReplyInput,
+} from "../src/gemini.js";
+import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
 import {
   StickerCatalog,
   extractReplyDirectives,
@@ -150,9 +156,14 @@ describe("ChatStore & history trimming", () => {
 
     const reloaded = store.get(1001);
     expect(reloaded.history.map((m) => m.text)).toEqual(["q2", "a2", "q3", "a3"]);
-    expect(reloaded.usage).toEqual({
+    expect(reloaded.usage).toMatchObject({
       totalInputTokens: 55,
       totalOutputTokens: 85,
+      requestCount: 3,
+    });
+    expect(reloaded.usage.byModel?.["gemini-flash-latest"]).toEqual({
+      inputTokens: 55,
+      outputTokens: 85,
       requestCount: 3,
     });
 
@@ -253,8 +264,10 @@ describe("Telegram bot integration", () => {
       allowedUserIds: new Set(allowedUserIds),
       adminUserIds: new Set(adminIds),
       defaultModel: "gemini-flash-latest",
+      defaultThinkingLevel: "default",
       maxHistoryTurns: 10,
       maxHistoryChars: 20000,
+      maxMemories: 20,
       maxFileBytes: 10 * 1024 * 1024,
       defaultSearchEnabled: false,
       defaultStickerEnabled: true,
@@ -267,10 +280,12 @@ describe("Telegram bot integration", () => {
     const store = new ChatStore({
       dataDir,
       defaultModel: config.defaultModel,
+      defaultThinkingLevel: config.defaultThinkingLevel,
       defaultSearchEnabled: config.defaultSearchEnabled,
       defaultStickerEnabled: config.defaultStickerEnabled,
       maxHistoryTurns: config.maxHistoryTurns,
       maxHistoryChars: config.maxHistoryChars,
+      maxMemories: config.maxMemories,
     });
 
     const streamCalls: StreamReplyInput[] = [];
@@ -919,6 +934,77 @@ describe("Telegram bot integration", () => {
     await bot.handleUpdate(makeTextUpdate(120, 222, "全部重置后测试"));
     expect(streamCalls[7].systemPrompt).toContain("默认提示词");
   });
+
+  it("supports /think level switching, /memory persistence across /reset, and admin /usage all", async () => {
+    const { bot, store, streamCalls, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+    });
+
+    // 1. 切换模型与思考深度，确认透传给 Gemini
+    await bot.handleUpdate(makeTextUpdate(1, 111, "/model gemini-4-hydrogen"));
+    await bot.handleUpdate(makeTextUpdate(2, 111, "/think low"));
+    expect(store.get(111).thinkingLevel).toBe("low");
+
+    // 2. 添加长期记忆，验证跨 /reset 保留并注入私聊与访客模式
+    await bot.handleUpdate(makeTextUpdate(3, 111, "/memory add 我叫阿明，常住上海"));
+    await bot.handleUpdate(makeTextUpdate(4, 111, "/memory 写代码优先用 TypeScript"));
+    expect(store.get(111).memories).toHaveLength(2);
+
+    await bot.handleUpdate(makeTextUpdate(5, 111, "帮我写个工具函数"));
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].thinkingLevel).toBe("low");
+    expect(streamCalls[0].systemPrompt).toContain("我叫阿明，常住上海");
+    expect(streamCalls[0].systemPrompt).toContain("写代码优先用 TypeScript");
+
+    // /reset 清空历史，但不清空长期记忆
+    await bot.handleUpdate(makeTextUpdate(6, 111, "/reset"));
+    expect(store.get(111).history).toHaveLength(0);
+    expect(store.get(111).memories).toHaveLength(2);
+
+    // 访客模式同样携带思考深度与长期记忆，并按模型记录用量
+    await bot.handleUpdate({
+      update_id: 7,
+      guest_message: {
+        message_id: 7,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_mem_1",
+        chat: { id: 999, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        text: "@gemini_test_bot 推荐个周末去处",
+      },
+    });
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[1].thinkingLevel).toBe("low");
+    expect(streamCalls[1].systemPrompt).toContain("我叫阿明，常住上海");
+
+    // 删除第 1 条记忆
+    await bot.handleUpdate(makeTextUpdate(8, 111, "/memory del 1"));
+    expect(store.get(111).memories.map((m) => m.text)).toEqual(["写代码优先用 TypeScript"]);
+
+    // 用户 222 发一次消息产生用量，然后测试 /usage all 权限与账单汇总
+    await bot.handleUpdate(makeTextUpdate(9, 222, "/model gemini-4-neon"));
+    await bot.handleUpdate(makeTextUpdate(10, 222, "你好"));
+
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(11, 222, "/usage all"));
+    expect(String(apiCalls[apiCalls.length - 1]?.payload.text)).toContain("仅管理员");
+
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(12, 111, "/usage all"));
+    const globalBillingText = String(apiCalls[apiCalls.length - 1]?.payload.text);
+    expect(globalBillingText).toContain("全局用量账单汇总");
+    expect(globalBillingText).toContain("111");
+    expect(globalBillingText).toContain("222");
+    expect(globalBillingText).toContain("$");
+
+    // 个人 /usage 显示估算费用与分模型明细
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(13, 111, "/usage"));
+    const personalUsageText = String(apiCalls[apiCalls.length - 1]?.payload.text);
+    expect(personalUsageText).toContain("估算累计费用");
+    expect(personalUsageText).toContain("gemini-4-hydrogen");
+    expect(personalUsageText).toContain("思考深度");
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1015,5 +1101,43 @@ describe("StickerCatalog & intent utilities", () => {
       expect(catalog.resolveStickerForQuery("")).toBe("ccp_laugh");
     }
     expect(catalog.pickStickerByEmoji("🎉")).toBe("official_party");
+  });
+
+  it("builds safe thinkingConfig across Gemini 4, Carbon, and 2.5 models", () => {
+    expect(buildThinkingConfig("gemini-4-hydrogen", "default")).toBeUndefined();
+    expect(buildThinkingConfig("gemini-4-hydrogen", "low")).toEqual({ thinkingLevel: "LOW" });
+    expect(buildThinkingConfig("gemini-4-neon", "xhigh")).toEqual({ thinkingLevel: "XHIGH" });
+    // gemini-4-carbon 最高支持 HIGH，选择 xhigh 时自动安全降级
+    expect(buildThinkingConfig("gemini-4-carbon", "xhigh")).toEqual({ thinkingLevel: "HIGH" });
+    expect(buildThinkingConfig("gemini-2.5-flash", "low")).toEqual({ thinkingBudget: 1024 });
+    expect(buildThinkingConfig("gemini-1.5-pro", "low")).toBeUndefined();
+  });
+
+  it("estimates per-model USD cost accurately including legacy unattributed tokens", () => {
+    // 1M input ($1.50) + 1M output ($7.50) = $9.00 on gemini-4-hydrogen
+    expect(estimateModelCostUsd("gemini-4-hydrogen", 1_000_000, 1_000_000)).toBeCloseTo(9.0, 6);
+    // 1M input ($3.00) + 1M output ($15.00) = $18.00 on gemini-4-neon
+    expect(estimateModelCostUsd("gemini-4-neon", 1_000_000, 1_000_000)).toBeCloseTo(18.0, 6);
+
+    const breakdown = estimateUsageCost(
+      {
+        totalInputTokens: 200_000,
+        totalOutputTokens: 100_000,
+        requestCount: 10,
+        byModel: {
+          "gemini-4-hydrogen": {
+            inputTokens: 100_000,
+            outputTokens: 50_000,
+            requestCount: 5,
+          },
+        },
+      },
+      "gemini-4-neon"
+    );
+    // tracked: 0.1*1.5 + 0.05*7.5 = 0.525; remainder: 0.1*3 + 0.05*15 = 1.05; total = 1.575
+    expect(breakdown.totalCostUsd).toBeCloseTo(1.575, 6);
+    expect(breakdown.unattributedCostUsd).toBeCloseTo(1.05, 6);
+    expect(formatUsd(breakdown.totalCostUsd)).toBe("$1.58");
+    expect(formatUsd(0.0042)).toBe("$0.0042");
   });
 });

@@ -1,3 +1,17 @@
+export type ThinkingLevelSetting = "default" | "low" | "medium" | "high" | "xhigh";
+
+export interface MemoryItem {
+  id: number;
+  text: string;
+  createdAt: number;
+}
+
+export interface ModelUsageStats {
+  inputTokens: number;
+  outputTokens: number;
+  requestCount: number;
+}
+
 export interface HistoryMessage {
   role: "user" | "model";
   text: string;
@@ -8,6 +22,7 @@ export interface UsageStats {
   totalInputTokens: number;
   totalOutputTokens: number;
   requestCount: number;
+  byModel?: Record<string, ModelUsageStats>;
 }
 
 export interface GlobalSettings {
@@ -18,9 +33,11 @@ export interface GlobalSettings {
 export interface ChatState {
   chatId: number;
   model: string;
+  thinkingLevel: ThinkingLevelSetting;
   searchEnabled: boolean;
   stickerEnabled: boolean;
   systemPrompt: string | null;
+  memories: MemoryItem[];
   history: HistoryMessage[];
   usage: UsageStats;
   updatedAt: number;
@@ -51,8 +68,10 @@ export interface AppConfig {
   allowedUserIds: Set<number>;
   adminUserIds: Set<number>;
   defaultModel: string;
+  defaultThinkingLevel: ThinkingLevelSetting;
   maxHistoryTurns: number;
   maxHistoryChars: number;
+  maxMemories: number;
   maxFileBytes: number;
   defaultSearchEnabled: boolean;
   defaultStickerEnabled: boolean;

@@ -1,6 +1,20 @@
 import "dotenv/config";
 import path from "node:path";
-import type { AppConfig } from "./types.js";
+import type { AppConfig, ThinkingLevelSetting } from "./types.js";
+
+export function parseThinkingLevel(
+  value: string | undefined,
+  fallback: ThinkingLevelSetting = "default"
+): ThinkingLevelSetting {
+  if (!value) return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (["default", "auto", "reset", "默认", "自动"].includes(normalized)) return "default";
+  if (["low", "minimal", "min", "低", "省钱", "快"].includes(normalized)) return "low";
+  if (["medium", "med", "mid", "中", "均衡"].includes(normalized)) return "medium";
+  if (["high", "高", "深度"].includes(normalized)) return "high";
+  if (["xhigh", "max", "ultra", "极高", "极限"].includes(normalized)) return "xhigh";
+  return fallback;
+}
 
 function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
@@ -98,8 +112,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowedUserIds,
     adminUserIds,
     defaultModel,
+    defaultThinkingLevel: parseThinkingLevel(env.DEFAULT_THINKING_LEVEL, "default"),
     maxHistoryTurns: parsePositiveInt(env.MAX_HISTORY_TURNS, 12),
     maxHistoryChars: parsePositiveInt(env.MAX_HISTORY_CHARS, 36000),
+    maxMemories: parsePositiveInt(env.MAX_MEMORIES, 20),
     maxFileBytes: parsePositiveInt(env.MAX_FILE_BYTES, 15 * 1024 * 1024),
     defaultSearchEnabled: parseBoolean(env.DEFAULT_SEARCH_ENABLED, false),
     defaultStickerEnabled: parseBoolean(env.DEFAULT_STICKER_ENABLED, true),
