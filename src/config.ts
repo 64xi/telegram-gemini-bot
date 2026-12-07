@@ -55,6 +55,27 @@ export function parseAdminUserIds(
   return firstAllowed !== undefined ? new Set([firstAllowed]) : new Set();
 }
 
+export function parseTriggerList(raw: string | undefined, fallback: string[]): string[] {
+  if (raw === undefined) {
+    return [...fallback];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of trimmed.split(/[,，]/)) {
+    const item = part.trim();
+    if (!item) continue;
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
+}
+
 export function parseStickerSetList(raw: string | undefined, fallback: string[]): string[] {
   if (raw === undefined) {
     return [...fallback];
@@ -129,6 +150,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     defaultSystemPrompt:
       env.SYSTEM_PROMPT?.trim() ||
       "你是一个简洁、准确、乐于助人的个人 AI 助手。默认使用中文回复（除非用户使用其他语言提问）。",
+    businessTriggers: parseTriggerList(env.BUSINESS_TRIGGERS, ["@哈基米", "@ai"]),
+    businessMaxRecentMessages: parsePositiveInt(env.BUSINESS_MAX_RECENT_MESSAGES, 80),
+    businessSummarizeBatchSize: parsePositiveInt(env.BUSINESS_SUMMARIZE_BATCH_SIZE, 30),
+    businessSummaryModel: env.BUSINESS_SUMMARY_MODEL?.trim() || null,
     dataDir: path.resolve(env.DATA_DIR?.trim() || "./data"),
   };
 }

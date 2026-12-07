@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseThinkingLevel } from "./config.js";
 import type {
+  BusinessChatState,
+  BusinessLogEntry,
   ChatState,
   GlobalSettings,
   HistoryMessage,
@@ -11,6 +13,9 @@ import type {
 } from "./types.js";
 
 const MAX_MEMORY_ITEM_CHARS = 240;
+const MAX_BUSINESS_ENTRY_CHARS = 1000;
+const MAX_BUSINESS_PENDING_OVERFLOW = 200;
+const MAX_BUSINESS_SUMMARY_CHARS = 2600;
 
 export type SystemPromptSource = "chat" | "user" | "global" | "default";
 
@@ -34,18 +39,22 @@ export interface ChatStoreOptions {
   maxHistoryTurns: number;
   maxHistoryChars: number;
   maxMemories?: number;
+  businessMaxRecentMessages?: number;
 }
 
 export class ChatStore {
   private readonly chatsDir: string;
+  private readonly businessDir: string;
   private readonly globalFilePath: string;
   private readonly options: ChatStoreOptions;
 
   constructor(options: ChatStoreOptions) {
     this.options = options;
     this.chatsDir = path.join(options.dataDir, "chats");
+    this.businessDir = path.join(options.dataDir, "business");
     this.globalFilePath = path.join(options.dataDir, "global.json");
     fs.mkdirSync(this.chatsDir, { recursive: true });
+    fs.mkdirSync(this.businessDir, { recursive: true });
   }
 
   private getChatFilePath(chatId: number): string {
@@ -420,6 +429,131 @@ export class ChatStore {
     }
 
     return { prompt: defaultSystemPrompt, source: "default" };
+  }
+
+  private getBusinessKey(ownerUserId: number, peerChatId: number): string {
+    const safeOwner = String(ownerUserId).replace(/[^0-9-]/g, "");
+    const safePeer = String(peerChatId).replace(/[^0-9-]/g, "");
+    return `${safeOwner}_${safePeer}`;
+  }
+
+  private getBusinessFilePath(ownerUserId: number, peerChatId: number): string {
+    return path.join(this.businessDir, `${this.getBusinessKey(ownerUserId, peerChatId)}.json`);
+  }
+
+  private createDefaultBusinessState(ownerUserId: number, peerChatId: number): BusinessChatState {
+    return {
+      key: this.getBusinessKey(ownerUserId, peerChatId),
+      ownerUserId,
+      peerChatId,
+      summary: "",
+      recentMessages: [],
+      pendingOverflow: [],
+      updatedAt: Date.now(),
+    };
+  }
+
+  private sanitizeBusinessEntries(raw: unknown): BusinessLogEntry[] {
+    if (!Array.isArray(raw)) return [];
+    const result: BusinessLogEntry[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Partial<BusinessLogEntry>;
+      if (typeof obj.text !== "string" || !obj.text.trim()) continue;
+      result.push({
+        senderName:
+          typeof obj.senderName === "string" && obj.senderName.trim() ? obj.senderName.trim() : "用户",
+        isBot: Boolean(obj.isBot),
+        text: obj.text.trim().slice(0, MAX_BUSINESS_ENTRY_CHARS),
+        timestamp: typeof obj.timestamp === "number" ? obj.timestamp : Date.now(),
+      });
+    }
+    return result;
+  }
+
+  getBusinessState(ownerUserId: number, peerChatId: number): BusinessChatState {
+    const filePath = this.getBusinessFilePath(ownerUserId, peerChatId);
+    if (!fs.existsSync(filePath)) {
+      return this.createDefaultBusinessState(ownerUserId, peerChatId);
+    }
+    try {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<BusinessChatState>;
+      return {
+        key: this.getBusinessKey(ownerUserId, peerChatId),
+        ownerUserId,
+        peerChatId,
+        summary:
+          typeof parsed.summary === "string"
+            ? parsed.summary.trim().slice(0, MAX_BUSINESS_SUMMARY_CHARS)
+            : "",
+        recentMessages: this.sanitizeBusinessEntries(parsed.recentMessages),
+        pendingOverflow: this.sanitizeBusinessEntries(parsed.pendingOverflow),
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+      };
+    } catch {
+      return this.createDefaultBusinessState(ownerUserId, peerChatId);
+    }
+  }
+
+  saveBusinessState(state: BusinessChatState): void {
+    state.updatedAt = Date.now();
+    state.summary = state.summary.trim().slice(0, MAX_BUSINESS_SUMMARY_CHARS);
+    if (state.pendingOverflow.length > MAX_BUSINESS_PENDING_OVERFLOW) {
+      state.pendingOverflow = state.pendingOverflow.slice(-MAX_BUSINESS_PENDING_OVERFLOW);
+    }
+    const filePath = this.getBusinessFilePath(state.ownerUserId, state.peerChatId);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  }
+
+  appendBusinessMessage(
+    ownerUserId: number,
+    peerChatId: number,
+    entry: BusinessLogEntry
+  ): BusinessChatState {
+    const state = this.getBusinessState(ownerUserId, peerChatId);
+    const cleanedText = entry.text.trim().slice(0, MAX_BUSINESS_ENTRY_CHARS);
+    if (!cleanedText) return state;
+
+    state.recentMessages.push({
+      senderName: entry.senderName.trim() || (entry.isBot ? "AI" : "用户"),
+      isBot: entry.isBot,
+      text: cleanedText,
+      timestamp: entry.timestamp || Date.now(),
+    });
+
+    const maxRecent = Math.max(4, this.options.businessMaxRecentMessages ?? 80);
+    if (state.recentMessages.length > maxRecent) {
+      const overflowCount = state.recentMessages.length - maxRecent;
+      const overflowed = state.recentMessages.splice(0, overflowCount);
+      state.pendingOverflow.push(...overflowed);
+    }
+
+    this.saveBusinessState(state);
+    return state;
+  }
+
+  applyBusinessSummary(
+    ownerUserId: number,
+    peerChatId: number,
+    newSummary: string,
+    consumedOverflowCount: number
+  ): BusinessChatState {
+    const state = this.getBusinessState(ownerUserId, peerChatId);
+    state.summary = newSummary.trim().slice(0, MAX_BUSINESS_SUMMARY_CHARS);
+    if (consumedOverflowCount > 0) {
+      state.pendingOverflow.splice(0, consumedOverflowCount);
+    }
+    this.saveBusinessState(state);
+    return state;
+  }
+
+  resetBusinessState(ownerUserId: number, peerChatId: number): BusinessChatState {
+    const fresh = this.createDefaultBusinessState(ownerUserId, peerChatId);
+    this.saveBusinessState(fresh);
+    return fresh;
   }
 }
 

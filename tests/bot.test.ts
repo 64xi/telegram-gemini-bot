@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBot } from "../src/bot.js";
+import { createBot, matchesBusinessTrigger, stripBusinessTriggers } from "../src/bot.js";
 import {
   loadConfig,
   parseAdminUserIds,
@@ -252,6 +252,8 @@ describe("Telegram bot integration", () => {
       adminUserIds?: number[];
       geminiOverride?: Partial<GeminiClientLike>;
       stickers?: StickerCatalog;
+      businessMaxRecentMessages?: number;
+      businessSummarizeBatchSize?: number;
       onApiCall?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
     }
   ) {
@@ -275,6 +277,10 @@ describe("Telegram bot integration", () => {
       stickerSetNames: ["AnimatedEmojies"],
       customEmojiSetNames: ["RestrictedEmoji"],
       defaultSystemPrompt: "默认提示词",
+      businessTriggers: ["@哈基米", "@ai"],
+      businessMaxRecentMessages: options?.businessMaxRecentMessages ?? 80,
+      businessSummarizeBatchSize: options?.businessSummarizeBatchSize ?? 30,
+      businessSummaryModel: null,
       dataDir,
     };
 
@@ -287,6 +293,7 @@ describe("Telegram bot integration", () => {
       maxHistoryTurns: config.maxHistoryTurns,
       maxHistoryChars: config.maxHistoryChars,
       maxMemories: config.maxMemories,
+      businessMaxRecentMessages: config.businessMaxRecentMessages,
     });
 
     const streamCalls: StreamReplyInput[] = [];
@@ -348,6 +355,19 @@ describe("Telegram bot integration", () => {
           ok: true,
           result: {
             inline_message_id: "guest_inline_msg_1",
+          },
+        } as never;
+      }
+      if (method === "getBusinessConnection") {
+        const connId = (payload as { business_connection_id: string }).business_connection_id;
+        return {
+          ok: true,
+          result: {
+            id: connId,
+            user: { id: connId === "bc_unauth" ? 888 : 111, is_bot: false, first_name: "Owner" },
+            user_chat_id: connId === "bc_unauth" ? 888 : 111,
+            date: Math.floor(Date.now() / 1000),
+            is_enabled: true,
           },
         } as never;
       }
@@ -1052,6 +1072,118 @@ describe("Telegram bot integration", () => {
     expect(streamCalls[2].urlContextEnabled).toBe(true);
     expect(streamCalls[2].userText).toContain("https://github.com/64xi/telegram-gemini-bot");
   });
+
+  it("supports Telegram Business Mode with @哈基米 trigger, silent buffering, and rolling summary compression", async () => {
+    const { bot, store, streamCalls, apiCalls } = setupTestBot([111], {
+      businessMaxRecentMessages: 4,
+      businessSummarizeBatchSize: 2,
+      geminiOverride: {
+        streamReply: vi.fn(async (input: StreamReplyInput): Promise<GeminiReplyResult> => {
+          streamCalls.push(input);
+          if (input.userText.includes("新增需要压缩的旧对话")) {
+            return {
+              text: "前情提要：Owner 和小美约好周五晚上一起去吃重庆火锅。",
+              sources: [],
+              inputTokens: 20,
+              outputTokens: 15,
+            };
+          }
+          return {
+            text: "没问题，记住你们周五吃重庆火锅！",
+            sources: [],
+            inputTokens: 50,
+            outputTokens: 20,
+          };
+        }),
+      },
+    });
+
+    const makeBizMsg = (
+      updateId: number,
+      from: { id: number; first_name: string },
+      text: string,
+      extra?: Record<string, unknown>
+    ) => ({
+      update_id: updateId,
+      business_message: {
+        message_id: updateId,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { ...from, is_bot: false },
+        text,
+        ...extra,
+      },
+    });
+
+    // 1. 机器人自身发出的消息与未授权 Business 主人直接忽略
+    await bot.handleUpdate(
+      makeBizMsg(1, { id: 111, first_name: "Owner" }, "@哈基米 自循环测试", {
+        sender_business_bot: { id: 999999, is_bot: true, first_name: "GeminiTestBot" },
+      })
+    );
+    await bot.handleUpdate({
+      update_id: 2,
+      business_message: {
+        message_id: 2,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_unauth",
+        chat: { id: 777, type: "private", first_name: "Other" },
+        from: { id: 888, is_bot: false, first_name: "Stranger" },
+        text: "@哈基米 你好",
+      },
+    });
+    expect(streamCalls).toHaveLength(0);
+
+    // 2. 双方正常私聊 6 条（超过 4 条原文窗口 -> 溢出 2 条进入待压缩队列，但平时不调 Gemini，0 费用）
+    await bot.handleUpdate(makeBizMsg(10, { id: 111, first_name: "Owner" }, "周五晚上吃什么？"));
+    await bot.handleUpdate(makeBizMsg(11, { id: 555, first_name: "小美" }, "我想吃重庆火锅！"));
+    await bot.handleUpdate(makeBizMsg(12, { id: 111, first_name: "Owner" }, "行，那我订七点的位子"));
+    await bot.handleUpdate(makeBizMsg(13, { id: 555, first_name: "小美" }, "好呀，别点太辣的锅底"));
+    await bot.handleUpdate(makeBizMsg(14, { id: 111, first_name: "Owner" }, "鸳鸯锅没问题"));
+    await bot.handleUpdate(makeBizMsg(15, { id: 555, first_name: "小美" }, "顺便带杯奶茶"));
+    expect(streamCalls).toHaveLength(0);
+    expect(store.getBusinessState(111, 555).recentMessages).toHaveLength(4);
+    expect(store.getBusinessState(111, 555).pendingOverflow).toHaveLength(2);
+
+    // 3. 好友（不在白名单，但处于授权主人的 Business 私聊里）发 "@哈基米" 召唤
+    // 应先自动触发 low 深度滚动摘要压缩，再带着「前情提要 + 近期原文」回复并透传 business_connection_id
+    await bot.handleUpdate(
+      makeBizMsg(16, { id: 555, first_name: "小美" }, "@哈基米 总结一下我们周五的安排")
+    );
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[0].thinkingLevel).toBe("low");
+    expect(streamCalls[0].userText).toContain("重庆火锅");
+    expect(streamCalls[1].userText).toContain("更早的前情提要");
+    expect(streamCalls[1].userText).toContain("周五晚上一起去吃重庆火锅");
+    expect(streamCalls[1].userText).toContain("鸳鸯锅没问题");
+    expect(streamCalls[1].userText).toContain("总结一下我们周五的安排");
+
+    const bizEdit = apiCalls.find(
+      (c) =>
+        c.method === "editMessageText" &&
+        c.payload.business_connection_id === "bc_owner_111" &&
+        String(c.payload.text).includes("重庆火锅")
+    );
+    expect(bizEdit).toBeDefined();
+
+    // 压缩后 pendingOverflow 应清空（本轮 2 条新记录再触发 2 条溢出，summary 已持久化）
+    const afterState = store.getBusinessState(111, 555);
+    expect(afterState.summary).toContain("重庆火锅");
+    expect(afterState.recentMessages.at(-1)?.isBot).toBe(true);
+
+    // 4. @哈基米 /status 查看状态；非主人发 @哈基米 /reset 被拦截；主人发 @哈基米 /reset 成功清空
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeBizMsg(17, { id: 555, first_name: "小美" }, "@哈基米 /status"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("当前私聊共享记忆状态");
+
+    await bot.handleUpdate(makeBizMsg(18, { id: 555, first_name: "小美" }, "@哈基米 /reset"));
+    expect(store.getBusinessState(111, 555).summary).toContain("重庆火锅");
+
+    await bot.handleUpdate(makeBizMsg(19, { id: 111, first_name: "Owner" }, "@哈基米 /reset"));
+    expect(store.getBusinessState(111, 555).summary).toBe("");
+    expect(store.getBusinessState(111, 555).recentMessages).toEqual([]);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1207,5 +1339,17 @@ describe("StickerCatalog & intent utilities", () => {
     expect(extracted.youtubeUrls).toEqual(["https://youtu.be/abc123"]);
     expect(isBareUrlText("https://example.com/post")).toBe(true);
     expect(isBareUrlText("https://example.com/post 这篇靠谱吗")).toBe(false);
+  });
+
+  it("matches and strips Business triggers cleanly without false positives on emails", () => {
+    const triggers = ["@哈基米", "@ai"];
+    expect(matchesBusinessTrigger("@哈基米 帮我评评理", "hachimi_ai_bot", triggers)).toBe(true);
+    expect(matchesBusinessTrigger("喂@哈基米你说呢", "hachimi_ai_bot", triggers)).toBe(true);
+    expect(matchesBusinessTrigger("@ai 你好", "hachimi_ai_bot", triggers)).toBe(true);
+    expect(matchesBusinessTrigger("@hachimi_ai_bot hi", "hachimi_ai_bot", triggers)).toBe(true);
+    expect(matchesBusinessTrigger("我的邮箱是 test@ai.com", "hachimi_ai_bot", triggers)).toBe(false);
+
+    expect(stripBusinessTriggers("@哈基米 帮我评评理", "hachimi_ai_bot", triggers)).toBe("帮我评评理");
+    expect(stripBusinessTriggers("@AI 今天天气", "hachimi_ai_bot", triggers)).toBe("今天天气");
   });
 });

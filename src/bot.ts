@@ -17,6 +17,8 @@ import {
 import type { ChatStore, SystemPromptSource } from "./storage.js";
 import type {
   AppConfig,
+  BusinessChatState,
+  BusinessLogEntry,
   MediaAttachment,
   MemoryItem,
   ThinkingLevelSetting,
@@ -57,6 +59,200 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   ".mp4": "video/mp4",
   ".webm": "video/webm",
 };
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildTriggerRegex(trigger: string): RegExp {
+  const escaped = escapeRegExp(trigger.trim());
+  // 纯 ASCII 触发词（如 @ai）要求前后边界，避免误匹配邮箱 xxx@ai.com
+  if (/^[\x00-\x7F]+$/.test(trigger.trim())) {
+    return new RegExp(`(^|[\\s(（【\\[「『“"'，。！？,.!?:：;；])${escaped}(?=$|[\\s)）】\\]」』”"'，。！？,.!?:：;；])`, "ig");
+  }
+  return new RegExp(escaped, "ig");
+}
+
+export function matchesBusinessTrigger(
+  text: string,
+  botUsername: string | undefined,
+  triggers: string[]
+): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (botUsername && new RegExp(`@${escapeRegExp(botUsername)}\\b`, "i").test(trimmed)) {
+    return true;
+  }
+  for (const trigger of triggers) {
+    if (!trigger.trim()) continue;
+    if (buildTriggerRegex(trigger).test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function stripBusinessTriggers(
+  text: string,
+  botUsername: string | undefined,
+  triggers: string[]
+): string {
+  let result = text;
+  if (botUsername) {
+    result = result.replace(new RegExp(`@${escapeRegExp(botUsername)}\\b`, "ig"), " ");
+  }
+  for (const trigger of triggers) {
+    const clean = trigger.trim();
+    if (!clean) continue;
+    if (/^[\x00-\x7F]+$/.test(clean)) {
+      result = result.replace(buildTriggerRegex(clean), "$1 ");
+    } else {
+      result = result.replace(buildTriggerRegex(clean), " ");
+    }
+  }
+  return result.replace(/\s+/g, " ").trim();
+}
+
+function formatBusinessSenderName(
+  from: { id: number; first_name?: string; last_name?: string; username?: string } | undefined,
+  ownerUserId: number
+): string {
+  if (!from) return "对方";
+  const fullName = [from.first_name, from.last_name].filter(Boolean).join(" ").trim();
+  if (fullName) return fullName;
+  if (from.username) return `@${from.username}`;
+  return from.id === ownerUserId ? "我" : "对方";
+}
+
+function describeBusinessMessageForLog(msg: NonNullable<Context["msg"]>): string {
+  const text = (msg.text ?? msg.caption ?? "").trim();
+  const labels: string[] = [];
+  if (msg.photo) labels.push("[图片]");
+  else if (msg.voice) labels.push("[语音消息]");
+  else if (msg.audio) labels.push(`[音频: ${msg.audio.file_name || "audio"}]`);
+  else if (msg.document) labels.push(`[文件: ${msg.document.file_name || "document"}]`);
+  else if (msg.video) labels.push("[视频]");
+  else if (msg.video_note) labels.push("[圆形视频]");
+  else if (msg.sticker) labels.push(`[贴纸${msg.sticker.emoji ? ` ${msg.sticker.emoji}` : ""}]`);
+
+  if (labels.length > 0 && text) {
+    return `${labels.join(" ")} ${text}`;
+  }
+  return text || labels.join(" ");
+}
+
+function formatBusinessTranscript(entries: BusinessLogEntry[]): string {
+  return entries
+    .map((e) => `[${e.isBot ? `AI(${e.senderName})` : e.senderName}]: ${e.text}`)
+    .join("\n");
+}
+
+function buildBusinessSummaryPrompt(existingSummary: string, overflowBatch: BusinessLogEntry[]): string {
+  const transcript = formatBusinessTranscript(overflowBatch);
+  return [
+    "请将以下两位好友私聊的历史对话压缩成一份简洁、准确的中文「前情提要」，供后续聊天助手回忆使用。",
+    "要求：",
+    "1. 保留关键人物、事件、约定、结论、偏好、未完话题和有趣的新梗；",
+    "2. 合并已有前情提要与新增对话，去掉重复寒暄和无关废话；",
+    "3. 控制在 400~700 字以内，使用简洁条目或短段落，不要添加客套话。",
+    "",
+    existingSummary ? `[已有前情提要]\n${existingSummary}\n` : "",
+    `[新增需要压缩的旧对话（共 ${overflowBatch.length} 条）]\n${transcript}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function buildBusinessContextPrompt(
+  bizState: BusinessChatState,
+  senderName: string,
+  question: string,
+  quotedText?: string
+): string {
+  const sections: string[] = [];
+  if (bizState.summary) {
+    sections.push(`[更早的前情提要]\n${bizState.summary}`);
+  }
+  const historyLines = bizState.recentMessages.slice(-80);
+  if (historyLines.length > 0) {
+    sections.push(`[近期私聊记录（按时间顺序）]\n${formatBusinessTranscript(historyLines)}`);
+  }
+  if (quotedText) {
+    sections.push(`[当前消息引用的内容]\n${quotedText}`);
+  }
+  sections.push(`[当前向你提问（来自 ${senderName}）]\n${question}`);
+  return sections.join("\n\n");
+}
+
+async function sendBusinessFormattedReply(
+  ctx: Context,
+  peerChatId: number,
+  businessConnectionId: string,
+  markdownText: string,
+  stickers: StickerCatalog,
+  stickerEnabled: boolean,
+  placeholderMessageId?: number
+): Promise<void> {
+  const chunks = splitTextChunks(markdownText);
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i];
+    const { primaryHtml, fallbackHtml } = buildHtmlVariants(chunk, stickers, stickerEnabled);
+
+    if (i === 0 && placeholderMessageId) {
+      let edited = false;
+      for (const html of primaryHtml === fallbackHtml ? [primaryHtml] : [primaryHtml, fallbackHtml]) {
+        try {
+          await ctx.api.editMessageText(peerChatId, placeholderMessageId, html, {
+            business_connection_id: businessConnectionId,
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+          });
+          edited = true;
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("message is not modified")) {
+            edited = true;
+            break;
+          }
+        }
+      }
+      if (edited) continue;
+
+      try {
+        await ctx.api.editMessageText(peerChatId, placeholderMessageId, chunk, {
+          business_connection_id: businessConnectionId,
+          link_preview_options: { is_disabled: true },
+        });
+        continue;
+      } catch {
+        // 退回发新消息
+      }
+    }
+
+    let sent = false;
+    for (const html of primaryHtml === fallbackHtml ? [primaryHtml] : [primaryHtml, fallbackHtml]) {
+      try {
+        await ctx.api.sendMessage(peerChatId, html, {
+          business_connection_id: businessConnectionId,
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true },
+        });
+        sent = true;
+        break;
+      } catch {
+        continue;
+      }
+    }
+    if (!sent) {
+      await ctx.api.sendMessage(peerChatId, chunk, {
+        business_connection_id: businessConnectionId,
+        link_preview_options: { is_disabled: true },
+      });
+    }
+  }
+}
 
 function formatThinkingLevel(level: ThinkingLevelSetting): string {
   switch (level) {
@@ -418,20 +614,81 @@ export function createBot({
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
-  // 每个 chat 串行处理请求，防止并发消息打乱多轮上下文顺序
-  const chatLocks = new Map<number, Promise<void>>();
-  const withChatLock = async (chatId: number, task: () => Promise<void>): Promise<void> => {
-    const prev = chatLocks.get(chatId) ?? Promise.resolve();
+  // 每个会话串行处理请求，防止并发消息打乱多轮上下文顺序
+  const chatLocks = new Map<string, Promise<void>>();
+  const withKeyLock = async (lockKey: string, task: () => Promise<void>): Promise<void> => {
+    const prev = chatLocks.get(lockKey) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
       .then(task);
-    chatLocks.set(chatId, next);
+    chatLocks.set(lockKey, next);
     try {
       await next;
     } finally {
-      if (chatLocks.get(chatId) === next) {
-        chatLocks.delete(chatId);
+      if (chatLocks.get(lockKey) === next) {
+        chatLocks.delete(lockKey);
       }
+    }
+  };
+  const withChatLock = (chatId: number, task: () => Promise<void>): Promise<void> =>
+    withKeyLock(`chat:${chatId}`, task);
+
+  // 缓存 Telegram Business 连接 ID -> 归属用户 ID（重启后按需通过 getBusinessConnection 恢复）
+  const businessConnectionOwners = new Map<string, number>();
+
+  const resolveBusinessOwnerId = async (
+    ctx: Context,
+    businessConnectionId: string
+  ): Promise<number | undefined> => {
+    const cached = businessConnectionOwners.get(businessConnectionId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    try {
+      const conn = await ctx.api.getBusinessConnection(businessConnectionId);
+      if (!conn.is_enabled) {
+        businessConnectionOwners.delete(businessConnectionId);
+        return undefined;
+      }
+      businessConnectionOwners.set(businessConnectionId, conn.user.id);
+      return conn.user.id;
+    } catch (err) {
+      console.warn("⚠️ 获取 Business Connection 信息失败：", err);
+      return undefined;
+    }
+  };
+
+  const maybeCompressBusinessSummary = async (
+    ownerUserId: number,
+    peerChatId: number,
+    ownerModel: string
+  ): Promise<BusinessChatState> => {
+    const bizState = store.getBusinessState(ownerUserId, peerChatId);
+    const overflowChars = bizState.pendingOverflow.reduce((sum, item) => sum + item.text.length, 0);
+    const shouldCompress =
+      bizState.pendingOverflow.length >= config.businessSummarizeBatchSize ||
+      (bizState.pendingOverflow.length > 0 && overflowChars >= 6000);
+
+    if (!shouldCompress) {
+      return bizState;
+    }
+
+    const batch = [...bizState.pendingOverflow];
+    const summaryModel = config.businessSummaryModel || ownerModel;
+    try {
+      const summaryResult = await gemini.streamReply({
+        model: summaryModel,
+        history: [],
+        userText: buildBusinessSummaryPrompt(bizState.summary, batch),
+        systemPrompt: "你是严谨、克制的聊天记录摘要器，只输出精炼中文前情提要。",
+        searchEnabled: false,
+        thinkingLevel: "low",
+      });
+      store.recordUsage(ownerUserId, summaryResult.inputTokens, summaryResult.outputTokens, summaryModel);
+      return store.applyBusinessSummary(ownerUserId, peerChatId, summaryResult.text, batch.length);
+    } catch (err) {
+      console.warn("⚠️ Business 滚动前情摘要压缩失败（保留待压缩队列稍后重试）：", err);
+      return bizState;
     }
   };
 
@@ -452,6 +709,12 @@ export function createBot({
 
   // 白名单拦截中间件：未授权用户无法调用任何 Gemini 接口或管理命令
   bot.use(async (ctx, next) => {
+    // Telegram Business 连接与消息由内部校验「Business 主人是否在白名单」，允许已授权主人和其好友正常互动
+    if (ctx.update.business_connection || ctx.update.business_message) {
+      await next();
+      return;
+    }
+
     const userId = ctx.from?.id;
     if (!isUserAllowed(config, userId)) {
       if (ctx.update.guest_message) {
@@ -1707,6 +1970,292 @@ export function createBot({
           .editMessageText(chatId, placeholder.message_id, errText)
           .catch(async () => {
             await ctx.reply(errText);
+          });
+      }
+    });
+  });
+
+  // Telegram Business / Secretary Mode 连接事件：缓存连接归属主人
+  bot.on("business_connection", (ctx) => {
+    const conn = ctx.update.business_connection;
+    if (conn.is_enabled) {
+      businessConnectionOwners.set(conn.id, conn.user.id);
+      console.log(`💼 Telegram Business 已连接：user=${conn.user.id}, conn=${conn.id}`);
+    } else {
+      businessConnectionOwners.delete(conn.id);
+      console.log(`💼 Telegram Business 已断开：user=${conn.user.id}, conn=${conn.id}`);
+    }
+  });
+
+  // Telegram Business / Secretary Mode：静默记录双方私聊原文 + 滚动压缩前情摘要，
+  // 仅在出现触发词（@哈基米 / @ai / @机器人用户名）或引用回复机器人气泡时接话
+  bot.on("business_message", async (ctx) => {
+    const msg = ctx.update.business_message;
+    const businessConnectionId = msg.business_connection_id;
+    if (!businessConnectionId) return;
+
+    // 防止机器人回复自身产生死循环
+    if (msg.sender_business_bot?.id === ctx.me.id) {
+      return;
+    }
+
+    const ownerUserId = await resolveBusinessOwnerId(ctx, businessConnectionId);
+    if (!ownerUserId || !isUserAllowed(config, ownerUserId)) {
+      return;
+    }
+
+    const peerChatId = msg.chat.id;
+    const senderName = formatBusinessSenderName(msg.from, ownerUserId);
+    const rawText = (msg.text ?? msg.caption ?? "").trim();
+    const replied = msg.reply_to_message;
+    const isReplyToBot =
+      replied?.sender_business_bot?.id === ctx.me.id || replied?.from?.id === ctx.me.id;
+    const isTriggered =
+      isReplyToBot || matchesBusinessTrigger(rawText, ctx.me.username, config.businessTriggers);
+
+    const logText = describeBusinessMessageForLog(msg);
+
+    // 平时正常私聊：静默记录原文缓冲，不调 Gemini，零费用
+    if (!isTriggered) {
+      if (logText) {
+        store.appendBusinessMessage(ownerUserId, peerChatId, {
+          senderName,
+          isBot: false,
+          text: logText,
+          timestamp: Date.now(),
+        });
+      }
+      return;
+    }
+
+    const cleanedQuestion = stripBusinessTriggers(rawText, ctx.me.username, config.businessTriggers);
+    const lowerCmd = cleanedQuestion.toLowerCase();
+
+    // 快捷查看该好友私聊的旁听记忆状态
+    if (["/status", "状态", "记忆状态"].includes(lowerCmd)) {
+      const bizState = store.getBusinessState(ownerUserId, peerChatId);
+      const summaryInfo = bizState.summary
+        ? `已生成（约 ${bizState.summary.length} 字）`
+        : "暂无（超过上限自动压缩生成）";
+      await ctx.api
+        .sendMessage(
+          peerChatId,
+          [
+            "📊 <b>当前私聊共享记忆状态</b>",
+            `• 近期原文缓冲：<b>${bizState.recentMessages.length}</b> / ${config.businessMaxRecentMessages} 条`,
+            `• 待压缩溢出队列：<b>${bizState.pendingOverflow.length}</b> / ${config.businessSummarizeBatchSize} 条`,
+            `• 远期前情提要：${summaryInfo}`,
+            `• 当前触发词：${[...config.businessTriggers, ctx.me.username ? `@${ctx.me.username}` : ""].filter(Boolean).map((t) => `<code>${escapeHtml(t)}</code>`).join(" / ")}`,
+          ].join("\n"),
+          {
+            business_connection_id: businessConnectionId,
+            parse_mode: "HTML",
+            reply_parameters: { message_id: msg.message_id },
+          }
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    // 清空该好友私聊的旁听缓冲与前情摘要（仅 Business 主人可执行）
+    if (["/reset", "/clear", "清空记忆", "重置记忆"].includes(lowerCmd)) {
+      if (msg.from?.id !== ownerUserId) {
+        await ctx.api
+          .sendMessage(peerChatId, "⛔ 仅账号主人可以清空当前私聊的共享记忆。", {
+            business_connection_id: businessConnectionId,
+            reply_parameters: { message_id: msg.message_id },
+          })
+          .catch(() => undefined);
+        return;
+      }
+      store.resetBusinessState(ownerUserId, peerChatId);
+      await ctx.api
+        .sendMessage(peerChatId, "🧹 已清空当前私聊的旁听记录与前情提要。", {
+          business_connection_id: businessConnectionId,
+          reply_parameters: { message_id: msg.message_id },
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    await withKeyLock(`biz:${ownerUserId}:${peerChatId}`, async () => {
+      const ownerState = store.get(ownerUserId);
+      const quotedText =
+        replied && !isReplyToBot ? (replied.text ?? replied.caption ?? "").trim() : "";
+
+      const hasOwnMedia = Boolean(
+        msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
+      );
+      const hasRepliedMedia = Boolean(
+        replied &&
+          (replied.photo ||
+            replied.voice ||
+            replied.audio ||
+            replied.document ||
+            replied.video ||
+            replied.video_note)
+      );
+
+      const urls = extractUrls(cleanedQuestion, quotedText);
+      const placeholderText =
+        urls.allUrls.length > 0 && !hasOwnMedia && !hasRepliedMedia
+          ? urls.youtubeUrls.length > 0 && urls.webUrls.length === 0
+            ? "🎬 正在解析 YouTube 视频..."
+            : "🌐 正在读取链接并分析..."
+          : "⏳ 思考中...";
+
+      await ctx.api
+        .sendChatAction(peerChatId, "typing", { business_connection_id: businessConnectionId })
+        .catch(() => undefined);
+
+      const placeholder = await ctx.api.sendMessage(peerChatId, placeholderText, {
+        business_connection_id: businessConnectionId,
+        reply_parameters: { message_id: msg.message_id },
+      });
+
+      try {
+        // 先检查溢出旧消息是否达到压缩批次，达到则顺手压缩合并进前情提要
+        const bizState = await maybeCompressBusinessSummary(
+          ownerUserId,
+          peerChatId,
+          ownerState.model
+        );
+
+        const attachment = hasOwnMedia
+          ? await extractMediaAttachment(ctx, config, msg)
+          : hasRepliedMedia
+            ? await extractMediaAttachment(ctx, config, replied)
+            : undefined;
+
+        let effectiveQuestion = cleanedQuestion;
+        if (urls.allUrls.length > 0 && (!cleanedQuestion || isBareUrlText(cleanedQuestion))) {
+          effectiveQuestion = buildLinkSummaryPrompt(urls);
+        } else if (!effectiveQuestion) {
+          effectiveQuestion = attachment
+            ? "请结合聊天语境分析这张图片或文件并自然回复。"
+            : "对方刚才叫了你但没写具体问题，请结合上面的聊天语境自然简短地接一句。";
+        }
+
+        const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
+          peerChatId,
+          config.defaultSystemPrompt,
+          ownerUserId
+        );
+        const withMemory = buildSystemPromptWithMemories(resolvedSystemPrompt, ownerState.memories);
+        const businessRolePrompt = `${withMemory}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」，请结合上下文自然、简明地回应当前提问，不要机械复述聊天记录。`;
+        const effectiveSystemPrompt = ownerState.stickerEnabled
+          ? `${businessRolePrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+          : businessRolePrompt;
+
+        const promptText = buildBusinessContextPrompt(
+          bizState,
+          senderName,
+          effectiveQuestion,
+          quotedText || undefined
+        );
+
+        let lastEditTime = 0;
+        let lastEditedLen = 0;
+
+        const result = await gemini.streamReply({
+          model: ownerState.model,
+          history: [],
+          userText: promptText,
+          attachment,
+          youtubeUrls: urls.youtubeUrls,
+          urlContextEnabled: urls.webUrls.length > 0,
+          systemPrompt: effectiveSystemPrompt,
+          searchEnabled: ownerState.searchEnabled,
+          thinkingLevel: ownerState.thinkingLevel,
+          onTextDelta: async (accumulated) => {
+            const now = Date.now();
+            if (
+              now - lastEditTime < STREAM_EDIT_INTERVAL_MS ||
+              accumulated.length - lastEditedLen < STREAM_MIN_DELTA_CHARS
+            ) {
+              return;
+            }
+            lastEditTime = now;
+            lastEditedLen = accumulated.length;
+
+            const cleanPreview = stripPendingControlTags(accumulated);
+            const preview =
+              cleanPreview.length > 3800
+                ? `${cleanPreview.slice(0, 3800)}...\n\n⏳ 生成中...`
+                : `${cleanPreview} ▌`;
+
+            await ctx.api
+              .editMessageText(peerChatId, placeholder.message_id, preview, {
+                business_connection_id: businessConnectionId,
+                link_preview_options: { is_disabled: true },
+              })
+              .catch(() => undefined);
+          },
+        });
+
+        const directives = extractReplyDirectives(result.text);
+        const stickerFileId =
+          ownerState.stickerEnabled && directives.stickerEmoji
+            ? stickers.pickStickerByEmoji(directives.stickerEmoji)
+            : undefined;
+        const bodyText =
+          directives.cleanText || (!stickerFileId ? directives.stickerEmoji || result.text : "");
+
+        if (bodyText) {
+          const finalMarkdown = `${bodyText}${formatSourcesMarkdown(result.sources)}`;
+          await sendBusinessFormattedReply(
+            ctx,
+            peerChatId,
+            businessConnectionId,
+            finalMarkdown,
+            stickers,
+            ownerState.stickerEnabled,
+            placeholder.message_id
+          );
+        } else {
+          await ctx.api
+            .editMessageText(peerChatId, placeholder.message_id, directives.stickerEmoji || "✨", {
+              business_connection_id: businessConnectionId,
+            })
+            .catch(() => undefined);
+        }
+
+        if (stickerFileId) {
+          await ctx.api
+            .sendSticker(peerChatId, stickerFileId, {
+              business_connection_id: businessConnectionId,
+            })
+            .catch(() => undefined);
+        }
+
+        // 把本轮触发消息和机器人回复都记入共享原文缓冲，方便后续追问
+        if (logText) {
+          store.appendBusinessMessage(ownerUserId, peerChatId, {
+            senderName,
+            isBot: false,
+            text: logText,
+            timestamp: Date.now(),
+          });
+        }
+        const botReplyLog = directives.cleanText || directives.stickerEmoji || result.text;
+        store.appendBusinessMessage(ownerUserId, peerChatId, {
+          senderName: ctx.me.first_name || "AI",
+          isBot: true,
+          text: botReplyLog,
+          timestamp: Date.now(),
+        });
+
+        store.recordUsage(ownerUserId, result.inputTokens, result.outputTokens, ownerState.model);
+      } catch (error) {
+        const errText = formatGeminiError(error);
+        await ctx.api
+          .editMessageText(peerChatId, placeholder.message_id, errText, {
+            business_connection_id: businessConnectionId,
+          })
+          .catch(async () => {
+            await ctx.api
+              .sendMessage(peerChatId, errText, { business_connection_id: businessConnectionId })
+              .catch(() => undefined);
           });
       }
     });

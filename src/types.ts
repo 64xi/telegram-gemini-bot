@@ -30,6 +30,23 @@ export interface GlobalSettings {
   updatedAt: number;
 }
 
+export interface BusinessLogEntry {
+  senderName: string;
+  isBot: boolean;
+  text: string;
+  timestamp: number;
+}
+
+export interface BusinessChatState {
+  key: string;
+  ownerUserId: number;
+  peerChatId: number;
+  summary: string;
+  recentMessages: BusinessLogEntry[];
+  pendingOverflow: BusinessLogEntry[];
+  updatedAt: number;
+}
+
 export interface ChatState {
   chatId: number;
   model: string;
@@ -78,5 +95,9 @@ export interface AppConfig {
   stickerSetNames: string[];
   customEmojiSetNames: string[];
   defaultSystemPrompt: string;
+  businessTriggers: string[];
+  businessMaxRecentMessages: number;
+  businessSummarizeBatchSize: number;
+  businessSummaryModel: string | null;
   dataDir: string;
 }

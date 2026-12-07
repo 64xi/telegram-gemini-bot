@@ -15,6 +15,7 @@ async function main(): Promise<void> {
     maxHistoryTurns: config.maxHistoryTurns,
     maxHistoryChars: config.maxHistoryChars,
     maxMemories: config.maxMemories,
+    businessMaxRecentMessages: config.businessMaxRecentMessages,
   });
   const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi);
   const stickers = new StickerCatalog();

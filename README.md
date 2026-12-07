@@ -6,6 +6,7 @@
 
 - **长轮询运行**：无需域名、无需 HTTPS 证书、无需配置 Webhook，放到 VPS 即可跑。
 - **支持 Gemini 4 全系模型**：原生接入 `@google/genai` v3，支持 `gemini-4-hydrogen` / `gemini-4-argon` / `gemini-4-neon` / `gemini-4-carbon` 及 Gemini 2.5/3 系列；同时兼容 Google AI Studio（默认）与 Vertex AI Express Mode（`GEMINI_USE_VERTEXAI=true`）。
+- **Telegram Business / Secretary Mode（私聊静默旁听 + 滚动压缩记忆）**：绑定 Telegram Business 后，平时你和好友正常私聊完全闭嘴（0 费用）并持久化缓存近期 80 条原文；超出条数自动进入滚动前情摘要压缩，聊几百条也不失忆；双方发 **`@哈基米`** / **`@ai`** / **`@机器人用户名`** 或直接回复机器人气泡即可带着完整上下文接话。
 - **访客模式（Guest Mode，类似 Mira Bot）**：在 `@BotFather` 开启 Guest Mode 后，无需拉群，直接在与好友的私聊或任意群聊中发送 `@机器人 问题`（支持引用好友文字/图片消息），机器人自带头像引用回复并流式刷新。
 - **内联模式 & 群聊 `@` 触发**：支持任意聊天框 `@机器人 问题` 内联卡片召唤（含单次强制联网搜索选项），以及拉入群聊后仅在 `@机器人` 或回复机器人时触发。
 - **严格白名单与管理员权限**：仅 `ALLOWED_USER_IDS` 中的用户可调用 Gemini API（支持多人英文逗号分隔），内置 `/id` 方便快速查询 Telegram User ID；支持 `ADMIN_USER_IDS`（未配置时默认首位白名单用户），仅管理员可通过 `/system` 统一控制全局与指定用户的系统提示词。
@@ -71,6 +72,20 @@ sudo systemctl enable --now telegram-gemini-bot
    ALLOWED_USER_IDS=123456789,987654321
    ```
 3. 执行 `docker compose up -d --force-recreate` 生效。
+
+---
+
+## 开启 Telegram Business / Secretary Mode（好友私聊共享记忆）
+
+如果你开通了 **Telegram Premium**，希望机器人像群聊成员一样记住你和好友双方的私聊上下文（无需拉群）：
+
+1. 打开 `@BotFather` → `/mybots` → 选择你的机器人 → **Bot Settings** → **Business Mode** → **Turn on**（或在 BotFather 小程序里开启 Business Mode）。
+2. 在 Telegram 设置 → **Telegram Business** → **Chatbots** 中输入你的机器人用户名，选择要生效的好友私聊，并开启回复权限。
+3. 使用方式：
+   - **平时聊天**：机器人静默记录近期原文（默认 80 条，存在 `data/business/`，重启不丢），不调用 Gemini（0 费用）。
+   - **召唤接话**：你或好友发 **`@哈基米 问题`**、**`@ai 问题`**、**`@你的机器人 问题`**，或直接**引用回复机器人发过的气泡**即可（触发词可在 `.env` 的 `BUSINESS_TRIGGERS` 自定义）。
+   - **滚动不失忆**：超出 80 条的旧消息攒满 30 条后，下次召唤时自动用 `low` 思考深度压缩合并进「前情提要」。
+   - **快捷命令**：在私聊框发 `@哈基米 /status` 查看当前缓存与摘要状态；账号主人发 `@哈基米 /reset` 清空该好友的私聊共享记忆。
 
 ---
 
