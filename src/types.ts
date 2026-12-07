@@ -31,7 +31,14 @@ export interface GlobalSettings {
 }
 
 export type ReminderKind = "plain" | "ai";
-export type ReminderRepeat = "once" | "daily";
+export type ReminderRepeat =
+  | "once"
+  | "daily"
+  | "cn_workday"
+  | "cn_offday"
+  | "weekday"
+  | "weekend"
+  | "weekly";
 
 export interface ReminderItem {
   id: number;
@@ -42,6 +49,8 @@ export interface ReminderItem {
   repeat: ReminderRepeat;
   text: string;
   dailyTime?: string;
+  /** 仅 repeat === "weekly" 时使用，0=周日..6=周六 */
+  daysOfWeek?: number[];
   nextRunAt: number;
   createdAt: number;
 }

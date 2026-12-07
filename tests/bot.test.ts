@@ -25,6 +25,7 @@ import {
   type GeminiClientLike,
   type StreamReplyInput,
 } from "../src/gemini.js";
+import { CnHolidayCalendar } from "../src/holidays.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
 import {
   ReminderStore,
@@ -327,13 +328,19 @@ describe("Telegram bot integration", () => {
       ...options?.geminiOverride,
     };
 
+    const holidays = new CnHolidayCalendar({
+      dataDir,
+      fetcher: async () => [],
+    });
+
     const reminders = new ReminderStore({
       dataDir,
       timeZone: config.timeZone,
       maxRemindersPerUser: config.maxRemindersPerUser,
+      calendar: holidays,
     });
 
-    const bot = createBot({ config, store, gemini, stickers: options?.stickers, reminders });
+    const bot = createBot({ config, store, gemini, stickers: options?.stickers, holidays, reminders });
     bot.botInfo = {
       id: 999999,
       is_bot: true,
@@ -1554,5 +1561,60 @@ describe("StickerCatalog & intent utilities", () => {
 
     const explicitDate = parseReminderSpec("2026-12-10 10:15 牙医复诊", nowMs, "Asia/Shanghai");
     expect(formatZonedDateTime(explicitDate!.nextRunAt, "Asia/Shanghai")).toBe("2026-12-10 10:15");
+  });
+
+  it("supports China mainland holiday & makeup workday rules, weekly days, and disk caching", async () => {
+    const dataDir = createTempDir();
+    const fetcher = vi.fn(async (year: number) => {
+      if (year !== 2026) return [];
+      return [
+        { name: "国庆节", date: "2026-10-01", isOffDay: true },
+        { name: "国庆节", date: "2026-10-02", isOffDay: true },
+        { name: "国庆节", date: "2026-10-03", isOffDay: true },
+        { name: "国庆节", date: "2026-10-04", isOffDay: true },
+        { name: "国庆节", date: "2026-10-05", isOffDay: true },
+        { name: "国庆节", date: "2026-10-06", isOffDay: true },
+        { name: "国庆节", date: "2026-10-07", isOffDay: true },
+        // 2026-10-10 周六为国庆调休补班日
+        { name: "国庆节", date: "2026-10-10", isOffDay: false },
+      ];
+    });
+
+    const calendar = new CnHolidayCalendar({ dataDir, fetcher });
+    await calendar.ensureYearLoaded(2026);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // 重新实例化命中本地缓存 data/holidays/2026.json，不再重复发网络请求
+    const cachedCalendar = new CnHolidayCalendar({ dataDir, fetcher });
+    await cachedCalendar.ensureYearLoaded(2026);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // 1. 2026-09-30 10:00 (周三) 设置「工作日 09:00」 -> 跳过 10/1~10/7 国庆长假，直达 2026-10-08 09:00
+    const sep30 = Date.parse("2026-09-30T02:00:00Z"); // 10:00+08:00
+    const cnWorkdayHolidaySkip = parseReminderSpec("工作日 09:00 打卡", sep30, "Asia/Shanghai", cachedCalendar);
+    expect(cnWorkdayHolidaySkip?.repeat).toBe("cn_workday");
+    expect(formatZonedDateTime(cnWorkdayHolidaySkip!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-08 09:00");
+
+    // 2. 2026-10-09 10:00 (周五) 设置「工作日 09:00」 -> 命中周六调休补班日 2026-10-10 09:00
+    const oct09 = Date.parse("2026-10-09T02:00:00Z"); // 10:00+08:00
+    const cnWorkdayMakeup = parseReminderSpec("工作日 09:00 打卡", oct09, "Asia/Shanghai", cachedCalendar);
+    expect(formatZonedDateTime(cnWorkdayMakeup!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-10 09:00");
+    expect(cachedCalendar.getDayInfo(2026, 10, 10).isMakeupWorkday).toBe(true);
+
+    // 对比：纯「周一至周五 09:00」（不调休）则跳过周六直达周一 2026-10-12 09:00
+    const plainWeekday = parseReminderSpec("周一至周五 09:00 写日报", oct09, "Asia/Shanghai", cachedCalendar);
+    expect(plainWeekday?.repeat).toBe("weekday");
+    expect(formatZonedDateTime(plainWeekday!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-12 09:00");
+
+    // 3. 2026-10-09 10:00 (周五) 设置「休息日 10:00」 -> 跳过周六补班日，直达周日 2026-10-11 10:00
+    const cnOffday = parseReminderSpec("休息日 10:00 睡懒觉", oct09, "Asia/Shanghai", cachedCalendar);
+    expect(cnOffday?.repeat).toBe("cn_offday");
+    expect(formatZonedDateTime(cnOffday!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-11 10:00");
+
+    // 4. 每周一三五 20:00（2026-10-09 为周五 10:00 -> 当晚 20:00；再过一天推进到下周一 10-12 20:00）
+    const weekly = parseReminderSpec("每周一三五 20:00 健身", oct09, "Asia/Shanghai", cachedCalendar);
+    expect(weekly?.repeat).toBe("weekly");
+    expect(weekly?.daysOfWeek).toEqual([1, 3, 5]);
+    expect(formatZonedDateTime(weekly!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-09 20:00");
   });
 });

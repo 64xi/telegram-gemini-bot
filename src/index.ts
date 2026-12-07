@@ -1,7 +1,8 @@
 import { createBot, startReminderScheduler } from "./bot.js";
 import { loadConfig } from "./config.js";
 import { GeminiService } from "./gemini.js";
-import { ReminderStore } from "./reminders.js";
+import { CnHolidayCalendar } from "./holidays.js";
+import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
 
@@ -20,12 +21,22 @@ async function main(): Promise<void> {
   });
   const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi);
   const stickers = new StickerCatalog();
+  const holidays = new CnHolidayCalendar({ dataDir: config.dataDir });
   const reminders = new ReminderStore({
     dataDir: config.dataDir,
     timeZone: config.timeZone,
     maxRemindersPerUser: config.maxRemindersPerUser,
+    calendar: holidays,
   });
-  const bot = createBot({ config, store, gemini, stickers, reminders });
+  const bot = createBot({ config, store, gemini, stickers, holidays, reminders });
+
+  const currentYear = getZonedParts(Date.now(), config.timeZone).year;
+  const loadedHolidayYears = await holidays.ensureYearsLoaded([currentYear, currentYear + 1]);
+  console.log(
+    loadedHolidayYears.length > 0
+      ? `📅 中国大陆节假日与调休表已加载：${loadedHolidayYears.join(", ")}（缓存目录：data/holidays）`
+      : "📅 中国大陆节假日调休表暂未拉取到（工作日规则将暂时按周一至周五计算，稍后自动重试）。"
+  );
 
   await stickers.loadSets(bot.api, config.stickerSetNames, config.customEmojiSetNames);
   const stickerStats = stickers.getStats();
@@ -54,6 +65,7 @@ async function main(): Promise<void> {
     gemini,
     reminders,
     stickers,
+    holidays,
   });
 
   const stop = (signal: string) => {

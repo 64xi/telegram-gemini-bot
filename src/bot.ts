@@ -7,10 +7,13 @@ import {
   splitTextChunks,
 } from "./formatting.js";
 import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
+import { CnHolidayCalendar } from "./holidays.js";
 import { estimateUsageCost, formatUsd } from "./pricing.js";
 import {
   ReminderStore,
+  formatRepeatBadge,
   formatZonedDateTime,
+  getZonedParts,
   parseReminderSpec,
   shouldEnableSearchForAiReminder,
 } from "./reminders.js";
@@ -39,6 +42,7 @@ export interface BotDependencies {
   store: ChatStore;
   gemini: GeminiClientLike;
   stickers?: StickerCatalog;
+  holidays?: CnHolidayCalendar;
   reminders?: ReminderStore;
 }
 
@@ -618,10 +622,12 @@ export function createBot({
   store,
   gemini,
   stickers = new StickerCatalog(),
+  holidays = new CnHolidayCalendar({ dataDir: config.dataDir }),
   reminders = new ReminderStore({
     dataDir: config.dataDir,
     timeZone: config.timeZone,
     maxRemindersPerUser: config.maxRemindersPerUser,
+    calendar: holidays,
   }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
@@ -1058,9 +1064,14 @@ export function createBot({
         scopeChatId !== undefined
           ? reminders.listByChat(scopeChatId, params.userId)
           : reminders.listByUser(params.userId);
+      const loadedYears = holidays.getLoadedYears();
+      const holidayStatus =
+        loadedYears.length > 0
+          ? `中国调休表已加载：${loadedYears.join(", ")}`
+          : "中国调休表待联网同步（离线回退周一至周五）";
       const lines = [
         `⏰ <b>定时提醒与 AI 任务列表（${items.length} / ${config.maxRemindersPerUser}）</b>`,
-        `<i>当前时区：${escapeHtml(config.timeZone)}</i>`,
+        `<i>时区：${escapeHtml(config.timeZone)} · ${escapeHtml(holidayStatus)}</i>`,
         "",
       ];
 
@@ -1068,7 +1079,7 @@ export function createBot({
         lines.push("• （当前暂无生效中的提醒）");
       } else {
         items.forEach((item, idx) => {
-          const repeatBadge = item.repeat === "daily" ? `🔁 每天 ${item.dailyTime}` : "⏰ 单次";
+          const repeatBadge = formatRepeatBadge(item);
           const kindBadge = item.kind === "ai" ? "🤖 AI任务" : "🔔 提醒";
           const whenStr = formatZonedDateTime(item.nextRunAt, config.timeZone);
           lines.push(
@@ -1081,10 +1092,11 @@ export function createBot({
         "",
         "<b>用法示例：</b>",
         "• <code>/remind 30m 拿快递</code>（支持 <code>10s</code> / <code>30m</code> / <code>2h</code> / <code>1h30m</code> / <code>半小时</code> / <code>1天</code>）",
-        "• <code>/remind 18:30 下班打卡</code> 或 <code>/remind 明天 09:00 开会</code>",
-        "• <code>/remind 2026-12-08 09:00 体检</code>",
-        "• <code>/remind 每天 09:00 提醒我喝水</code>",
-        "• <code>/remind 每天 08:30 ai 联网汇总今日 AI 科技热点</code>（前缀加 <code>ai</code> 到点由 Gemini 生成推送）",
+        "• <code>/remind 18:30 下班打卡</code> / <code>/remind 明天 09:00 开会</code> / <code>/remind 2026-12-08 09:00 体检</code>",
+        "• <code>/remind 工作日 09:00 打卡</code>（自动按<b>中国大陆法定节假日 + 调休补班</b>！）",
+        "• <code>/remind 休息日 10:00 睡懒觉</code> / <code>/remind 周一至周五 09:00 写日报</code> / <code>/remind 周末 10:00 跑步</code>",
+        "• <code>/remind 每周一三五 20:00 健身</code> / <code>/remind 每周五 17:30 交周报</code>",
+        "• <code>/remind 工作日 08:30 ai 联网汇总今日 AI 科技热点</code>（加 <code>ai</code> 到点由 Gemini 自动生成）",
         "• <code>/remind del 1</code> 删除 / <code>/remind clear</code> 清空"
       );
       return lines.join("\n");
@@ -1122,11 +1134,16 @@ export function createBot({
       return;
     }
 
-    const spec = parseReminderSpec(arg, Date.now(), config.timeZone);
+    if (/(工作日|休息日|节假日|休假日|放假日|上班日|workday|offday|holiday)/i.test(arg)) {
+      const nowYear = getZonedParts(Date.now(), config.timeZone).year;
+      await holidays.ensureYearsLoaded([nowYear, nowYear + 1]).catch(() => undefined);
+    }
+
+    const spec = parseReminderSpec(arg, Date.now(), config.timeZone, holidays);
     if (!spec) {
       await params.sendReply(
         "⚠️ 未能识别提醒时间或时间已过期。\n" +
-          "示例：<code>/remind 30m 拿快递</code>、<code>/remind 18:30 打卡</code>、<code>/remind 每天 09:00 ai 联网总结今日热点</code>"
+          "示例：<code>/remind 30m 拿快递</code>、<code>/remind 工作日 09:00 打卡</code>、<code>/remind 每周一三五 20:00 健身</code>、<code>/remind 每天 09:00 ai 联网总结今日热点</code>"
       );
       return;
     }
@@ -1140,18 +1157,29 @@ export function createBot({
         repeat: spec.repeat,
         text: spec.text,
         dailyTime: spec.dailyTime,
+        daysOfWeek: spec.daysOfWeek,
         nextRunAt: spec.nextRunAt,
       });
 
       const whenStr = formatZonedDateTime(created.nextRunAt, config.timeZone);
-      const modeLabel =
-        created.repeat === "daily" ? `🔁 每天 ${created.dailyTime}` : "⏰ 单次触发";
+      const modeLabel = formatRepeatBadge(created);
       const kindLabel = created.kind === "ai" ? "🤖 AI 定时生成" : "🔔 定时文字提醒";
+
+      const nextParts = getZonedParts(created.nextRunAt, config.timeZone);
+      const dayInfo =
+        created.repeat === "cn_workday" || created.repeat === "cn_offday"
+          ? holidays.getDayInfo(nextParts.year, nextParts.month, nextParts.day)
+          : null;
+      const holidayNote = dayInfo?.isMakeupWorkday
+        ? `（调休补班：${dayInfo.holidayName ?? "补班"}）`
+        : dayInfo?.holidayName && dayInfo.isOffDay
+          ? `（${dayInfo.holidayName}）`
+          : "";
 
       await params.sendReply(
         [
           `✅ <b>提醒已创建</b>（${modeLabel} · ${kindLabel}）`,
-          `• 下次触发：<code>${whenStr}</code>（${escapeHtml(config.timeZone)}）`,
+          `• 下次触发：<code>${whenStr}</code>（${escapeHtml(config.timeZone)}）${escapeHtml(holidayNote)}`,
           `• 内容：${escapeHtml(created.text)}`,
         ].join("\n")
       );
@@ -2584,10 +2612,15 @@ export async function processDueReminders(
   bot: Bot,
   deps: Required<Pick<BotDependencies, "config" | "store" | "gemini" | "reminders">> & {
     stickers?: StickerCatalog;
+    holidays?: CnHolidayCalendar;
   },
   nowMs: number = Date.now()
 ): Promise<number> {
-  const { config, store, gemini, reminders, stickers = new StickerCatalog() } = deps;
+  const { config, store, gemini, reminders, stickers = new StickerCatalog(), holidays } = deps;
+  if (holidays) {
+    const nowYear = getZonedParts(nowMs, config.timeZone).year;
+    await holidays.ensureYearsLoaded([nowYear, nowYear + 1]).catch(() => undefined);
+  }
   const dueItems = reminders.takeDue(nowMs);
   if (dueItems.length === 0) return 0;
 
@@ -2598,7 +2631,10 @@ export async function processDueReminders(
 
     try {
       if (item.kind === "plain") {
-        const prefix = item.repeat === "daily" ? "🔁 <b>每日提醒</b>" : "⏰ <b>定时提醒</b>";
+        const prefix =
+          item.repeat === "once"
+            ? "⏰ <b>定时提醒</b>"
+            : `<b>${escapeHtml(formatRepeatBadge(item))}</b>`;
         await bot.api.sendMessage(item.chatId, `${prefix}\n\n${escapeHtml(item.text)}`, {
           ...baseOpts,
           parse_mode: "HTML",
@@ -2635,7 +2671,9 @@ export async function processDueReminders(
       const directives = extractReplyDirectives(result.text);
       const bodyText = directives.cleanText || result.text;
       const header =
-        item.repeat === "daily" ? "🌅 **每日 AI 定时推送**\n\n" : "🤖 **AI 定时任务完成**\n\n";
+        item.repeat === "once"
+          ? "🤖 **AI 定时任务完成**\n\n"
+          : `🌅 **${formatRepeatBadge(item)} · AI 定时推送**\n\n`;
       const fullMarkdown = `${header}${bodyText}${formatSourcesMarkdown(result.sources)}`;
       const chunks = splitTextChunks(fullMarkdown);
 
@@ -2685,6 +2723,7 @@ export function startReminderScheduler(
   bot: Bot,
   deps: Required<Pick<BotDependencies, "config" | "store" | "gemini" | "reminders">> & {
     stickers?: StickerCatalog;
+    holidays?: CnHolidayCalendar;
   },
   intervalMs: number = 15_000
 ): () => void {
