@@ -15,6 +15,12 @@ import {
   parseStickerSetList,
 } from "../src/config.js";
 import {
+  DnfGoldService,
+  parseUu898GoldHtml,
+  resolveDnfRegion,
+  yuanPer100m,
+} from "../src/dnf.js";
+import {
   formatSourcesMarkdown,
   markdownToTelegramHtml,
   splitTextChunks,
@@ -269,6 +275,7 @@ describe("Telegram bot integration", () => {
       adminUserIds?: number[];
       geminiOverride?: Partial<GeminiClientLike>;
       stickers?: StickerCatalog;
+      dnfGold?: DnfGoldService;
       businessMaxRecentMessages?: number;
       businessSummarizeBatchSize?: number;
       onApiCall?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -351,6 +358,18 @@ describe("Telegram bot integration", () => {
       learnBatchSize: config.styleLearnBatchSize,
     });
 
+    const dnfGold =
+      options?.dnfGold ??
+      new DnfGoldService({
+        fetcher: async () =>
+          [
+            '<h6 title="每一元人民币对应的物品数量。"><span>1元=68.50万金</span></h6>',
+            '<h6 title="每一元人民币对应的物品数量。"><span>1元=66.20万金</span></h6>',
+            '<h6 title="每一元人民币对应的物品数量。"><span>1元=66.00万金</span></h6>',
+            '<label>收货比例：</label><span>1元=70.50万金</span>',
+          ].join("\n"),
+      });
+
     const bot = createBot({
       config,
       store,
@@ -359,6 +378,7 @@ describe("Telegram bot integration", () => {
       holidays,
       reminders,
       styles,
+      dnfGold,
     });
     bot.botInfo = {
       id: 999999,
@@ -419,7 +439,7 @@ describe("Telegram bot integration", () => {
       return { ok: true, result: true } as never;
     });
 
-    return { bot, config, store, gemini, reminders, styles, streamCalls, apiCalls };
+    return { bot, config, store, gemini, reminders, styles, dnfGold, streamCalls, apiCalls };
   }
 
   function makeTextUpdate(updateId: number, userId: number, text: string) {
@@ -1464,6 +1484,108 @@ describe("Telegram bot integration", () => {
     expect(styles.isWatching(555)).toBe(false);
     expect(styles.get(555).samples).toEqual([]);
   });
+
+  it("queries real-time DNF gold prices via /dnf, inline refresh buttons, Business Mode, and Guest Mode with zero Gemini cost", async () => {
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.includes("2323-s25076")) {
+        // 跨6
+        return [
+          '<h6 title="每一元人民币对应的物品数量。"><span>1元=69.00万金</span></h6>',
+          '<h6 title="每一元人民币对应的物品数量。"><span>1元=65.50万金</span></h6>',
+          '<h6 title="每一元人民币对应的物品数量。"><span>1元=65.00万金</span></h6>',
+          '<label>收货比例：</label><span>1元=68.00万金</span>',
+        ].join("\n");
+      }
+      return [
+        '<h6 title="每一元人民币对应的物品数量。"><span>1元=67.00万金</span></h6>',
+        '<h6 title="每一元人民币对应的物品数量。"><span>1元=64.00万金</span></h6>',
+        '<label>收货比例：</label><span>1元=70.00万金</span>',
+      ].join("\n");
+    });
+
+    const dnfGold = new DnfGoldService({ fetcher });
+    const { bot, streamCalls, apiCalls } = setupTestBot([111], { dnfGold });
+
+    // 1. /dnf 跨6 -> 展示主流买金比例、最高挂单、最优收货及每亿约价
+    await bot.handleUpdate(makeTextUpdate(1, 111, "/dnf 跨6"));
+    const kua6Edit = apiCalls.find((c) => c.method === "editMessageText");
+    expect(String(kua6Edit?.payload.text)).toContain("DNF 跨6 实时金价");
+    expect(String(kua6Edit?.payload.text)).toContain("1:65.50");
+    expect(String(kua6Edit?.payload.text)).toContain("1:68.00");
+    expect(String(kua6Edit?.payload.text)).toContain("¥152.67");
+    expect(streamCalls).toHaveLength(0);
+
+    // 2. /dnf 跨4 -> 自动映射到跨5并提示合区说明
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(2, 111, "/dnf 跨4"));
+    const kua4Edit = apiCalls.find((c) => c.method === "editMessageText");
+    expect(String(kua4Edit?.payload.text)).toContain("DNF 跨5 实时金价");
+    expect(String(kua4Edit?.payload.text)).toContain("原跨4已合入跨5");
+
+    // 3. /dnf all -> 一次返回全部 7 个跨区总览
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(3, 111, "/dnf all"));
+    const allEdit = apiCalls.find((c) => c.method === "editMessageText");
+    expect(String(allEdit?.payload.text)).toContain("DNF 全跨区实时金价总览");
+    expect(String(allEdit?.payload.text)).toContain("跨1");
+    expect(String(allEdit?.payload.text)).toContain("跨7");
+
+    // 4. 点击刷新按钮强制绕过缓存重新抓取跨1
+    const fetchCountBeforeRefresh = fetcher.mock.calls.length;
+    await bot.handleUpdate({
+      update_id: 4,
+      callback_query: {
+        id: "cb_dnf_refresh",
+        from: { id: 111, is_bot: false, first_name: "Alice" },
+        chat_instance: "inst_1",
+        data: "dnf_region:kua1:refresh",
+        message: {
+          message_id: 105,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 111, type: "private" as const, first_name: "Alice" },
+          text: "old",
+        },
+      },
+    });
+    expect(fetcher.mock.calls.length).toBe(fetchCountBeforeRefresh + 1);
+
+    // 5. Business Mode: 好友私聊里 @哈基米 /dnf 跨6 -> 零 Gemini 调用直出金价
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 5,
+      business_message: {
+        message_id: 5,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 555, is_bot: false, first_name: "小美" },
+        text: "@哈基米 /dnf 跨6",
+      },
+    });
+    const bizReply = apiCalls.find(
+      (c) => c.method === "sendMessage" && c.payload.business_connection_id === "bc_owner_111"
+    );
+    expect(String(bizReply?.payload.text)).toContain("DNF 跨6 实时金价");
+
+    // 6. Guest Mode: @gemini_test_bot /dnf 跨6 -> 零 Gemini 调用直出金价
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 6,
+      guest_message: {
+        guest_query_id: "gq_dnf_1",
+        message_id: 6,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@gemini_test_bot /dnf 跨6",
+      },
+    } as never);
+    const guestEdit = apiCalls.find(
+      (c) => c.method === "editMessageText" && c.payload.inline_message_id === "guest_inline_msg_1"
+    );
+    expect(String(guestEdit?.payload.text)).toContain("DNF 跨6 实时金价");
+    expect(streamCalls).toHaveLength(0);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1726,5 +1848,43 @@ describe("StickerCatalog & intent utilities", () => {
     );
     expect(parsed.summary).toBe("短句风，爱吐槽");
     expect(parsed.exemplars).toEqual(["草 太离谱", "确实"]);
+  });
+
+  it("resolves DNF cross-regions, parses UU898 buy/sell HTML, and respects 60s caching", async () => {
+    expect(resolveDnfRegion("跨6")?.region.id).toBe("kua6");
+    expect(resolveDnfRegion("北京1区")?.region.id).toBe("kua6");
+    expect(resolveDnfRegion("跨三A")?.region.id).toBe("kua3a");
+    expect(resolveDnfRegion("跨4")).toMatchObject({
+      region: { id: "kua5" },
+      mergedNote: "原跨4已合入跨5",
+    });
+    expect(resolveDnfRegion("跨八")).toMatchObject({
+      region: { id: "kua6" },
+      mergedNote: "原跨8已合入跨6",
+    });
+    expect(resolveDnfRegion("火星区")).toBeNull();
+
+    const parsed = parseUu898GoldHtml(
+      [
+        '<h6 title="每一元人民币对应的物品数量。"><span>1元=68.20万金</span></h6>',
+        '<h6 title="每一元人民币对应的物品数量。"><span>1元=64.00万金</span></h6>',
+        '<label>收货比例：</label><span class="red">1元=67.50万金</span>',
+      ].join("\n")
+    );
+    expect(parsed.buyScales).toEqual([68.2, 64]);
+    expect(parsed.sellScales).toEqual([67.5]);
+    expect(yuanPer100m(50)).toBe("¥200.00");
+
+    const mockFetcher = vi.fn(
+      async () =>
+        '<h6 title="每一元人民币对应的物品数量。"><span>1元=65.00万金</span></h6><label>收货比例：</label><span>1元=68.00万金</span>'
+    );
+    const service = new DnfGoldService({ fetcher: mockFetcher, cacheTtlMs: 60_000 });
+    const kua6 = resolveDnfRegion("跨6")!.region;
+    await service.fetchRegion(kua6);
+    await service.fetchRegion(kua6);
+    expect(mockFetcher).toHaveBeenCalledTimes(1);
+    await service.fetchRegion(kua6, { forceRefresh: true });
+    expect(mockFetcher).toHaveBeenCalledTimes(2);
   });
 });

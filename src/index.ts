@@ -1,5 +1,6 @@
 import { createBot, startReminderScheduler } from "./bot.js";
 import { loadConfig } from "./config.js";
+import { DnfGoldService } from "./dnf.js";
 import { GeminiService } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
 import { ReminderStore, getZonedParts } from "./reminders.js";
@@ -33,7 +34,8 @@ async function main(): Promise<void> {
     dataDir: config.dataDir,
     learnBatchSize: config.styleLearnBatchSize,
   });
-  const bot = createBot({ config, store, gemini, stickers, holidays, reminders, styles });
+  const dnfGold = new DnfGoldService();
+  const bot = createBot({ config, store, gemini, stickers, holidays, reminders, styles, dnfGold });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
   const loadedHolidayYears = await holidays.ensureYearsLoaded([currentYear, currentYear + 1]);
@@ -57,6 +59,7 @@ async function main(): Promise<void> {
     { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
     { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
     { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+    { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
     { command: "search", description: "开关 Google 联网搜索" },
     { command: "sticker", description: "开关表情包与动态表情功能" },
     { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },

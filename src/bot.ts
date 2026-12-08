@@ -1,6 +1,14 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { parseThinkingLevel } from "./config.js";
 import {
+  DNF_REGIONS,
+  DnfGoldService,
+  formatScale,
+  resolveDnfRegion,
+  yuanPer100m,
+  type DnfGoldQuote,
+} from "./dnf.js";
+import {
   escapeHtml,
   formatSourcesMarkdown,
   markdownToTelegramHtml,
@@ -53,6 +61,7 @@ export interface BotDependencies {
   holidays?: CnHolidayCalendar;
   reminders?: ReminderStore;
   styles?: StyleStore;
+  dnfGold?: DnfGoldService;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -642,6 +651,7 @@ export function createBot({
     dataDir: config.dataDir,
     learnBatchSize: config.styleLearnBatchSize,
   }),
+  dnfGold = new DnfGoldService(),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -926,6 +936,7 @@ export function createBot({
       "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
       "• /remind — 定时提醒与每日 AI 早报（如 <code>/remind 30m 拿快递</code>、<code>/remind 每天 09:00 ai 早报</code>）",
+      "• /dnf — 查询 DNF 实时金价（如 <code>/dnf 跨6</code>、<code>/dnf all</code>，别名 <code>/gold</code>）",
       "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
@@ -1576,6 +1587,199 @@ export function createBot({
         await ctx.reply(htmlText, { parse_mode: "HTML" });
       },
     });
+  });
+
+  const buildDnfRegionKeyboard = (activeId?: string): InlineKeyboard => {
+    const keyboard = new InlineKeyboard();
+    DNF_REGIONS.forEach((region, idx) => {
+      const label = activeId === region.id ? `✅ ${region.name}` : region.name;
+      keyboard.text(label, `dnf_region:${region.id}`);
+      if (idx % 2 === 1) {
+        keyboard.row();
+      }
+    });
+    if (DNF_REGIONS.length % 2 === 1) {
+      keyboard.row();
+    }
+    keyboard.text(activeId === "all" ? "✅ 📊 全跨区总览" : "📊 全跨区总览", "dnf_region:all");
+    if (activeId) {
+      keyboard.text("🔄 刷新", `dnf_region:${activeId}:refresh`);
+    }
+    return keyboard;
+  };
+
+  const formatDnfQuoteHtml = (quote: DnfGoldQuote): string => {
+    const lines = [
+      `🪙 <b>DNF ${escapeHtml(quote.region.name)} 实时金价</b>（${escapeHtml(quote.region.sampleServer)}）`,
+      ...(quote.mergedNote ? [`<i>ℹ️ ${escapeHtml(quote.mergedNote)}</i>`] : []),
+      `📍 覆盖大区：${escapeHtml(quote.region.provinces)}`,
+      "",
+    ];
+
+    if (quote.medianBuyScale) {
+      lines.push(
+        `💰 <b>买金参考（主流）：</b><code>${formatScale(quote.medianBuyScale)}</code> 万/元（约 <b>${yuanPer100m(quote.medianBuyScale)}</b> / 亿）`
+      );
+    }
+    if (quote.bestBuyScale) {
+      lines.push(
+        `⚡ <b>买金最高挂单：</b><code>${formatScale(quote.bestBuyScale)}</code> 万/元（约 ${yuanPer100m(quote.bestBuyScale)} / 亿，<i>首单可能为小额引流</i>）`
+      );
+    }
+    if (quote.bestSellScale) {
+      lines.push(
+        `🤝 <b>卖金最优收货：</b><code>${formatScale(quote.bestSellScale)}</code> 万/元（约 <b>${yuanPer100m(quote.bestSellScale)}</b> / 亿）`
+      );
+    }
+    if (quote.buyScales.length > 0) {
+      const topList = quote.buyScales
+        .slice(0, 5)
+        .map((s) => `<code>1:${s.toFixed(1)}</code>`)
+        .join(" · ");
+      lines.push(`📋 买金前 ${Math.min(5, quote.buyScales.length)} 挂单：${topList}`);
+    }
+
+    lines.push(
+      "",
+      `🕒 更新：${escapeHtml(formatZonedDateTime(quote.fetchedAt, config.timeZone))} · 来源：<a href="${escapeHtml(quote.sourceUrl)}">UU898 实时挂单</a>`
+    );
+    return lines.join("\n");
+  };
+
+  const formatDnfAllQuotesHtml = (quotes: DnfGoldQuote[]): string => {
+    const latestFetchedAt = Math.max(...quotes.map((q) => q.fetchedAt));
+    const lines = [
+      "🪙 <b>DNF 全跨区实时金价总览</b>（UU898）",
+      "<i>买金为主流中位比例｜收货为最优卖金比例（括号内为 1 亿金币折合人民币）</i>",
+      "",
+    ];
+    for (const quote of quotes) {
+      const buyRef = quote.medianBuyScale ?? quote.bestBuyScale;
+      lines.push(
+        `• <b>${escapeHtml(quote.region.name)}</b>：买 <code>${formatScale(buyRef)}</code> (${yuanPer100m(buyRef)}) ｜ 收 <code>${formatScale(quote.bestSellScale)}</code> (${yuanPer100m(quote.bestSellScale)})`
+      );
+    }
+    lines.push(
+      "",
+      "💡 <i>注：原跨4已合入跨5，原跨8已合入跨6。</i>",
+      `🕒 更新：${escapeHtml(formatZonedDateTime(latestFetchedAt, config.timeZone))}`
+    );
+    return lines.join("\n");
+  };
+
+  const fetchDnfQueryView = async (
+    rawArg: string,
+    options?: { forceRefresh?: boolean; defaultToAll?: boolean }
+  ): Promise<{ html: string; activeId?: string }> => {
+    const arg = rawArg.trim() || (options?.defaultToAll ? "all" : "");
+    if (!arg) {
+      return {
+        html: [
+          "🪙 <b>DNF 实时金价查询（UU898 实时挂单，零 AI 费用）</b>",
+          "请点击下方跨区按钮，或直接发送：",
+          "• <code>/dnf 跨6</code> / <code>/dnf 北京</code> — 查询指定跨区买金与收货价",
+          "• <code>/dnf all</code> — 一次对比全部 7 个跨区金价",
+          "",
+          "<i>支持：跨1、跨2、跨3A、跨3B、跨5（含原跨4）、跨6（含原跨8）、跨7</i>",
+        ].join("\n"),
+      };
+    }
+
+    if (["all", "全部", "总览", "全跨区", "全区", "汇总"].includes(arg.toLowerCase())) {
+      const quotes = await dnfGold.fetchAllRegions(Boolean(options?.forceRefresh));
+      return {
+        html: formatDnfAllQuotesHtml(quotes),
+        activeId: "all",
+      };
+    }
+
+    const resolved = resolveDnfRegion(arg);
+    if (!resolved) {
+      return {
+        html: [
+          `⚠️ 未识别的 DNF 跨区或大区：<code>${escapeHtml(arg)}</code>`,
+          "请直接点击下方按钮，或输入：<code>跨1</code>、<code>跨2</code>、<code>跨3A</code>、<code>跨3B</code>、<code>跨5</code>、<code>跨6</code>、<code>跨7</code> 或 <code>all</code>（也支持省份名如 <code>广东</code>、<code>上海</code>、<code>北京</code>）。",
+        ].join("\n"),
+      };
+    }
+
+    const quote = await dnfGold.fetchRegion(resolved.region, {
+      forceRefresh: Boolean(options?.forceRefresh),
+      mergedNote: resolved.mergedNote,
+    });
+    return {
+      html: formatDnfQuoteHtml(quote),
+      activeId: resolved.region.id,
+    };
+  };
+
+  bot.command(["dnf", "gold"], async (ctx) => {
+    const arg = ctx.match?.trim() ?? "";
+    if (!arg) {
+      const view = await fetchDnfQueryView("");
+      await ctx.reply(view.html, {
+        parse_mode: "HTML",
+        reply_markup: buildDnfRegionKeyboard(),
+        link_preview_options: { is_disabled: true },
+      });
+      return;
+    }
+
+    const placeholder = await ctx.reply("🪙 正在拉取 UU898 实时金价...");
+    try {
+      const view = await fetchDnfQueryView(arg);
+      await ctx.api
+        .editMessageText(ctx.chat.id, placeholder.message_id, view.html, {
+          parse_mode: "HTML",
+          reply_markup: buildDnfRegionKeyboard(view.activeId),
+          link_preview_options: { is_disabled: true },
+        })
+        .catch(async () => {
+          await ctx.reply(view.html, {
+            parse_mode: "HTML",
+            reply_markup: buildDnfRegionKeyboard(view.activeId),
+            link_preview_options: { is_disabled: true },
+          });
+        });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await ctx.api
+        .editMessageText(ctx.chat.id, placeholder.message_id, `⚠️ 查询 DNF 金价失败：${msg}`)
+        .catch(async () => {
+          await ctx.reply(`⚠️ 查询 DNF 金价失败：${msg}`);
+        });
+    }
+  });
+
+  bot.callbackQuery(/^dnf_region:([a-z0-9]+)(?::(refresh))?$/, async (ctx) => {
+    const targetId = ctx.match[1];
+    const forceRefresh = Boolean(ctx.match[2]);
+    await ctx
+      .answerCallbackQuery({ text: forceRefresh ? "🔄 正在刷新实时行情..." : "🪙 正在查询金价..." })
+      .catch(() => undefined);
+
+    try {
+      const view = await fetchDnfQueryView(targetId, { forceRefresh });
+      try {
+        await ctx.editMessageText(view.html, {
+          parse_mode: "HTML",
+          reply_markup: buildDnfRegionKeyboard(view.activeId),
+          link_preview_options: { is_disabled: true },
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (!errMsg.includes("message is not modified")) {
+          await ctx.reply(view.html, {
+            parse_mode: "HTML",
+            reply_markup: buildDnfRegionKeyboard(view.activeId),
+            link_preview_options: { is_disabled: true },
+          });
+        }
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await ctx.reply(`⚠️ 查询 DNF 金价失败：${msg}`);
+    }
   });
 
   bot.command(["sum", "summary"], async (ctx) => {
@@ -2327,6 +2531,32 @@ export function createBot({
       }
     }
 
+    // 访客模式直查 DNF 实时金价（不走 Gemini API，零费用）
+    const guestDnfMatch = rawText.match(/^\/(?:dnf|gold)(?:\s+([\s\S]*))?$/i);
+    if (guestDnfMatch) {
+      const sent = await ctx.api.answerGuestQuery(guestQueryId, {
+        type: "article",
+        id: `guest_dnf_${msg.message_id}`,
+        title: "DNF 实时金价",
+        input_message_content: {
+          message_text: "🪙 正在拉取 UU898 实时金价...",
+        },
+      });
+      try {
+        const view = await fetchDnfQueryView(guestDnfMatch[1] ?? "", { defaultToAll: true });
+        await ctx.api
+          .editMessageTextInline(sent.inline_message_id, view.html, {
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+          })
+          .catch(() => undefined);
+      } catch (error) {
+        const errText = `⚠️ 查询 DNF 金价失败：${error instanceof Error ? error.message : String(error)}`;
+        await ctx.api.editMessageTextInline(sent.inline_message_id, errText).catch(() => undefined);
+      }
+      return;
+    }
+
     const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
       userId,
       config.defaultSystemPrompt,
@@ -2772,6 +3002,31 @@ export function createBot({
               .catch(() => undefined);
           },
         });
+        return;
+      }
+
+      // 支持在好友私聊框里直接用 "@哈基米 /dnf 跨6" 或 "@哈基米 /dnf all" 查实时金价（零 AI 费用）
+      const bizDnfMatch = cleanedQuestion.match(/^\/(?:dnf|gold)(?:\s+([\s\S]*))?$/i);
+      if (bizDnfMatch) {
+        try {
+          const view = await fetchDnfQueryView(bizDnfMatch[1] ?? "", { defaultToAll: true });
+          await ctx.api
+            .sendMessage(peerChatId, view.html, {
+              business_connection_id: businessConnectionId,
+              parse_mode: "HTML",
+              link_preview_options: { is_disabled: true },
+              reply_parameters: { message_id: msg.message_id },
+            })
+            .catch(() => undefined);
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          await ctx.api
+            .sendMessage(peerChatId, `⚠️ 查询 DNF 金价失败：${errMsg}`, {
+              business_connection_id: businessConnectionId,
+              reply_parameters: { message_id: msg.message_id },
+            })
+            .catch(() => undefined);
+        }
         return;
       }
 
