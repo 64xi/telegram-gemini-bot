@@ -55,6 +55,31 @@ export interface ReminderItem {
   createdAt: number;
 }
 
+export type StyleIntensity = "light" | "full";
+
+export interface StyleSample {
+  text: string;
+  timestamp: number;
+}
+
+export interface StyleProfile {
+  targetUserId: number;
+  targetLabel: string;
+  watching: boolean;
+  summary: string;
+  exemplars: string[];
+  samples: StyleSample[];
+  newSamplesSinceLearn: number;
+  learnedAt: number;
+  updatedAt: number;
+}
+
+export interface StyleBinding {
+  enabled: boolean;
+  intensity: StyleIntensity;
+  targetUserId: number | null;
+}
+
 export interface BusinessLogEntry {
   senderName: string;
   isBot: boolean;
@@ -69,6 +94,7 @@ export interface BusinessChatState {
   summary: string;
   recentMessages: BusinessLogEntry[];
   pendingOverflow: BusinessLogEntry[];
+  style?: StyleBinding;
   updatedAt: number;
 }
 
@@ -79,6 +105,7 @@ export interface ChatState {
   searchEnabled: boolean;
   stickerEnabled: boolean;
   systemPrompt: string | null;
+  style?: StyleBinding;
   memories: MemoryItem[];
   history: HistoryMessage[];
   usage: UsageStats;
@@ -126,5 +153,6 @@ export interface AppConfig {
   businessSummaryModel: string | null;
   timeZone: string;
   maxRemindersPerUser: number;
+  styleLearnBatchSize: number;
   dataDir: string;
 }

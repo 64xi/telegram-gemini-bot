@@ -9,6 +9,7 @@ import type {
   HistoryMessage,
   MemoryItem,
   ModelUsageStats,
+  StyleBinding,
   ThinkingLevelSetting,
 } from "./types.js";
 
@@ -40,6 +41,19 @@ export interface ChatStoreOptions {
   maxHistoryChars: number;
   maxMemories?: number;
   businessMaxRecentMessages?: number;
+}
+
+function sanitizeStyleBinding(raw: unknown): StyleBinding | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Partial<StyleBinding>;
+  const targetUserId =
+    typeof obj.targetUserId === "number" && Number.isSafeInteger(obj.targetUserId) && obj.targetUserId > 0
+      ? obj.targetUserId
+      : null;
+  const intensity = obj.intensity === "full" ? "full" : "light";
+  const enabled = Boolean(obj.enabled) && targetUserId !== null;
+  if (!enabled && targetUserId === null) return undefined;
+  return { enabled, intensity, targetUserId };
 }
 
 export class ChatStore {
@@ -137,6 +151,7 @@ export class ChatStore {
           typeof parsed.systemPrompt === "string" && parsed.systemPrompt.trim()
             ? parsed.systemPrompt
             : null,
+        style: sanitizeStyleBinding(parsed.style),
         memories,
         history: Array.isArray(parsed.history) ? parsed.history : [],
         usage: {
@@ -330,6 +345,13 @@ export class ChatStore {
     return state;
   }
 
+  setStyleBinding(chatId: number, binding: StyleBinding | undefined): ChatState {
+    const state = this.get(chatId);
+    state.style = sanitizeStyleBinding(binding);
+    this.save(state);
+    return state;
+  }
+
   getGlobalSettings(): GlobalSettings {
     if (!fs.existsSync(this.globalFilePath)) {
       return { systemPrompt: null, updatedAt: 0 };
@@ -493,6 +515,7 @@ export class ChatStore {
             : "",
         recentMessages: this.sanitizeBusinessEntries(parsed.recentMessages),
         pendingOverflow: this.sanitizeBusinessEntries(parsed.pendingOverflow),
+        style: sanitizeStyleBinding(parsed.style),
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       };
     } catch {
@@ -558,6 +581,17 @@ export class ChatStore {
     const fresh = this.createDefaultBusinessState(ownerUserId, peerChatId);
     this.saveBusinessState(fresh);
     return fresh;
+  }
+
+  setBusinessStyleBinding(
+    ownerUserId: number,
+    peerChatId: number,
+    binding: StyleBinding | undefined
+  ): BusinessChatState {
+    const state = this.getBusinessState(ownerUserId, peerChatId);
+    state.style = sanitizeStyleBinding(binding);
+    this.saveBusinessState(state);
+    return state;
   }
 }
 

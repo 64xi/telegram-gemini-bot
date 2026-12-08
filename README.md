@@ -16,6 +16,7 @@
 - **全多模态支持**：支持图片、语音条、音频、PDF、代码/文本文件与短视频理解。
 - **链接 / 文章 / YouTube 自动总结（`/sum` 或直接发链接）**：自动识别网页、GitHub、技术文档与 YouTube 视频链接——普通网页通过 Gemini 原生 `urlContext` 直读（不支持的模型自动降级为带 SSRF 防护的正文抓取），YouTube 通过原生 `fileData` 直接看视频总结；在朋友聊天框引用链接 `@机器人` 同样生效。
 - **定时提醒 & 每日 AI 早报（`/remind`）**：基于 `data/reminders.json` 持久化（VPS 重启不丢），支持相对时间（`30m`、`1h30m`、`半小时`）、绝对时间（`18:30`、`明天 09:00`、`2026-12-08 09:00`）、**中国大陆法定工作日/休息日（自动同步国务院放假与调休补班表 `holiday-cn` 并缓存到 `data/holidays/`）**、常规周一至周五/周末以及每周指定日（如 `每周一三五 20:00`）；内容前加 `ai` 或 `[ai]` 可到点自动调用 Gemini 生成早报推送，也支持在好友私聊框用 `@哈基米 /remind 工作日 09:00 打卡`。
+- **渐进式说话风格学习（`/style`）**：支持静默采集指定用户的真实聊天发言（持久化到 `data/styles/<UserID>.json`），也支持 `/style add` 手动粘贴多行原话快速喂料；每攒满一批或发 `/style learn` 自动提炼「风格画像 + 精选真实原话范例（Few-shot）」，支持 `light`（微调语气）与 `full`（深度还原）两档模仿强度。
 - **Google 联网搜索 & 美元费用账单**：`/search` 按需开关 Google Search Grounding（附带参考来源链接）；`/usage` 分模型统计累计 Token（含思考 Token）并自动折算美元估算费用，管理员支持 `/usage all` 查看全部用户全局账单排行。
 
 ---
@@ -115,6 +116,7 @@ sudo systemctl enable --now telegram-gemini-bot
 | `/search` | 开关 Google 联网搜索（`/search on` / `/search off`） |
 | `/sticker` | 开关表情包与动态表情（`/sticker on` / `off` / `status`） |
 | `/system` | **仅管理员**：管理全局及指定用户/群聊系统提示词（支持 `global`、`user <ID>`、`list`、`reset`、`resetall`） |
+| `/style` | **仅管理员 / Business 主人**：学习并模仿指定用户的说话方式（`watch` / `add` / `learn` / `on` / `off` / `mode light\|full` / `reset`） |
 | `/usage` | 查看累计 Token、分模型美元估算与记忆轮数；**管理员**可用 `/usage all` 查看全局用户账单 |
 | `/id` | 查看自己的 Telegram User ID 与授权/管理员状态 |
 

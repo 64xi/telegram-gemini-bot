@@ -24,12 +24,20 @@ import {
   stripPendingControlTags,
 } from "./stickers.js";
 import type { ChatStore, SystemPromptSource } from "./storage.js";
+import {
+  StyleStore,
+  buildStyleDistillPrompt,
+  buildStylePromptAddendum,
+  parseDistilledStyleResponse,
+} from "./styles.js";
 import type {
   AppConfig,
   BusinessChatState,
   BusinessLogEntry,
   MediaAttachment,
   MemoryItem,
+  StyleBinding,
+  StyleIntensity,
   ThinkingLevelSetting,
 } from "./types.js";
 import { buildLinkSummaryPrompt, extractUrls, isBareUrlText } from "./urls.js";
@@ -44,6 +52,7 @@ export interface BotDependencies {
   stickers?: StickerCatalog;
   holidays?: CnHolidayCalendar;
   reminders?: ReminderStore;
+  styles?: StyleStore;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -121,7 +130,7 @@ export function stripBusinessTriggers(
       result = result.replace(buildTriggerRegex(clean), " ");
     }
   }
-  return result.replace(/\s+/g, " ").trim();
+  return result.replace(/[ \t]+/g, " ").replace(/[ \t]*\n[ \t]*/g, "\n").trim();
 }
 
 function formatBusinessSenderName(
@@ -629,6 +638,10 @@ export function createBot({
     maxRemindersPerUser: config.maxRemindersPerUser,
     calendar: holidays,
   }),
+  styles = new StyleStore({
+    dataDir: config.dataDir,
+    learnBatchSize: config.styleLearnBatchSize,
+  }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -782,6 +795,60 @@ export function createBot({
     }
   };
 
+  const distillStyleForUser = async (
+    targetUserId: number,
+    usageOwnerId: number,
+    ownerModel: string
+  ) => {
+    const profile = styles.get(targetUserId);
+    if (profile.samples.length < 5) {
+      throw new Error(`当前仅收集到 ${profile.samples.length} 条发言，至少需要 5 条样本才能提炼风格画像。`);
+    }
+    const summaryModel = config.businessSummaryModel || ownerModel;
+    const res = await gemini.streamReply({
+      model: summaryModel,
+      history: [],
+      userText: buildStyleDistillPrompt(profile),
+      systemPrompt: "你是精准的语言风格分析专家，请严格按要求返回合法 JSON。",
+      searchEnabled: false,
+      thinkingLevel: "low",
+    });
+    store.recordUsage(usageOwnerId, res.inputTokens, res.outputTokens, summaryModel);
+    const distilled = parseDistilledStyleResponse(res.text, profile.samples);
+    return styles.applyDistilledResult(targetUserId, distilled);
+  };
+
+  const resolveStyleAddendum = async (
+    binding: StyleBinding | undefined,
+    usageOwnerId: number,
+    ownerModel: string
+  ): Promise<string> => {
+    if (!binding?.enabled || !binding.targetUserId) {
+      return "";
+    }
+    const targetId = binding.targetUserId;
+    if (styles.needsAutoDistill(targetId)) {
+      try {
+        await distillStyleForUser(targetId, usageOwnerId, ownerModel);
+      } catch (err) {
+        console.warn("⚠️ 自动提炼说话风格失败（暂用已有画像/样本）：", err);
+      }
+    }
+    return buildStylePromptAddendum(styles.get(targetId), binding.intensity);
+  };
+
+  const maybeRecordWatchedSample = (
+    from: { id: number; first_name?: string; last_name?: string; username?: string } | undefined,
+    rawText: string,
+    ownerUserIdForLabel?: number
+  ): void => {
+    if (!from?.id || !styles.isWatching(from.id)) return;
+    const stripped = stripBusinessTriggers(rawText, bot.botInfo?.username, config.businessTriggers);
+    if (!stripped) return;
+    const label = formatBusinessSenderName(from, ownerUserIdForLabel ?? from.id);
+    styles.recordSample(from.id, stripped, label);
+  };
+
   // /id 允许所有用户查询，方便部署者首次获取自己的 Telegram User ID
   bot.command("id", async (ctx) => {
     const userId = ctx.from?.id;
@@ -862,7 +929,12 @@ export function createBot({
       "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
-      ...(isAdmin ? ["• /system — 管理全局及指定用户的系统提示词（仅管理员）"] : []),
+      ...(isAdmin
+        ? [
+            "• /system — 管理全局及指定用户的系统提示词（仅管理员）",
+            "• /style — 学习并模仿指定用户的说话方式（仅管理员）",
+          ]
+        : []),
       isAdmin
         ? "• /usage — 查看 Token 消耗与美元估算（<code>/usage all</code> 查看全局账单）"
         : "• /usage — 查看累计 Token 消耗、美元估算与记忆轮数",
@@ -1189,6 +1261,311 @@ export function createBot({
     }
   };
 
+  const handleStyleSubcommand = async (params: {
+    rawArg: string;
+    actorUserId: number;
+    usageOwnerId: number;
+    peerUserId?: number;
+    peerLabel?: string;
+    actorLabel?: string;
+    getBinding: () => StyleBinding | undefined;
+    setBinding: (binding: StyleBinding | undefined) => void;
+    sendReply: (htmlText: string) => Promise<void>;
+  }): Promise<void> => {
+    const arg = params.rawArg.trim();
+    const binding = params.getBinding();
+
+    const formatIntensity = (mode: StyleIntensity) =>
+      mode === "full" ? "🎭 full（深度还原）" : "✨ light（微调语气）";
+
+    const renderStatus = (): string => {
+      const targetId = binding?.targetUserId ?? null;
+      const profile = targetId ? styles.get(targetId) : null;
+      const lines = [
+        "🗣️ <b>说话风格学习（Style Learning）</b>",
+        "",
+        `• 当前状态：${binding?.enabled ? "🟢 已开启模仿" : "⚪ 已关闭"}`,
+        `• 模仿强度：${formatIntensity(binding?.intensity ?? "light")}`,
+        `• 目标用户：${
+          profile
+            ? `<code>${profile.targetUserId}</code>（${escapeHtml(profile.targetLabel)}）`
+            : "未绑定"
+        }`,
+        `• 静默采集中：${profile?.watching ? "🟢 正在收集真实发言" : "⚪ 未开启"}`,
+      ];
+
+      if (profile) {
+        lines.push(
+          `• 已收集样本：<b>${profile.samples.length}</b> 条（距上次提炼新增 ${profile.newSamplesSinceLearn} / ${config.styleLearnBatchSize} 条）`
+        );
+        if (profile.summary) {
+          lines.push(
+            "",
+            "<b>当前风格画像：</b>",
+            escapeHtml(truncateText(profile.summary, 600))
+          );
+        } else {
+          lines.push("• 风格画像：尚未提炼（攒够 5 条后发 <code>/style learn</code> 或开启模仿自动提炼）");
+        }
+      }
+
+      lines.push(
+        "",
+        "<b>常用用法：</b>",
+        params.peerUserId
+          ? "• <code>/style watch 对方</code>（学好友）或 <code>/style watch 我</code>（学你自己）"
+          : "• <code>/style watch me</code>（学你自己）或 <code>/style watch 用户ID</code>",
+        "• <code>/style add 句子1\\n句子2</code> — 手动快速喂几条典型原话",
+        "• <code>/style learn</code> — 立刻提炼/刷新说话风格画像",
+        "• <code>/style on</code> / <code>/style off</code> — 开关模仿",
+        "• <code>/style mode light</code>（微调语气）或 <code>/style mode full</code>（深度还原）",
+        "• <code>/style unwatch</code>（停止采集但保留已学风格）/ <code>/style reset</code>（清空）"
+      );
+
+      return lines.join("\n");
+    };
+
+    if (!arg || arg.toLowerCase() === "status") {
+      await params.sendReply(renderStatus());
+      return;
+    }
+
+    const parsed = arg.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    const sub = (parsed?.[1] ?? "").toLowerCase();
+    const rest = (parsed?.[2] ?? "").trim();
+
+    if (sub === "watch") {
+      let targetId: number | null = null;
+      let targetLabel: string | undefined;
+      const lowerRest = rest.toLowerCase();
+
+      if (["me", "self", "我", "自己"].includes(lowerRest)) {
+        targetId = params.actorUserId;
+        targetLabel = params.actorLabel;
+      } else if (
+        params.peerUserId &&
+        (!lowerRest || ["peer", "friend", "对方", "好友", "ta"].includes(lowerRest))
+      ) {
+        targetId = params.peerUserId;
+        targetLabel = params.peerLabel;
+      } else if (/^\d+$/.test(rest)) {
+        targetId = Number.parseInt(rest, 10);
+      }
+
+      if (!targetId || !Number.isSafeInteger(targetId) || targetId <= 0) {
+        await params.sendReply(
+          params.peerUserId
+            ? "⚠️ 请指定目标：<code>/style watch 对方</code>、<code>/style watch 我</code> 或 <code>/style watch 用户ID</code>"
+            : "⚠️ 请提供有效的目标用户 ID：<code>/style watch me</code> 或 <code>/style watch 123456789</code>"
+        );
+        return;
+      }
+
+      const profile = styles.setWatching(targetId, true, targetLabel);
+      const nextBinding: StyleBinding = {
+        enabled: binding?.enabled ?? false,
+        intensity: binding?.intensity ?? "light",
+        targetUserId: targetId,
+      };
+      params.setBinding(nextBinding);
+
+      await params.sendReply(
+        [
+          `👀 <b>已开始静默学习目标用户的说话方式</b>`,
+          `• 目标：<code>${profile.targetUserId}</code>（${escapeHtml(profile.targetLabel)}）`,
+          `• 当前已有样本：<b>${profile.samples.length}</b> 条`,
+          "",
+          "平时聊天会自动收集该用户的自然发言（0 费用）；想立刻见效也可以用 <code>/style add</code> 粘贴几句原话，再发 <code>/style on</code> 开启模仿！",
+        ].join("\n")
+      );
+      return;
+    }
+
+    if (sub === "unwatch") {
+      const targetId = binding?.targetUserId;
+      if (!targetId) {
+        await params.sendReply("⚠️ 当前会话尚未绑定任何学习目标。");
+        return;
+      }
+      styles.setWatching(targetId, false);
+      await params.sendReply(
+        `⏸️ 已停止采集 <code>${targetId}</code> 的新发言（已学到的风格画像和样本已保留）。`
+      );
+      return;
+    }
+
+    if (sub === "add") {
+      const targetId = binding?.targetUserId ?? params.peerUserId ?? params.actorUserId;
+      if (!rest) {
+        await params.sendReply(
+          "⚠️ 请在后面附上原话（支持换行一次喂多条）：\n<code>/style add 草，太离谱了吧\n确实哈哈哈哈</code>"
+        );
+        return;
+      }
+      const label =
+        targetId === params.peerUserId
+          ? params.peerLabel
+          : targetId === params.actorUserId
+            ? params.actorLabel
+            : undefined;
+      const result = styles.addManualSamples(targetId, rest, label);
+      if (!binding?.targetUserId) {
+        params.setBinding({
+          enabled: false,
+          intensity: "light",
+          targetUserId: targetId,
+        });
+      }
+      await params.sendReply(
+        `✅ 已为 <code>${targetId}</code> 新增 <b>${result.addedCount}</b> 条原话样本（累计 <b>${result.totalSamples}</b> 条）。\n` +
+          (result.totalSamples >= 5
+            ? "可以发 <code>/style learn</code> 立刻提炼画像，或直接 <code>/style on</code> 开启模仿！"
+            : `再补充 ${5 - result.totalSamples} 条即可提炼风格画像。`)
+      );
+      return;
+    }
+
+    if (sub === "learn") {
+      const targetId = binding?.targetUserId;
+      if (!targetId) {
+        await params.sendReply("⚠️ 请先用 <code>/style watch</code> 绑定要学习的目标用户。");
+        return;
+      }
+      const ownerModel = store.get(params.usageOwnerId).model;
+      try {
+        const updated = await distillStyleForUser(targetId, params.usageOwnerId, ownerModel);
+        await params.sendReply(
+          [
+            `✨ <b>已提炼更新 <code>${targetId}</code> 的说话风格画像</b>（精选 ${updated.exemplars.length} 条代表原话）：`,
+            "",
+            escapeHtml(truncateText(updated.summary, 1500)),
+            "",
+            binding?.enabled
+              ? "当前已处于开启模仿状态，下一条对话即按新画像回复。"
+              : "发送 <code>/style on</code> 即可让机器人按这个风格说话！",
+          ].join("\n")
+        );
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await params.sendReply(`⚠️ ${escapeHtml(msg)}`);
+      }
+      return;
+    }
+
+    if (["on", "enable", "开", "开启"].includes(sub)) {
+      const targetId = binding?.targetUserId;
+      if (!targetId) {
+        await params.sendReply(
+          "⚠️ 尚未绑定学习目标，请先执行 <code>/style watch</code>（并攒够样本或 <code>/style add</code> 喂几句原话）。"
+        );
+        return;
+      }
+      const profile = styles.get(targetId);
+      if (!profile.summary && profile.samples.length === 0) {
+        await params.sendReply(
+          `⚠️ 目标 <code>${targetId}</code> 目前还没有任何发言样本，请先聊几句或用 <code>/style add</code> 喂几条原话再开启。`
+        );
+        return;
+      }
+
+      const nextBinding: StyleBinding = {
+        enabled: true,
+        intensity: binding?.intensity ?? "light",
+        targetUserId: targetId,
+      };
+      params.setBinding(nextBinding);
+
+      let extraNote = "";
+      if (!profile.summary && profile.samples.length >= 5) {
+        try {
+          const ownerModel = store.get(params.usageOwnerId).model;
+          await distillStyleForUser(targetId, params.usageOwnerId, ownerModel);
+          extraNote = "\n✨ 已顺手提炼好首版风格画像！";
+        } catch {
+          extraNote = "\nℹ️ 暂先直接参考已收集的原话范例进行模仿。";
+        }
+      }
+
+      await params.sendReply(
+        `🟢 已开启模仿 <code>${targetId}</code>（${escapeHtml(profile.targetLabel)}）的说话方式，当前强度：${formatIntensity(nextBinding.intensity)}。${extraNote}`
+      );
+      return;
+    }
+
+    if (["off", "disable", "关", "关闭"].includes(sub)) {
+      if (!binding) {
+        await params.sendReply("⚪ 当前会话本来就没有开启风格模仿。");
+        return;
+      }
+      params.setBinding({
+        ...binding,
+        enabled: false,
+      });
+      await params.sendReply("⚪ 已关闭当前会话的说话风格模仿（已学到的样本与画像仍保留）。");
+      return;
+    }
+
+    if (sub === "mode" || sub === "intensity") {
+      const lowerMode = rest.toLowerCase();
+      let intensity: StyleIntensity | null = null;
+      if (["light", "low", "轻", "轻度", "微调"].includes(lowerMode)) {
+        intensity = "light";
+      } else if (["full", "high", "deep", "重", "深", "深度", "还原"].includes(lowerMode)) {
+        intensity = "full";
+      }
+      if (!intensity) {
+        await params.sendReply(
+          "⚠️ 可选模仿强度：<code>/style mode light</code>（微调语气）或 <code>/style mode full</code>（深度还原）。"
+        );
+        return;
+      }
+      if (!binding?.targetUserId) {
+        await params.sendReply("⚠️ 请先用 <code>/style watch</code> 绑定目标用户。");
+        return;
+      }
+      params.setBinding({
+        ...binding,
+        intensity,
+      });
+      await params.sendReply(`✅ 模仿强度已切换为：${formatIntensity(intensity)}`);
+      return;
+    }
+
+    if (["reset", "clear"].includes(sub)) {
+      const targetId = binding?.targetUserId;
+      params.setBinding(undefined);
+      if (targetId) {
+        styles.reset(targetId);
+      }
+      await params.sendReply("🧹 已重置当前会话的风格绑定，并清空该目标的样本与风格画像。");
+      return;
+    }
+
+    await params.sendReply(renderStatus());
+  };
+
+  bot.command("style", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.reply("⛔ 仅管理员可使用 /style 管理说话风格学习。");
+      return;
+    }
+    const actorId = ctx.from?.id ?? ctx.chat.id;
+    const actorLabel = formatBusinessSenderName(ctx.from, actorId);
+    await handleStyleSubcommand({
+      rawArg: ctx.match?.trim() ?? "",
+      actorUserId: actorId,
+      usageOwnerId: actorId,
+      actorLabel,
+      getBinding: () => store.get(ctx.chat.id).style,
+      setBinding: (binding) => {
+        store.setStyleBinding(ctx.chat.id, binding);
+      },
+      sendReply: async (htmlText) => {
+        await ctx.reply(htmlText, { parse_mode: "HTML" });
+      },
+    });
+  });
+
   bot.command(["remind", "rem"], async (ctx) => {
     const userId = ctx.from?.id ?? ctx.chat.id;
     await handleRemindSubcommand({
@@ -1250,9 +1627,13 @@ export function createBot({
           ctx.from?.id
         );
         const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
-        const effectiveSystemPrompt = state.stickerEnabled
-          ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+        const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
+        const styledPrompt = styleAddendum
+          ? `${baseSystemPrompt}\n\n${styleAddendum}`
           : baseSystemPrompt;
+        const effectiveSystemPrompt = state.stickerEnabled
+          ? `${styledPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+          : styledPrompt;
 
         let lastEditTime = 0;
         let lastEditedLen = 0;
@@ -1811,9 +2192,13 @@ export function createBot({
       userId
     );
     const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
-    const effectiveSystemPrompt = state.stickerEnabled
-      ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
+    const styleAddendum = await resolveStyleAddendum(state.style, userId, state.model);
+    const styledPrompt = styleAddendum
+      ? `${baseSystemPrompt}\n\n${styleAddendum}`
       : baseSystemPrompt;
+    const effectiveSystemPrompt = state.stickerEnabled
+      ? `${styledPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
+      : styledPrompt;
     const searchEnabled = chosen.result_id === "ask_search" ? true : state.searchEnabled;
     const pendingKeyboard = new InlineKeyboard().text("⏳ Gemini 正在生成...", "inline_busy");
     const urls = extractUrls(query);
@@ -1947,10 +2332,22 @@ export function createBot({
       config.defaultSystemPrompt,
       userId
     );
+    const linkedBiz = findLinkedBusinessPair(userId, msg.chat.id);
+    const bizStatePre = linkedBiz
+      ? store.getBusinessState(linkedBiz.ownerUserId, linkedBiz.peerChatId)
+      : null;
     const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
-    const effectiveSystemPrompt = state.stickerEnabled
-      ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
+    const guestStyleAddendum = await resolveStyleAddendum(
+      bizStatePre?.style ?? state.style,
+      userId,
+      state.model
+    );
+    const guestStyledPrompt = guestStyleAddendum
+      ? `${baseSystemPrompt}\n\n${guestStyleAddendum}`
       : baseSystemPrompt;
+    const effectiveSystemPrompt = state.stickerEnabled
+      ? `${guestStyledPrompt}\n\n${stickers.buildPromptAddendum("guest")}`
+      : guestStyledPrompt;
 
     const urls = extractUrls(rawText, quotedText);
     const guestPlaceholderText =
@@ -1979,7 +2376,6 @@ export function createBot({
           ? await extractMediaAttachment(ctx, config, replied)
           : undefined;
 
-      const linkedBiz = findLinkedBusinessPair(userId, msg.chat.id);
       const bizState = linkedBiz
         ? await maybeCompressBusinessSummary(
             linkedBiz.ownerUserId,
@@ -2164,9 +2560,13 @@ export function createBot({
           ctx.from?.id
         );
         const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
-        const effectiveSystemPrompt = state.stickerEnabled
-          ? `${baseSystemPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+        const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
+        const styledPrompt = styleAddendum
+          ? `${baseSystemPrompt}\n\n${styleAddendum}`
           : baseSystemPrompt;
+        const effectiveSystemPrompt = state.stickerEnabled
+          ? `${styledPrompt}\n\n${stickers.buildPromptAddendum("chat")}`
+          : styledPrompt;
 
         let lastEditTime = 0;
         let lastEditedLen = 0;
@@ -2253,6 +2653,10 @@ export function createBot({
           result.outputTokens,
           state.model
         );
+
+        if (rawText) {
+          maybeRecordWatchedSample(ctx.from, rawText, ctx.from?.id);
+        }
       } catch (error) {
         const errText = formatGeminiError(error);
         await ctx.api
@@ -2307,7 +2711,7 @@ export function createBot({
 
     const logText = describeBusinessMessageForLog(msg);
 
-    // 平时正常私聊：静默记录原文缓冲，不调 Gemini，零费用
+    // 平时正常私聊：静默记录原文缓冲（及已关注用户的说话样本），不调 Gemini，零费用
     if (!isTriggered) {
       if (logText) {
         store.appendBusinessMessage(ownerUserId, peerChatId, {
@@ -2316,6 +2720,9 @@ export function createBot({
           text: logText,
           timestamp: Date.now(),
         });
+      }
+      if (rawText) {
+        maybeRecordWatchedSample(msg.from, rawText, ownerUserId);
       }
       return;
     }
@@ -2328,6 +2735,45 @@ export function createBot({
 
       const cleanedQuestion = stripBusinessTriggers(rawText, ctx.me.username, config.businessTriggers);
       const lowerCmd = cleanedQuestion.toLowerCase();
+
+      // 支持在好友私聊框里直接用 "@哈基米 /style ..." 控制说话风格学习（仅 Business 主人可执行）
+      const bizStyleMatch = cleanedQuestion.match(/^\/style(?:\s+([\s\S]*))?$/i);
+      if (bizStyleMatch) {
+        if (msg.from?.id !== ownerUserId) {
+          await ctx.api
+            .sendMessage(peerChatId, "⛔ 仅账号主人可管理说话风格学习。", {
+              business_connection_id: businessConnectionId,
+              reply_parameters: { message_id: msg.message_id },
+            })
+            .catch(() => undefined);
+          return;
+        }
+        const peerLabel =
+          [msg.chat.first_name, msg.chat.last_name].filter(Boolean).join(" ").trim() ||
+          (msg.chat.username ? `@${msg.chat.username}` : `好友 ${peerChatId}`);
+        await handleStyleSubcommand({
+          rawArg: bizStyleMatch[1] ?? "",
+          actorUserId: ownerUserId,
+          usageOwnerId: ownerUserId,
+          peerUserId: peerChatId,
+          peerLabel,
+          actorLabel: senderName,
+          getBinding: () => store.getBusinessState(ownerUserId, peerChatId).style,
+          setBinding: (binding) => {
+            store.setBusinessStyleBinding(ownerUserId, peerChatId, binding);
+          },
+          sendReply: async (htmlText) => {
+            await ctx.api
+              .sendMessage(peerChatId, htmlText, {
+                business_connection_id: businessConnectionId,
+                parse_mode: "HTML",
+                reply_parameters: { message_id: msg.message_id },
+              })
+              .catch(() => undefined);
+          },
+        });
+        return;
+      }
 
       // 支持在好友私聊框里直接用 "@哈基米 /remind 30m 拿外卖" 设置/查看/删除提醒
       const bizRemindMatch = cleanedQuestion.match(/^\/(?:remind|rem)(?:\s+([\s\S]*))?$/i);
@@ -2461,7 +2907,13 @@ export function createBot({
             ownerUserId
           );
           const withMemory = buildSystemPromptWithMemories(resolvedSystemPrompt, ownerState.memories);
-          const businessRolePrompt = `${withMemory}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」，请结合上下文自然、简明地回应当前提问，不要机械复述聊天记录。`;
+          const styleAddendum = await resolveStyleAddendum(
+            bizState.style ?? ownerState.style,
+            ownerUserId,
+            ownerState.model
+          );
+          const styledBase = styleAddendum ? `${withMemory}\n\n${styleAddendum}` : withMemory;
+          const businessRolePrompt = `${styledBase}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」，请结合上下文自然、简明地回应当前提问，不要机械复述聊天记录。`;
           const effectiveSystemPrompt = ownerState.stickerEnabled
             ? `${businessRolePrompt}\n\n${stickers.buildPromptAddendum("chat")}`
             : businessRolePrompt;
@@ -2555,6 +3007,9 @@ export function createBot({
               text: logText,
               timestamp: Date.now(),
             });
+          }
+          if (cleanedQuestion) {
+            maybeRecordWatchedSample(msg.from, cleanedQuestion, ownerUserId);
           }
           const botReplyLog = directives.cleanText || directives.stickerEmoji || result.text;
           store.appendBusinessMessage(ownerUserId, peerChatId, {

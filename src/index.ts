@@ -5,6 +5,7 @@ import { CnHolidayCalendar } from "./holidays.js";
 import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
+import { StyleStore } from "./styles.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -28,7 +29,11 @@ async function main(): Promise<void> {
     maxRemindersPerUser: config.maxRemindersPerUser,
     calendar: holidays,
   });
-  const bot = createBot({ config, store, gemini, stickers, holidays, reminders });
+  const styles = new StyleStore({
+    dataDir: config.dataDir,
+    learnBatchSize: config.styleLearnBatchSize,
+  });
+  const bot = createBot({ config, store, gemini, stickers, holidays, reminders, styles });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
   const loadedHolidayYears = await holidays.ensureYearsLoaded([currentYear, currentYear + 1]);
@@ -55,6 +60,7 @@ async function main(): Promise<void> {
     { command: "search", description: "开关 Google 联网搜索" },
     { command: "sticker", description: "开关表情包与动态表情功能" },
     { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
+    { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
     { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
     { command: "id", description: "查看我的 Telegram User ID" },
   ]);

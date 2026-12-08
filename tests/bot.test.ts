@@ -33,6 +33,11 @@ import {
   parseReminderSpec,
   shouldEnableSearchForAiReminder,
 } from "../src/reminders.js";
+import {
+  StyleStore,
+  parseDistilledStyleResponse,
+  sanitizeStyleSample,
+} from "../src/styles.js";
 import { extractUrls, isBareUrlText, isPrivateOrUnsafeHost, isYouTubeUrl } from "../src/urls.js";
 import {
   StickerCatalog,
@@ -295,6 +300,7 @@ describe("Telegram bot integration", () => {
       businessSummaryModel: null,
       timeZone: "Asia/Shanghai",
       maxRemindersPerUser: 30,
+      styleLearnBatchSize: 30,
       dataDir,
     };
 
@@ -340,7 +346,20 @@ describe("Telegram bot integration", () => {
       calendar: holidays,
     });
 
-    const bot = createBot({ config, store, gemini, stickers: options?.stickers, holidays, reminders });
+    const styles = new StyleStore({
+      dataDir,
+      learnBatchSize: config.styleLearnBatchSize,
+    });
+
+    const bot = createBot({
+      config,
+      store,
+      gemini,
+      stickers: options?.stickers,
+      holidays,
+      reminders,
+      styles,
+    });
     bot.botInfo = {
       id: 999999,
       is_bot: true,
@@ -400,7 +419,7 @@ describe("Telegram bot integration", () => {
       return { ok: true, result: true } as never;
     });
 
-    return { bot, config, store, gemini, reminders, streamCalls, apiCalls };
+    return { bot, config, store, gemini, reminders, styles, streamCalls, apiCalls };
   }
 
   function makeTextUpdate(updateId: number, userId: number, text: string) {
@@ -1368,6 +1387,83 @@ describe("Telegram bot integration", () => {
     await bot.handleUpdate(makeTextUpdate(5, 111, "/remind del 1"));
     expect(reminders.listByUser(111)).toHaveLength(0);
   });
+
+  it("learns a user's speaking style via Business passive watch, /style add, auto-distill, and injects exemplars", async () => {
+    const { bot, styles, streamCalls, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+      geminiOverride: {
+        streamReply: vi.fn(async (input: StreamReplyInput): Promise<GeminiReplyResult> => {
+          streamCalls.push(input);
+          if (input.userText.includes("真实发言样本")) {
+            return {
+              text: JSON.stringify({
+                summary: "说话短平快，不用句号，爱说「草」「离谱」「确实」和连发哈哈哈哈",
+                exemplars: ["草 这也太离谱了吧", "确实 哈哈哈哈"],
+              }),
+              sources: [],
+              inputTokens: 30,
+              outputTokens: 25,
+            };
+          }
+          return {
+            text: "草 这波确实离谱哈哈哈哈",
+            sources: [],
+            inputTokens: 40,
+            outputTokens: 15,
+          };
+        }),
+      },
+    });
+
+    // 非管理员无法使用 /style
+    await bot.handleUpdate(makeTextUpdate(1, 222, "/style watch me"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
+
+    const makeBiz = (updateId: number, from: { id: number; first_name: string }, text: string) => ({
+      update_id: updateId,
+      business_message: {
+        message_id: updateId,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { ...from, is_bot: false },
+        text,
+      },
+    });
+
+    // 1. 主人在好友私聊框开启监听对方（555）
+    await bot.handleUpdate(makeBiz(2, { id: 111, first_name: "Owner" }, "@哈基米 /style watch 对方"));
+    expect(styles.isWatching(555)).toBe(true);
+
+    // 2. 好友正常私聊发 3 条自然语句（静默采集，0 费用）+ 主人用 /style add 手动再喂 2 条凑满 5 条
+    await bot.handleUpdate(makeBiz(3, { id: 555, first_name: "小美" }, "草 这也太离谱了吧"));
+    await bot.handleUpdate(makeBiz(4, { id: 555, first_name: "小美" }, "确实 哈哈哈哈"));
+    await bot.handleUpdate(makeBiz(5, { id: 555, first_name: "小美" }, "我直接裂开"));
+    expect(streamCalls).toHaveLength(0);
+    expect(styles.get(555).samples).toHaveLength(3);
+
+    await bot.handleUpdate(
+      makeBiz(6, { id: 111, first_name: "Owner" }, "@哈基米 /style add 下班冲火锅\n笑死我了真的")
+    );
+    expect(styles.get(555).samples).toHaveLength(5);
+
+    // 3. 开启模仿（自动提炼首版风格画像）并切到 full 深度模式
+    await bot.handleUpdate(makeBiz(7, { id: 111, first_name: "Owner" }, "@哈基米 /style on"));
+    await bot.handleUpdate(makeBiz(8, { id: 111, first_name: "Owner" }, "@哈基米 /style mode full"));
+    expect(streamCalls).toHaveLength(1);
+    expect(styles.get(555).summary).toContain("不用句号");
+
+    // 4. 召唤 @哈基米，确认系统提示词已注入风格画像与真实原话范例
+    await bot.handleUpdate(makeBiz(9, { id: 111, first_name: "Owner" }, "@哈基米 你觉得今晚加班怎么样"));
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[1].systemPrompt).toContain("深度模仿");
+    expect(streamCalls[1].systemPrompt).toContain("草 这也太离谱了吧");
+
+    // 5. 重置清空
+    await bot.handleUpdate(makeBiz(10, { id: 111, first_name: "Owner" }, "@哈基米 /style reset"));
+    expect(styles.isWatching(555)).toBe(false);
+    expect(styles.get(555).samples).toEqual([]);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1616,5 +1712,19 @@ describe("StickerCatalog & intent utilities", () => {
     expect(weekly?.repeat).toBe("weekly");
     expect(weekly?.daysOfWeek).toEqual([1, 3, 5]);
     expect(formatZonedDateTime(weekly!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-09 20:00");
+  });
+
+  it("sanitizes style samples and parses distilled JSON safely", () => {
+    expect(sanitizeStyleSample("/reset")).toBeNull();
+    expect(sanitizeStyleSample("https://example.com")).toBeNull();
+    expect(sanitizeStyleSample("123456")).toBeNull();
+    expect(sanitizeStyleSample("草 这波太离谱了 https://example.com")).toBe("草 这波太离谱了");
+
+    const parsed = parseDistilledStyleResponse(
+      '```json\n{"summary":"短句风，爱吐槽","exemplars":["草 太离谱","确实"]}\n```',
+      []
+    );
+    expect(parsed.summary).toBe("短句风，爱吐槽");
+    expect(parsed.exemplars).toEqual(["草 太离谱", "确实"]);
   });
 });
