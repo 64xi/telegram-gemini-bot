@@ -23,7 +23,10 @@ export type SystemPromptSource = "chat" | "user" | "global" | "default";
 export interface ResolvedSystemPrompt {
   prompt: string;
   source: SystemPromptSource;
+  personaName?: string;
 }
+
+export type PersonaPromptResolver = (personaId: string) => { name: string; prompt: string } | null;
 
 export interface CustomSystemPromptEntry {
   chatId: number;
@@ -84,6 +87,7 @@ export class ChatStore {
       searchEnabled: this.options.defaultSearchEnabled,
       stickerEnabled: this.options.defaultStickerEnabled ?? true,
       systemPrompt: null,
+      activePersonaId: null,
       memories: [],
       history: [],
       usage: {
@@ -150,6 +154,10 @@ export class ChatStore {
         systemPrompt:
           typeof parsed.systemPrompt === "string" && parsed.systemPrompt.trim()
             ? parsed.systemPrompt
+            : null,
+        activePersonaId:
+          typeof parsed.activePersonaId === "string" && parsed.activePersonaId.trim()
+            ? parsed.activePersonaId.trim()
             : null,
         style: sanitizeStyleBinding(parsed.style),
         memories,
@@ -341,6 +349,21 @@ export class ChatStore {
     const state = this.get(chatId);
     const normalized = prompt?.trim() ? prompt.trim() : null;
     state.systemPrompt = normalized;
+    // 手动覆盖 /system 提示词时解除旧的人格绑定，避免互相冲突
+    if (normalized) {
+      state.activePersonaId = null;
+    }
+    this.save(state);
+    return state;
+  }
+
+  setActivePersona(chatId: number, personaId: string | null): ChatState {
+    const state = this.get(chatId);
+    const normalized = personaId?.trim() ? personaId.trim() : null;
+    state.activePersonaId = normalized;
+    if (normalized) {
+      state.systemPrompt = null;
+    }
     this.save(state);
     return state;
   }
@@ -354,7 +377,7 @@ export class ChatStore {
 
   getGlobalSettings(): GlobalSettings {
     if (!fs.existsSync(this.globalFilePath)) {
-      return { systemPrompt: null, updatedAt: 0 };
+      return { systemPrompt: null, activePersonaId: null, updatedAt: 0 };
     }
     try {
       const raw = fs.readFileSync(this.globalFilePath, "utf8");
@@ -364,10 +387,14 @@ export class ChatStore {
           typeof parsed.systemPrompt === "string" && parsed.systemPrompt.trim()
             ? parsed.systemPrompt
             : null,
+        activePersonaId:
+          typeof parsed.activePersonaId === "string" && parsed.activePersonaId.trim()
+            ? parsed.activePersonaId.trim()
+            : null,
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
       };
     } catch {
-      return { systemPrompt: null, updatedAt: 0 };
+      return { systemPrompt: null, activePersonaId: null, updatedAt: 0 };
     }
   }
 
@@ -375,16 +402,35 @@ export class ChatStore {
     return this.getGlobalSettings().systemPrompt;
   }
 
-  setGlobalSystemPrompt(prompt: string | null): GlobalSettings {
-    const normalized = prompt?.trim() ? prompt.trim() : null;
-    const settings: GlobalSettings = {
-      systemPrompt: normalized,
-      updatedAt: Date.now(),
-    };
+  getGlobalPersonaId(): string | null {
+    return this.getGlobalSettings().activePersonaId ?? null;
+  }
+
+  private saveGlobalSettings(settings: GlobalSettings): GlobalSettings {
     const tmpPath = `${this.globalFilePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(settings, null, 2), "utf8");
     fs.renameSync(tmpPath, this.globalFilePath);
     return settings;
+  }
+
+  setGlobalSystemPrompt(prompt: string | null): GlobalSettings {
+    const current = this.getGlobalSettings();
+    const normalized = prompt?.trim() ? prompt.trim() : null;
+    return this.saveGlobalSettings({
+      systemPrompt: normalized,
+      activePersonaId: normalized ? null : (current.activePersonaId ?? null),
+      updatedAt: Date.now(),
+    });
+  }
+
+  setGlobalPersona(personaId: string | null): GlobalSettings {
+    const current = this.getGlobalSettings();
+    const normalized = personaId?.trim() ? personaId.trim() : null;
+    return this.saveGlobalSettings({
+      systemPrompt: normalized ? null : current.systemPrompt,
+      activePersonaId: normalized,
+      updatedAt: Date.now(),
+    });
   }
 
   listCustomSystemPrompts(): CustomSystemPromptEntry[] {
@@ -429,25 +475,50 @@ export class ChatStore {
   resolveSystemPrompt(
     chatId: number,
     defaultSystemPrompt: string,
-    userId?: number
+    userId?: number,
+    resolvePersona?: PersonaPromptResolver
   ): ResolvedSystemPrompt {
+    const tryState = (
+      state: ChatState,
+      source: SystemPromptSource
+    ): ResolvedSystemPrompt | null => {
+      if (state.activePersonaId && resolvePersona) {
+        const persona = resolvePersona(state.activePersonaId);
+        if (persona) {
+          return { prompt: persona.prompt, source, personaName: persona.name };
+        }
+      }
+      if (state.systemPrompt) {
+        return { prompt: state.systemPrompt, source };
+      }
+      return null;
+    };
+
     const chatState = this.get(chatId);
-    if (chatState.systemPrompt) {
-      const source: SystemPromptSource =
-        userId !== undefined && userId === chatId ? "user" : "chat";
-      return { prompt: chatState.systemPrompt, source };
+    const chatSource: SystemPromptSource =
+      userId !== undefined && userId === chatId ? "user" : "chat";
+    const fromChat = tryState(chatState, chatSource);
+    if (fromChat) {
+      return fromChat;
     }
 
     if (userId !== undefined && userId !== chatId) {
       const userState = this.get(userId);
-      if (userState.systemPrompt) {
-        return { prompt: userState.systemPrompt, source: "user" };
+      const fromUser = tryState(userState, "user");
+      if (fromUser) {
+        return fromUser;
       }
     }
 
-    const globalPrompt = this.getGlobalSystemPrompt();
-    if (globalPrompt) {
-      return { prompt: globalPrompt, source: "global" };
+    const globalSettings = this.getGlobalSettings();
+    if (globalSettings.activePersonaId && resolvePersona) {
+      const persona = resolvePersona(globalSettings.activePersonaId);
+      if (persona) {
+        return { prompt: persona.prompt, source: "global", personaName: persona.name };
+      }
+    }
+    if (globalSettings.systemPrompt) {
+      return { prompt: globalSettings.systemPrompt, source: "global" };
     }
 
     return { prompt: defaultSystemPrompt, source: "default" };
@@ -515,6 +586,10 @@ export class ChatStore {
             : "",
         recentMessages: this.sanitizeBusinessEntries(parsed.recentMessages),
         pendingOverflow: this.sanitizeBusinessEntries(parsed.pendingOverflow),
+        activePersonaId:
+          typeof parsed.activePersonaId === "string" && parsed.activePersonaId.trim()
+            ? parsed.activePersonaId.trim()
+            : null,
         style: sanitizeStyleBinding(parsed.style),
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
       };
@@ -590,6 +665,17 @@ export class ChatStore {
   ): BusinessChatState {
     const state = this.getBusinessState(ownerUserId, peerChatId);
     state.style = sanitizeStyleBinding(binding);
+    this.saveBusinessState(state);
+    return state;
+  }
+
+  setBusinessPersona(
+    ownerUserId: number,
+    peerChatId: number,
+    personaId: string | null
+  ): BusinessChatState {
+    const state = this.getBusinessState(ownerUserId, peerChatId);
+    state.activePersonaId = personaId?.trim() ? personaId.trim() : null;
     this.saveBusinessState(state);
     return state;
   }

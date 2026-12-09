@@ -3,6 +3,7 @@ import { loadConfig } from "./config.js";
 import { DnfGoldService } from "./dnf.js";
 import { GeminiService } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
+import { PersonaStore } from "./personas.js";
 import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
@@ -34,8 +35,19 @@ async function main(): Promise<void> {
     dataDir: config.dataDir,
     learnBatchSize: config.styleLearnBatchSize,
   });
+  const personas = new PersonaStore({ dataDir: config.dataDir });
   const dnfGold = new DnfGoldService();
-  const bot = createBot({ config, store, gemini, stickers, holidays, reminders, styles, dnfGold });
+  const bot = createBot({
+    config,
+    store,
+    gemini,
+    stickers,
+    holidays,
+    reminders,
+    styles,
+    personas,
+    dnfGold,
+  });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
   const loadedHolidayYears = await holidays.ensureYearsLoaded([currentYear, currentYear + 1]);
@@ -55,6 +67,7 @@ async function main(): Promise<void> {
     { command: "help", description: "查看使用帮助与当前状态" },
     { command: "reset", description: "清空多轮对话记忆（保留长期记忆）" },
     { command: "model", description: "查看并一键切换 Gemini 模型" },
+    { command: "persona", description: "录入与一键切换人格（支持按钮切换与 /persona add）" },
     { command: "think", description: "调节思考深度（low 省钱极速 / medium / high / xhigh）" },
     { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
     { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
@@ -75,6 +88,7 @@ async function main(): Promise<void> {
     reminders,
     stickers,
     holidays,
+    personas,
   });
 
   const stop = (signal: string) => {

@@ -32,6 +32,7 @@ import {
   type StreamReplyInput,
 } from "../src/gemini.js";
 import { CnHolidayCalendar } from "../src/holidays.js";
+import { PersonaStore } from "../src/personas.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
 import {
   ReminderStore,
@@ -358,6 +359,8 @@ describe("Telegram bot integration", () => {
       learnBatchSize: config.styleLearnBatchSize,
     });
 
+    const personas = new PersonaStore({ dataDir });
+
     const dnfGold =
       options?.dnfGold ??
       new DnfGoldService({
@@ -378,6 +381,7 @@ describe("Telegram bot integration", () => {
       holidays,
       reminders,
       styles,
+      personas,
       dnfGold,
     });
     bot.botInfo = {
@@ -439,7 +443,7 @@ describe("Telegram bot integration", () => {
       return { ok: true, result: true } as never;
     });
 
-    return { bot, config, store, gemini, reminders, styles, dnfGold, streamCalls, apiCalls };
+    return { bot, config, store, gemini, reminders, styles, personas, dnfGold, streamCalls, apiCalls };
   }
 
   function makeTextUpdate(updateId: number, userId: number, text: string) {
@@ -1586,6 +1590,110 @@ describe("Telegram bot integration", () => {
     expect(String(guestEdit?.payload.text)).toContain("DNF 跨6 实时金价");
     expect(streamCalls).toHaveLength(0);
   });
+
+  it("supports persona registration (text & reply), button/command switching, per-friend Business personas, global default, and deletion", async () => {
+    const { bot, personas, streamCalls, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+    });
+
+    // 1. 管理员录入人格（单行 + 回复长文本录入）
+    await bot.handleUpdate(
+      makeTextUpdate(1, 111, "/persona add 猫娘 你是一只可爱的猫娘，每句话末尾都带喵。")
+    );
+    expect(personas.list()).toHaveLength(1);
+    expect(personas.list()[0].name).toBe("猫娘");
+
+    await bot.handleUpdate({
+      update_id: 2,
+      message: {
+        message_id: 2,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 111, type: "private" as const, first_name: "Admin" },
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        text: "/persona add 毒舌闺蜜",
+        entities: [{ type: "bot_command" as const, offset: 0, length: 8 }],
+        reply_to_message: {
+          message_id: 1,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 111, type: "private" as const, first_name: "Admin" },
+          from: { id: 111, is_bot: false, first_name: "Admin" },
+          text: "你是我相爱相杀的毒舌闺蜜，嘴硬心软爱吐槽。",
+        },
+      },
+    });
+    expect(personas.list()).toHaveLength(2);
+    expect(personas.findByRef("毒舌闺蜜")?.prompt).toContain("嘴硬心软");
+
+    // 2. 普通白名单用户不能录入/删除，但可以自由切换自己会话的人格（支持简写 /p 名字）
+    await bot.handleUpdate(makeTextUpdate(3, 222, "/persona add 恶意覆盖 哈哈"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
+
+    await bot.handleUpdate(makeTextUpdate(4, 222, "/p 猫娘"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("猫娘");
+
+    await bot.handleUpdate(makeTextUpdate(5, 222, "你好呀"));
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].systemPrompt).toContain("每句话末尾都带喵");
+
+    // 3. 管理员点击按钮切换人格，并且原地更新人格内容后自动生效
+    const p2Id = personas.findByRef("毒舌闺蜜")!.id;
+    await bot.handleUpdate({
+      update_id: 6,
+      callback_query: {
+        id: "cb_persona_use",
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        chat_instance: "inst_p",
+        data: `persona_use:${p2Id}`,
+        message: {
+          message_id: 100,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 111, type: "private" as const, first_name: "Admin" },
+          text: "old",
+        },
+      },
+    });
+    await bot.handleUpdate(
+      makeTextUpdate(7, 111, "/persona add 毒舌闺蜜 更新版毒舌闺蜜，超级犀利但很护短。")
+    );
+    await bot.handleUpdate(makeTextUpdate(8, 111, "今天不想上班"));
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[1].systemPrompt).toContain("更新版毒舌闺蜜");
+
+    // 4. Business Mode 好友私聊独立绑定人格，不影响主人私聊
+    await bot.handleUpdate({
+      update_id: 9,
+      business_message: {
+        message_id: 9,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        text: "@哈基米 /persona 猫娘",
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 10,
+      business_message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 555, is_bot: false, first_name: "小美" },
+        text: "@哈基米 晚上吃什么",
+      },
+    });
+    expect(streamCalls).toHaveLength(3);
+    expect(streamCalls[2].systemPrompt).toContain("每句话末尾都带喵");
+
+    // 5. 管理员设置全局默认人格 & 删除人格后自动安全回退
+    await bot.handleUpdate(makeTextUpdate(11, 111, "/persona global 猫娘"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("全局默认人格切换为");
+    await bot.handleUpdate(makeTextUpdate(12, 111, "/persona del 猫娘"));
+    expect(personas.findByRef("猫娘")).toBeNull();
+    await bot.handleUpdate(makeTextUpdate(13, 222, "删掉之后还能正常聊吗"));
+    expect(streamCalls).toHaveLength(4);
+    expect(streamCalls[3].systemPrompt).toContain("默认提示词");
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -1886,5 +1994,29 @@ describe("StickerCatalog & intent utilities", () => {
     expect(mockFetcher).toHaveBeenCalledTimes(1);
     await service.fetchRegion(kua6, { forceRefresh: true });
     expect(mockFetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("persists personas, supports lookup by index/id/name, and updates in place", () => {
+    const dataDir = createTempDir();
+    const store1 = new PersonaStore({ dataDir });
+    const created = store1.upsert("猫娘", "软萌猫娘设定", 111);
+    expect(created.updated).toBe(false);
+    expect(created.item.id).toBe("p1");
+
+    const updated = store1.upsert("猫娘", "升级版猫娘设定", 111);
+    expect(updated.updated).toBe(true);
+    expect(updated.item.id).toBe("p1");
+
+    store1.upsert("Architect", "Senior system architect", 111);
+
+    const store2 = new PersonaStore({ dataDir });
+    expect(store2.list()).toHaveLength(2);
+    expect(store2.findByRef("1")?.name).toBe("猫娘");
+    expect(store2.findByRef("p1")?.prompt).toBe("升级版猫娘设定");
+    expect(store2.findByRef("architect")?.id).toBe("p2");
+
+    const removed = store2.removeByRef("2");
+    expect(removed?.name).toBe("Architect");
+    expect(store2.list()).toHaveLength(1);
   });
 });

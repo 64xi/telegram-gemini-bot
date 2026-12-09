@@ -16,6 +16,7 @@ import {
 } from "./formatting.js";
 import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
+import { PersonaStore } from "./personas.js";
 import { estimateUsageCost, formatUsd } from "./pricing.js";
 import {
   ReminderStore,
@@ -61,6 +62,7 @@ export interface BotDependencies {
   holidays?: CnHolidayCalendar;
   reminders?: ReminderStore;
   styles?: StyleStore;
+  personas?: PersonaStore;
   dnfGold?: DnfGoldService;
 }
 
@@ -651,6 +653,7 @@ export function createBot({
     dataDir: config.dataDir,
     learnBatchSize: config.styleLearnBatchSize,
   }),
+  personas = new PersonaStore({ dataDir: config.dataDir }),
   dnfGold = new DnfGoldService(),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
@@ -747,6 +750,25 @@ export function createBot({
       return { ownerUserId: chatId, peerChatId: callerUserId };
     }
     return null;
+  };
+
+  const resolvePersonaById = (personaId: string): { name: string; prompt: string } | null => {
+    const item = personas.getById(personaId);
+    return item ? { name: item.name, prompt: item.prompt } : null;
+  };
+
+  const resolveEffectivePrompt = (
+    chatId: number,
+    userId?: number,
+    bizPersonaId?: string | null
+  ) => {
+    if (bizPersonaId) {
+      const bizPersona = personas.getById(bizPersonaId);
+      if (bizPersona) {
+        return { prompt: bizPersona.prompt, source: "chat" as const, personaName: bizPersona.name };
+      }
+    }
+    return store.resolveSystemPrompt(chatId, config.defaultSystemPrompt, userId, resolvePersonaById);
   };
 
   const resolveBusinessOwnerId = async (
@@ -921,10 +943,12 @@ export function createBot({
     const memoryOwnerId = ctx.from?.id ?? ctx.chat.id;
     const memoryCount = store.get(memoryOwnerId).memories.length;
     const isAdmin = isUserAdmin(config, ctx.from?.id);
+    const resolvedPrompt = resolveEffectivePrompt(ctx.chat.id, ctx.from?.id);
     const helpText = [
       "🤖 <b>Gemini 私人助手已就绪</b>",
       "",
       `当前模型：<code>${escapeHtml(state.model)}</code>`,
+      `当前人格：${resolvedPrompt.personaName ? `🎭 <b>${escapeHtml(resolvedPrompt.personaName)}</b>` : "⚪ 默认提示词"}`,
       `思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
       `联网搜索：${state.searchEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
       `表情功能：${state.stickerEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
@@ -933,6 +957,7 @@ export function createBot({
       "<b>常用命令：</b>",
       "• /reset — 清空当前多轮对话记忆（保留长期记忆）",
       "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
+      "• /persona — 录入与一键切换人格（支持按钮切换、<code>/persona add 名字 设定</code>，别名 <code>/role</code>、<code>/p</code>）",
       "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
       "• /remind — 定时提醒与每日 AI 早报（如 <code>/remind 30m 拿快递</code>、<code>/remind 每天 09:00 ai 早报</code>）",
@@ -1589,6 +1614,405 @@ export function createBot({
     });
   });
 
+  const PERSONA_RESERVED_NAMES = new Set([
+    "add",
+    "new",
+    "save",
+    "edit",
+    "录入",
+    "新增",
+    "保存",
+    "use",
+    "switch",
+    "set",
+    "切换",
+    "off",
+    "reset",
+    "default",
+    "clear",
+    "默认",
+    "关闭",
+    "恢复默认",
+    "list",
+    "ls",
+    "列表",
+    "show",
+    "view",
+    "info",
+    "查看",
+    "del",
+    "rm",
+    "delete",
+    "remove",
+    "删除",
+    "global",
+    "全局",
+  ]);
+
+  const buildPersonaKeyboard = (activePersonaId?: string | null): InlineKeyboard => {
+    const keyboard = new InlineKeyboard();
+    const list = personas.list();
+    list.forEach((item, idx) => {
+      const label = activePersonaId === item.id ? `✅ ${item.name}` : `🎭 ${item.name}`;
+      keyboard.text(label, `persona_use:${item.id}`);
+      if (idx % 2 === 1) {
+        keyboard.row();
+      }
+    });
+    if (list.length % 2 === 1) {
+      keyboard.row();
+    }
+    keyboard.text(
+      !activePersonaId ? "✅ 恢复默认提示词" : "🔄 恢复默认提示词",
+      "persona_use:default"
+    );
+    return keyboard;
+  };
+
+  const renderPersonaOverviewHtml = (params: {
+    activePersonaId?: string | null;
+    effectivePersonaName?: string;
+    isAdmin: boolean;
+    scopeLabel?: string;
+  }): string => {
+    const list = personas.list();
+    const activeItem = personas.getById(params.activePersonaId);
+    const activeLine = activeItem
+      ? `🎭 <b>${escapeHtml(activeItem.name)}</b>（当前${params.scopeLabel ?? "会话"}专属）`
+      : params.effectivePersonaName
+        ? `🎭 <b>${escapeHtml(params.effectivePersonaName)}</b>（继承默认/全局）`
+        : "⚪ 默认系统提示词";
+
+    const lines = [
+      `🎭 <b>人格库与切换（共 ${list.length} 个）</b>`,
+      `当前生效：${activeLine}`,
+      "",
+    ];
+
+    if (list.length === 0) {
+      lines.push("• <i>（暂未录入任何人设）</i>");
+    } else {
+      list.forEach((item, idx) => {
+        const mark = activeItem?.id === item.id ? "✅ " : "";
+        const preview = truncateText(item.prompt.replace(/\s+/g, " "), 36);
+        lines.push(`${idx + 1}. ${mark}<b>${escapeHtml(item.name)}</b> — <i>${escapeHtml(preview)}</i>`);
+      });
+    }
+
+    lines.push(
+      "",
+      "<b>常用操作：</b>",
+      "• 点下方按钮，或发 <code>/persona 名字/编号</code> — 一键切换人格",
+      "• <code>/persona show 名字/编号</code> — 查看完整人设内容",
+      "• <code>/persona off</code> — 切回默认提示词"
+    );
+    if (params.isAdmin) {
+      lines.push(
+        "• <code>/persona add 名字 人设内容</code> — 录入或更新人格（支持换行，也支持回复一条消息发 <code>/persona add 名字</code>）",
+        "• <code>/persona del 名字/编号</code> — 删除指定人格",
+        "• <code>/persona global 名字/off</code> — 设置/取消全局默认人格"
+      );
+    }
+    return lines.join("\n");
+  };
+
+  const handlePersonaSubcommand = async (params: {
+    rawArg: string;
+    actorUserId: number;
+    isAdmin: boolean;
+    repliedText?: string;
+    scopeLabel?: string;
+    supportsButtons?: boolean;
+    getActivePersonaId: () => string | null | undefined;
+    getEffectivePersonaName: () => string | undefined;
+    setActivePersonaId: (personaId: string | null) => void;
+    sendReply: (htmlText: string, keyboard?: InlineKeyboard) => Promise<void>;
+  }): Promise<void> => {
+    const arg = params.rawArg.trim();
+    const withKeyboard = (activeId?: string | null) =>
+      params.supportsButtons ? buildPersonaKeyboard(activeId) : undefined;
+
+    if (!arg || ["list", "ls", "列表"].includes(arg.toLowerCase())) {
+      const activeId = params.getActivePersonaId() ?? null;
+      await params.sendReply(
+        renderPersonaOverviewHtml({
+          activePersonaId: activeId,
+          effectivePersonaName: params.getEffectivePersonaName(),
+          isAdmin: params.isAdmin,
+          scopeLabel: params.scopeLabel,
+        }),
+        withKeyboard(activeId)
+      );
+      return;
+    }
+
+    const parsed = arg.match(/^(\S+)(?:[ \t\r\n]+([\s\S]+))?$/);
+    const subRaw = parsed?.[1] ?? "";
+    const sub = subRaw.toLowerCase();
+    const rest = (parsed?.[2] ?? "").trim();
+
+    if (["add", "new", "save", "edit", "录入", "新增", "保存"].includes(sub)) {
+      if (!params.isAdmin) {
+        await params.sendReply("⛔ 仅管理员可录入或修改人格库（你可以直接点击按钮或发 <code>/persona 名字</code> 切换已有的人格）。");
+        return;
+      }
+      const addMatch = rest.match(/^(\S+)(?:[ \t\r\n]+([\s\S]+))?$/);
+      const name = (addMatch?.[1] ?? "").trim();
+      const promptBody = (addMatch?.[2] ?? "").trim() || (params.repliedText ?? "").trim();
+
+      if (!name || !promptBody) {
+        await params.sendReply(
+          [
+            "⚠️ 请提供人格名称和人设内容（支持换行写长人设，或回复一条消息直接录入）：",
+            "• 单行：<code>/persona add 猫娘 你是一只可爱的猫娘，每句话末尾带喵。</code>",
+            "• 换行：<code>/persona add 毒舌闺蜜</code>（换行后写完整人设）",
+            "• 回复录入：回复一段长人设文本并发送 <code>/persona add 傲娇大小姐</code>",
+          ].join("\n")
+        );
+        return;
+      }
+
+      if (PERSONA_RESERVED_NAMES.has(name.toLowerCase())) {
+        await params.sendReply(
+          `⚠️ <code>${escapeHtml(name)}</code> 是保留指令名，请换一个更具体的人格名称。`
+        );
+        return;
+      }
+
+      try {
+        const res = personas.upsert(name, promptBody, params.actorUserId);
+        const quickBtn = params.supportsButtons
+          ? new InlineKeyboard().text(`🎭 立即切换到「${res.item.name}」`, `persona_use:${res.item.id}`)
+          : undefined;
+        await params.sendReply(
+          [
+            res.updated
+              ? `✅ 已更新人格 <b>${escapeHtml(res.item.name)}</b>（当前库中共 ${res.total} / ${res.max} 个）：`
+              : `✅ 已录入新人格 <b>${escapeHtml(res.item.name)}</b>（当前库中共 ${res.total} / ${res.max} 个）：`,
+            "",
+            escapeHtml(truncateText(res.item.prompt, 600)),
+            "",
+            `💡 发送 <code>/persona ${escapeHtml(res.item.name)}</code>${params.supportsButtons ? " 或点下方按钮" : ""}即可立刻启用。`,
+          ].join("\n"),
+          quickBtn
+        );
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await params.sendReply(`⚠️ ${escapeHtml(msg)}`);
+      }
+      return;
+    }
+
+    if (["del", "rm", "delete", "remove", "删除"].includes(sub)) {
+      if (!params.isAdmin) {
+        await params.sendReply("⛔ 仅管理员可删除人格库中的人格。");
+        return;
+      }
+      if (!rest) {
+        await params.sendReply("⚠️ 请指定要删除的人格名称或编号，例如：<code>/persona del 猫娘</code> 或 <code>/persona del 1</code>");
+        return;
+      }
+      const removed = personas.removeByRef(rest);
+      if (!removed) {
+        await params.sendReply(`⚠️ 未找到名为或编号为 <code>${escapeHtml(rest)}</code> 的人格。`);
+        return;
+      }
+      if (params.getActivePersonaId() === removed.id) {
+        params.setActivePersonaId(null);
+      }
+      if (store.getGlobalPersonaId() === removed.id) {
+        store.setGlobalPersona(null);
+      }
+      await params.sendReply(`🗑️ 已删除人格 <b>${escapeHtml(removed.name)}</b>。`);
+      return;
+    }
+
+    if (["show", "view", "info", "查看"].includes(sub)) {
+      if (!rest) {
+        await params.sendReply("⚠️ 请指定要查看的人格名称或编号，例如：<code>/persona show 猫娘</code>");
+        return;
+      }
+      const target = personas.findByRef(rest);
+      if (!target) {
+        await params.sendReply(`⚠️ 未找到名为或编号为 <code>${escapeHtml(rest)}</code> 的人格。`);
+        return;
+      }
+      const quickBtn = params.supportsButtons
+        ? new InlineKeyboard().text(`🎭 切换到「${target.name}」`, `persona_use:${target.id}`)
+        : undefined;
+      await params.sendReply(
+        [
+          `🎭 <b>人格详情：${escapeHtml(target.name)}</b>（ID: <code>${escapeHtml(target.id)}</code>）`,
+          "",
+          escapeHtml(truncateText(target.prompt, 3000)),
+        ].join("\n"),
+        quickBtn
+      );
+      return;
+    }
+
+    if (["off", "reset", "default", "clear", "默认", "关闭", "恢复默认"].includes(sub)) {
+      params.setActivePersonaId(null);
+      await params.sendReply(
+        `🔄 已恢复当前${params.scopeLabel ?? "会话"}为默认系统提示词（不再使用自定义人格）。`,
+        withKeyboard(null)
+      );
+      return;
+    }
+
+    if (["global", "全局"].includes(sub)) {
+      if (!params.isAdmin) {
+        await params.sendReply("⛔ 仅管理员可设置全局默认人格。");
+        return;
+      }
+      if (!rest) {
+        const globalId = store.getGlobalPersonaId();
+        const globalItem = personas.getById(globalId);
+        await params.sendReply(
+          globalItem
+            ? `🌐 当前全局默认人格：🎭 <b>${escapeHtml(globalItem.name)}</b>\n取消：<code>/persona global off</code>`
+            : "🌐 当前未设置全局默认人格（跟随 /system 全局提示词或 .env 默认）。\n设置：<code>/persona global 名字</code>"
+        );
+        return;
+      }
+      if (["off", "reset", "default", "默认", "关闭"].includes(rest.toLowerCase())) {
+        store.setGlobalPersona(null);
+        await params.sendReply("✅ 已取消全局默认人格，恢复跟随默认系统提示词。");
+        return;
+      }
+      const target = personas.findByRef(rest);
+      if (!target) {
+        await params.sendReply(`⚠️ 未找到名为或编号为 <code>${escapeHtml(rest)}</code> 的人格，请先用 <code>/persona list</code> 查看。`);
+        return;
+      }
+      store.setGlobalPersona(target.id);
+      await params.sendReply(
+        `🌐 已将全局默认人格切换为：🎭 <b>${escapeHtml(target.name)}</b>\n<i>（未单独设置人格或专属提示词的会话都将默认生效）</i>`
+      );
+      return;
+    }
+
+    // 支持 /persona use <名称/编号> 或直接简写 /persona <名称/编号>
+    const targetRef = ["use", "switch", "set", "切换"].includes(sub) ? rest : arg;
+    if (!targetRef) {
+      await params.sendReply("⚠️ 请提供要切换的人格名称或编号，例如：<code>/persona 猫娘</code>");
+      return;
+    }
+
+    const target = personas.findByRef(targetRef);
+    if (!target) {
+      const activeId = params.getActivePersonaId() ?? null;
+      await params.sendReply(
+        `⚠️ 未找到人格 <code>${escapeHtml(targetRef)}</code>。\n请发 <code>/persona</code> 查看已录入的人格列表${params.isAdmin ? "，或用 <code>/persona add 名字 设定</code> 录入新人格" : ""}。`,
+        withKeyboard(activeId)
+      );
+      return;
+    }
+
+    params.setActivePersonaId(target.id);
+    await params.sendReply(
+      [
+        `🎭 已将当前${params.scopeLabel ?? "会话"}切换为人格：<b>${escapeHtml(target.name)}</b>`,
+        `<i>${escapeHtml(truncateText(target.prompt.replace(/\s+/g, " "), 120))}</i>`,
+        "",
+        "💡 如希望彻底摆脱旧对话的语气惯性，可顺手发 <code>/reset</code> 清空当前上下文。",
+      ].join("\n"),
+      withKeyboard(target.id)
+    );
+  };
+
+  bot.command(["persona", "role", "p"], async (ctx) => {
+    const actorId = ctx.from?.id ?? ctx.chat.id;
+    const isAdmin = isUserAdmin(config, ctx.from?.id);
+    const repliedText = (
+      ctx.message?.reply_to_message?.text ??
+      ctx.message?.reply_to_message?.caption ??
+      ""
+    ).trim();
+    await handlePersonaSubcommand({
+      rawArg: ctx.match?.trim() ?? "",
+      actorUserId: actorId,
+      isAdmin,
+      repliedText,
+      supportsButtons: true,
+      getActivePersonaId: () => store.get(ctx.chat.id).activePersonaId,
+      getEffectivePersonaName: () => resolveEffectivePrompt(ctx.chat.id, ctx.from?.id).personaName,
+      setActivePersonaId: (personaId) => {
+        store.setActivePersona(ctx.chat.id, personaId);
+      },
+      sendReply: async (htmlText, keyboard) => {
+        await ctx.reply(htmlText, {
+          parse_mode: "HTML",
+          reply_markup: keyboard,
+        });
+      },
+    });
+  });
+
+  bot.callbackQuery(/^persona_use:(default|p\d+)$/, async (ctx) => {
+    const target = ctx.match[1];
+    const chatId = ctx.chat?.id;
+    if (!chatId) {
+      await ctx.answerCallbackQuery({ text: "无法识别会话" }).catch(() => undefined);
+      return;
+    }
+
+    const isAdmin = isUserAdmin(config, ctx.from?.id);
+    if (target === "default") {
+      store.setActivePersona(chatId, null);
+      await ctx.answerCallbackQuery({ text: "🔄 已恢复默认提示词" }).catch(() => undefined);
+      const html = renderPersonaOverviewHtml({
+        activePersonaId: null,
+        effectivePersonaName: resolveEffectivePrompt(chatId, ctx.from?.id).personaName,
+        isAdmin,
+      });
+      await ctx
+        .editMessageText(html, {
+          parse_mode: "HTML",
+          reply_markup: buildPersonaKeyboard(null),
+        })
+        .catch(async (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("message is not modified")) {
+            await ctx.reply(html, {
+              parse_mode: "HTML",
+              reply_markup: buildPersonaKeyboard(null),
+            });
+          }
+        });
+      return;
+    }
+
+    const item = personas.getById(target);
+    if (!item) {
+      await ctx.answerCallbackQuery({ text: "⚠️ 该人格已被删除", show_alert: true }).catch(() => undefined);
+      return;
+    }
+
+    store.setActivePersona(chatId, item.id);
+    await ctx.answerCallbackQuery({ text: `🎭 已切换为：${item.name}` }).catch(() => undefined);
+    const html = [
+      `🎭 <b>已切换当前会话人格：${escapeHtml(item.name)}</b>`,
+      `<i>${escapeHtml(truncateText(item.prompt.replace(/\s+/g, " "), 160))}</i>`,
+      "",
+      "💡 如需彻底摆脱旧对话的语气惯性，可发 <code>/reset</code> 清空上下文。",
+    ].join("\n");
+    await ctx
+      .editMessageText(html, {
+        parse_mode: "HTML",
+        reply_markup: buildPersonaKeyboard(item.id),
+      })
+      .catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("message is not modified")) {
+          await ctx.reply(html, {
+            parse_mode: "HTML",
+            reply_markup: buildPersonaKeyboard(item.id),
+          });
+        }
+      });
+  });
+
   const buildDnfRegionKeyboard = (activeId?: string): InlineKeyboard => {
     const keyboard = new InlineKeyboard();
     DNF_REGIONS.forEach((region, idx) => {
@@ -1825,11 +2249,7 @@ export function createBot({
         const memoryOwnerId = ctx.from?.id ?? chatId;
         const userMemories =
           memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
-        const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
-          chatId,
-          config.defaultSystemPrompt,
-          ctx.from?.id
-        );
+        const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(chatId, ctx.from?.id);
         const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
         const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
         const styledPrompt = styleAddendum
@@ -1973,17 +2393,14 @@ export function createBot({
     const arg = ctx.match?.trim() ?? "";
     if (!arg) {
       const globalPrompt = store.getGlobalSystemPrompt();
-      const resolved = store.resolveSystemPrompt(
-        ctx.chat.id,
-        config.defaultSystemPrompt,
-        ctx.from?.id
-      );
+      const globalPersona = personas.getById(store.getGlobalPersonaId());
+      const resolved = resolveEffectivePrompt(ctx.chat.id, ctx.from?.id);
       const customCount = store.listCustomSystemPrompts().length;
       const lines = [
-        `🌐 <b>全局系统提示词</b>（${globalPrompt ? "动态全局" : ".env 默认"}）：`,
-        escapeHtml(truncateText(globalPrompt ?? config.defaultSystemPrompt, 800)),
+        `🌐 <b>全局系统提示词</b>（${globalPersona ? `全局人格：${escapeHtml(globalPersona.name)}` : globalPrompt ? "动态全局" : ".env 默认"}）：`,
+        escapeHtml(truncateText(globalPersona?.prompt ?? globalPrompt ?? config.defaultSystemPrompt, 800)),
         "",
-        `🧠 <b>当前会话生效提示词</b>（来源：${formatSystemPromptSource(resolved.source)}）：`,
+        `🧠 <b>当前会话生效提示词</b>（来源：${formatSystemPromptSource(resolved.source)}${resolved.personaName ? ` · 人格「${escapeHtml(resolved.personaName)}」` : ""}）：`,
         escapeHtml(truncateText(resolved.prompt, 800)),
         ...(customCount > 0
           ? ["", `📌 当前共有 <b>${customCount}</b> 个用户/群聊专属覆盖（发送 <code>/system list</code> 查看）`]
@@ -2060,9 +2477,8 @@ export function createBot({
 
       if (!targetArg) {
         const targetState = store.get(targetId);
-        const resolved = store.resolveSystemPrompt(
+        const resolved = resolveEffectivePrompt(
           targetId,
-          config.defaultSystemPrompt,
           targetId > 0 ? targetId : undefined
         );
         const label = targetId > 0 ? "用户" : "群聊";
@@ -2390,11 +2806,7 @@ export function createBot({
 
     const userId = chosen.from.id;
     const state = store.get(userId);
-    const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
-      userId,
-      config.defaultSystemPrompt,
-      userId
-    );
+    const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(userId, userId);
     const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
     const styleAddendum = await resolveStyleAddendum(state.style, userId, state.model);
     const styledPrompt = styleAddendum
@@ -2557,15 +2969,50 @@ export function createBot({
       return;
     }
 
-    const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
-      userId,
-      config.defaultSystemPrompt,
-      userId
-    );
+    // 访客模式直查或切换人格（不走 Gemini API，零费用）
+    const guestPersonaMatch = rawText.match(/^\/(?:persona|role|p)(?:\s+([\s\S]*))?$/i);
+    if (guestPersonaMatch) {
+      const sent = await ctx.api.answerGuestQuery(guestQueryId, {
+        type: "article",
+        id: `guest_persona_${msg.message_id}`,
+        title: "人格切换",
+        input_message_content: {
+          message_text: "🎭 正在处理人格指令...",
+        },
+      });
+      await handlePersonaSubcommand({
+        rawArg: guestPersonaMatch[1] ?? "",
+        actorUserId: userId,
+        isAdmin: isUserAdmin(config, userId),
+        repliedText: quotedText,
+        scopeLabel: "个人",
+        supportsButtons: false,
+        getActivePersonaId: () => store.get(userId).activePersonaId,
+        getEffectivePersonaName: () => resolveEffectivePrompt(userId, userId).personaName,
+        setActivePersonaId: (personaId) => {
+          store.setActivePersona(userId, personaId);
+        },
+        sendReply: async (htmlText) => {
+          await ctx.api
+            .editMessageTextInline(sent.inline_message_id, htmlText, {
+              parse_mode: "HTML",
+              link_preview_options: { is_disabled: true },
+            })
+            .catch(() => undefined);
+        },
+      });
+      return;
+    }
+
     const linkedBiz = findLinkedBusinessPair(userId, msg.chat.id);
     const bizStatePre = linkedBiz
       ? store.getBusinessState(linkedBiz.ownerUserId, linkedBiz.peerChatId)
       : null;
+    const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(
+      userId,
+      userId,
+      bizStatePre?.activePersonaId
+    );
     const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
     const guestStyleAddendum = await resolveStyleAddendum(
       bizStatePre?.style ?? state.style,
@@ -2784,11 +3231,7 @@ export function createBot({
         const memoryOwnerId = ctx.from?.id ?? chatId;
         const userMemories =
           memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
-        const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
-          chatId,
-          config.defaultSystemPrompt,
-          ctx.from?.id
-        );
+        const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(chatId, ctx.from?.id);
         const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
         const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
         const styledPrompt = styleAddendum
@@ -3005,6 +3448,42 @@ export function createBot({
         return;
       }
 
+      // 支持在好友私聊框里直接用 "@哈基米 /persona ..." 录入/查看/切换当前好友专属人格（零 AI 费用）
+      const bizPersonaMatch = cleanedQuestion.match(/^\/(?:persona|role|p)(?:\s+([\s\S]*))?$/i);
+      if (bizPersonaMatch) {
+        const quotedForAdd =
+          replied && !isReplyToBot ? (replied.text ?? replied.caption ?? "").trim() : "";
+        await handlePersonaSubcommand({
+          rawArg: bizPersonaMatch[1] ?? "",
+          actorUserId: msg.from?.id ?? ownerUserId,
+          isAdmin: msg.from?.id === ownerUserId && isUserAdmin(config, ownerUserId),
+          repliedText: quotedForAdd,
+          scopeLabel: "好友私聊",
+          supportsButtons: false,
+          getActivePersonaId: () => store.getBusinessState(ownerUserId, peerChatId).activePersonaId,
+          getEffectivePersonaName: () =>
+            resolveEffectivePrompt(
+              peerChatId,
+              ownerUserId,
+              store.getBusinessState(ownerUserId, peerChatId).activePersonaId
+            ).personaName,
+          setActivePersonaId: (personaId) => {
+            store.setBusinessPersona(ownerUserId, peerChatId, personaId);
+          },
+          sendReply: async (htmlText) => {
+            await ctx.api
+              .sendMessage(peerChatId, htmlText, {
+                business_connection_id: businessConnectionId,
+                parse_mode: "HTML",
+                link_preview_options: { is_disabled: true },
+                reply_parameters: { message_id: msg.message_id },
+              })
+              .catch(() => undefined);
+          },
+        });
+        return;
+      }
+
       // 支持在好友私聊框里直接用 "@哈基米 /dnf 跨6" 或 "@哈基米 /dnf all" 查实时金价（零 AI 费用）
       const bizDnfMatch = cleanedQuestion.match(/^\/(?:dnf|gold)(?:\s+([\s\S]*))?$/i);
       if (bizDnfMatch) {
@@ -3156,10 +3635,10 @@ export function createBot({
               : "对方刚才叫了你但没写具体问题，请结合上面的聊天语境自然简短地接一句。";
           }
 
-          const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
+          const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(
             peerChatId,
-            config.defaultSystemPrompt,
-            ownerUserId
+            ownerUserId,
+            bizState.activePersonaId
           );
           const withMemory = buildSystemPromptWithMemories(resolvedSystemPrompt, ownerState.memories);
           const styleAddendum = await resolveStyleAddendum(
@@ -3323,10 +3802,19 @@ export async function processDueReminders(
   deps: Required<Pick<BotDependencies, "config" | "store" | "gemini" | "reminders">> & {
     stickers?: StickerCatalog;
     holidays?: CnHolidayCalendar;
+    personas?: PersonaStore;
   },
   nowMs: number = Date.now()
 ): Promise<number> {
-  const { config, store, gemini, reminders, stickers = new StickerCatalog(), holidays } = deps;
+  const {
+    config,
+    store,
+    gemini,
+    reminders,
+    stickers = new StickerCatalog(),
+    holidays,
+    personas = new PersonaStore({ dataDir: config.dataDir }),
+  } = deps;
   if (holidays) {
     const nowYear = getZonedParts(nowMs, config.timeZone).year;
     await holidays.ensureYearsLoaded([nowYear, nowYear + 1]).catch(() => undefined);
@@ -3357,7 +3845,11 @@ export async function processDueReminders(
       const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
         item.chatId,
         config.defaultSystemPrompt,
-        item.userId
+        item.userId,
+        (personaId) => {
+          const found = personas.getById(personaId);
+          return found ? { name: found.name, prompt: found.prompt } : null;
+        }
       );
       const effectiveSystemPrompt = buildSystemPromptWithMemories(
         resolvedSystemPrompt,
@@ -3434,6 +3926,7 @@ export function startReminderScheduler(
   deps: Required<Pick<BotDependencies, "config" | "store" | "gemini" | "reminders">> & {
     stickers?: StickerCatalog;
     holidays?: CnHolidayCalendar;
+    personas?: PersonaStore;
   },
   intervalMs: number = 15_000
 ): () => void {

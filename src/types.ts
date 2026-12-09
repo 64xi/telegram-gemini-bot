@@ -27,6 +27,16 @@ export interface UsageStats {
 
 export interface GlobalSettings {
   systemPrompt: string | null;
+  activePersonaId?: string | null;
+  updatedAt: number;
+}
+
+export interface PersonaItem {
+  id: string;
+  name: string;
+  prompt: string;
+  createdBy: number;
+  createdAt: number;
   updatedAt: number;
 }
 
@@ -94,6 +104,7 @@ export interface BusinessChatState {
   summary: string;
   recentMessages: BusinessLogEntry[];
   pendingOverflow: BusinessLogEntry[];
+  activePersonaId?: string | null;
   style?: StyleBinding;
   updatedAt: number;
 }
@@ -105,6 +116,7 @@ export interface ChatState {
   searchEnabled: boolean;
   stickerEnabled: boolean;
   systemPrompt: string | null;
+  activePersonaId?: string | null;
   style?: StyleBinding;
   memories: MemoryItem[];
   history: HistoryMessage[];
