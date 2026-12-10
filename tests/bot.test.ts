@@ -32,7 +32,7 @@ import {
   type StreamReplyInput,
 } from "../src/gemini.js";
 import { CnHolidayCalendar } from "../src/holidays.js";
-import { PersonaStore } from "../src/personas.js";
+import { PersonaStore, buildSpeakerIdentityAddendum } from "../src/personas.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
 import {
   ReminderStore,
@@ -1591,7 +1591,7 @@ describe("Telegram bot integration", () => {
     expect(streamCalls).toHaveLength(0);
   });
 
-  it("supports persona registration (text & reply), button/command switching, per-friend Business personas, global default, and deletion", async () => {
+  it("supports admin-only persona management, stealth backstage Business switching, per-UserID attitude rules, and speaker identity tags", async () => {
     const { bot, personas, streamCalls, apiCalls } = setupTestBot([111, 222], {
       adminUserIds: [111],
     });
@@ -1624,21 +1624,43 @@ describe("Telegram bot integration", () => {
     expect(personas.list()).toHaveLength(2);
     expect(personas.findByRef("毒舌闺蜜")?.prompt).toContain("嘴硬心软");
 
-    // 2. 普通白名单用户不能录入/删除，但可以自由切换自己会话的人格（支持简写 /p 名字）
+    // 2. 非管理员（222）完全无法操作 /persona、/p、按钮及 Business 内的 /p
     await bot.handleUpdate(makeTextUpdate(3, 222, "/persona add 恶意覆盖 哈哈"));
     expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
 
     await bot.handleUpdate(makeTextUpdate(4, 222, "/p 猫娘"));
-    expect(String(apiCalls.at(-1)?.payload.text)).toContain("猫娘");
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
 
-    await bot.handleUpdate(makeTextUpdate(5, 222, "你好呀"));
-    expect(streamCalls).toHaveLength(1);
-    expect(streamCalls[0].systemPrompt).toContain("每句话末尾都带喵");
+    await bot.handleUpdate(makeTextUpdate(5, 222, "/p rule 111 乱改态度"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
 
-    // 3. 管理员点击按钮切换人格，并且原地更新人格内容后自动生效
     const p2Id = personas.findByRef("毒舌闺蜜")!.id;
+    apiCalls.length = 0;
     await bot.handleUpdate({
       update_id: 6,
+      callback_query: {
+        id: "cb_non_admin_deny",
+        from: { id: 222, is_bot: false, first_name: "Bob" },
+        chat_instance: "inst_p",
+        data: `persona_use:${p2Id}`,
+        message: {
+          message_id: 100,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 222, type: "private" as const, first_name: "Bob" },
+          text: "old",
+        },
+      },
+    });
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "answerCallbackQuery" && String(c.payload.text).includes("仅管理员")
+      )
+    ).toBe(true);
+
+    // 3. 管理员点击按钮切换自己私聊人格，并且原地更新人格内容后自动生效
+    await bot.handleUpdate({
+      update_id: 7,
       callback_query: {
         id: "cb_persona_use",
         from: { id: 111, is_bot: false, first_name: "Admin" },
@@ -1653,28 +1675,63 @@ describe("Telegram bot integration", () => {
       },
     });
     await bot.handleUpdate(
-      makeTextUpdate(7, 111, "/persona add 毒舌闺蜜 更新版毒舌闺蜜，超级犀利但很护短。")
+      makeTextUpdate(8, 111, "/persona add 毒舌闺蜜 更新版毒舌闺蜜，超级犀利但很护短。")
     );
-    await bot.handleUpdate(makeTextUpdate(8, 111, "今天不想上班"));
-    expect(streamCalls).toHaveLength(2);
-    expect(streamCalls[1].systemPrompt).toContain("更新版毒舌闺蜜");
+    await bot.handleUpdate(makeTextUpdate(9, 111, "今天不想上班"));
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].systemPrompt).toContain("更新版毒舌闺蜜");
+    expect(streamCalls[0].systemPrompt).toContain("User ID：111");
 
-    // 4. Business Mode 好友私聊独立绑定人格，不影响主人私聊
-    await bot.handleUpdate({
-      update_id: 9,
-      business_message: {
-        message_id: 9,
-        date: Math.floor(Date.now() / 1000),
-        business_connection_id: "bc_owner_111",
-        chat: { id: 555, type: "private" as const, first_name: "小美" },
-        from: { id: 111, is_bot: false, first_name: "Admin" },
-        text: "@哈基米 /persona 猫娘",
-      },
-    });
+    // 4. 好友先在 Business 私聊发一条普通消息（自动记录 peerLabel="小美" 与 senderId=555）
     await bot.handleUpdate({
       update_id: 10,
       business_message: {
         message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 555, is_bot: false, first_name: "小美" },
+        text: "今晚一起打本吗",
+      },
+    });
+
+    // 5. 管理员在「自己与机器人的私聊」里后台隐身切换好友「小美」的人格（对方聊天框零消息！）
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(11, 111, "/p biz 小美 猫娘"));
+    expect(apiCalls.some((c) => c.payload.chat_id === 555)).toBe(false);
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("已静默将好友");
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("猫娘");
+
+    // 6. 管理员在私聊里给「自己」和「小美」配置独立于人格库的按 User ID 态度规则
+    await bot.handleUpdate(makeTextUpdate(12, 111, "/p rule me 这是你的主人，温柔热情、无条件偏心"));
+    await bot.handleUpdate(makeTextUpdate(13, 111, "/p rule 小美 对这个人态度高冷敷衍、喜欢唱反调反驳"));
+    expect(personas.getRule(111)?.rule).toContain("无条件偏心");
+    expect(personas.getRule(555)?.rule).toContain("唱反调反驳");
+
+    // 7. 同一个「猫娘」人格下：主人开口 vs 小美开口 -> 注入不同身份与不同态度规则
+    await bot.handleUpdate({
+      update_id: 14,
+      business_message: {
+        message_id: 14,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        text: "@哈基米 我今天帅吗",
+      },
+    });
+    expect(streamCalls).toHaveLength(2);
+    expect(streamCalls[1].systemPrompt).toContain("每句话末尾都带喵");
+    expect(streamCalls[1].systemPrompt).toContain("身份：你的主人");
+    expect(streamCalls[1].systemPrompt).toContain("User ID：111");
+    expect(streamCalls[1].systemPrompt).toContain("无条件偏心");
+    expect(streamCalls[1].systemPrompt).not.toContain("唱反调反驳");
+    expect(streamCalls[1].userText).toContain("小美(对方好友, ID:555)");
+
+    await bot.handleUpdate({
+      update_id: 15,
+      business_message: {
+        message_id: 15,
         date: Math.floor(Date.now() / 1000),
         business_connection_id: "bc_owner_111",
         chat: { id: 555, type: "private" as const, first_name: "小美" },
@@ -1684,13 +1741,36 @@ describe("Telegram bot integration", () => {
     });
     expect(streamCalls).toHaveLength(3);
     expect(streamCalls[2].systemPrompt).toContain("每句话末尾都带喵");
+    expect(streamCalls[2].systemPrompt).toContain("身份：对方好友");
+    expect(streamCalls[2].systemPrompt).toContain("User ID：555");
+    expect(streamCalls[2].systemPrompt).toContain("唱反调反驳");
+    expect(streamCalls[2].systemPrompt).not.toContain("无条件偏心");
 
-    // 5. 管理员设置全局默认人格 & 删除人格后自动安全回退
-    await bot.handleUpdate(makeTextUpdate(11, 111, "/persona global 猫娘"));
+    // 8. 好友在 Business 私聊里尝试自己执行 /p 也会被管理员权限拦截
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 16,
+      business_message: {
+        message_id: 16,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 555, is_bot: false, first_name: "小美" },
+        text: "@哈基米 /p off",
+      },
+    });
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
+
+    // 9. 删除态度规则独立于人格；删除人格后自动安全回退
+    await bot.handleUpdate(makeTextUpdate(17, 111, "/p rule del 小美"));
+    expect(personas.getRule(555)).toBeNull();
+    expect(personas.findByRef("猫娘")).not.toBeNull();
+
+    await bot.handleUpdate(makeTextUpdate(18, 111, "/persona global 猫娘"));
     expect(String(apiCalls.at(-1)?.payload.text)).toContain("全局默认人格切换为");
-    await bot.handleUpdate(makeTextUpdate(12, 111, "/persona del 猫娘"));
+    await bot.handleUpdate(makeTextUpdate(19, 111, "/persona del 猫娘"));
     expect(personas.findByRef("猫娘")).toBeNull();
-    await bot.handleUpdate(makeTextUpdate(13, 222, "删掉之后还能正常聊吗"));
+    await bot.handleUpdate(makeTextUpdate(20, 222, "删掉之后还能正常聊吗"));
     expect(streamCalls).toHaveLength(4);
     expect(streamCalls[3].systemPrompt).toContain("默认提示词");
   });
@@ -2018,5 +2098,25 @@ describe("StickerCatalog & intent utilities", () => {
     const removed = store2.removeByRef("2");
     expect(removed?.name).toBe("Architect");
     expect(store2.list()).toHaveLength(1);
+
+    // 按 User ID 态度规则持久化与增删
+    const ruleCreated = store2.upsertRule(555, "喜欢唱反调", "小美");
+    expect(ruleCreated.updated).toBe(false);
+    const store3 = new PersonaStore({ dataDir });
+    expect(store3.getRule(555)?.rule).toBe("喜欢唱反调");
+    expect(store3.getRule(555)?.label).toBe("小美");
+
+    const addendum = buildSpeakerIdentityAddendum({
+      userId: 555,
+      displayName: "小美",
+      roleLabel: "对方好友",
+      attitudeRule: store3.getRule(555)?.rule,
+    });
+    expect(addendum).toContain("User ID：555");
+    expect(addendum).toContain("对方好友");
+    expect(addendum).toContain("喜欢唱反调");
+
+    expect(store3.removeRule(555)?.userId).toBe(555);
+    expect(store3.getRule(555)).toBeNull();
   });
 });

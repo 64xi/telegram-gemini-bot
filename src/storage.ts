@@ -553,7 +553,12 @@ export class ChatStore {
       if (!item || typeof item !== "object") continue;
       const obj = item as Partial<BusinessLogEntry>;
       if (typeof obj.text !== "string" || !obj.text.trim()) continue;
+      const senderId =
+        typeof obj.senderId === "number" && Number.isSafeInteger(obj.senderId) && obj.senderId > 0
+          ? obj.senderId
+          : undefined;
       result.push({
+        ...(senderId ? { senderId } : {}),
         senderName:
           typeof obj.senderName === "string" && obj.senderName.trim() ? obj.senderName.trim() : "用户",
         isBot: Boolean(obj.isBot),
@@ -580,6 +585,10 @@ export class ChatStore {
         key: this.getBusinessKey(ownerUserId, peerChatId),
         ownerUserId,
         peerChatId,
+        peerLabel:
+          typeof parsed.peerLabel === "string" && parsed.peerLabel.trim()
+            ? parsed.peerLabel.trim().slice(0, 60)
+            : undefined,
         summary:
           typeof parsed.summary === "string"
             ? parsed.summary.trim().slice(0, MAX_BUSINESS_SUMMARY_CHARS)
@@ -613,13 +622,20 @@ export class ChatStore {
   appendBusinessMessage(
     ownerUserId: number,
     peerChatId: number,
-    entry: BusinessLogEntry
+    entry: BusinessLogEntry,
+    peerLabel?: string
   ): BusinessChatState {
     const state = this.getBusinessState(ownerUserId, peerChatId);
+    if (peerLabel?.trim()) {
+      state.peerLabel = peerLabel.trim().slice(0, 60);
+    }
     const cleanedText = entry.text.trim().slice(0, MAX_BUSINESS_ENTRY_CHARS);
     if (!cleanedText) return state;
 
     state.recentMessages.push({
+      ...(entry.senderId && Number.isSafeInteger(entry.senderId) && entry.senderId > 0
+        ? { senderId: entry.senderId }
+        : {}),
       senderName: entry.senderName.trim() || (entry.isBot ? "AI" : "用户"),
       isBot: entry.isBot,
       text: cleanedText,
@@ -672,12 +688,61 @@ export class ChatStore {
   setBusinessPersona(
     ownerUserId: number,
     peerChatId: number,
-    personaId: string | null
+    personaId: string | null,
+    peerLabel?: string
   ): BusinessChatState {
     const state = this.getBusinessState(ownerUserId, peerChatId);
     state.activePersonaId = personaId?.trim() ? personaId.trim() : null;
+    if (peerLabel?.trim()) {
+      state.peerLabel = peerLabel.trim().slice(0, 60);
+    }
     this.saveBusinessState(state);
     return state;
+  }
+
+  touchBusinessPeerLabel(ownerUserId: number, peerChatId: number, peerLabel: string): void {
+    const clean = peerLabel.trim().slice(0, 60);
+    if (!clean) return;
+    const state = this.getBusinessState(ownerUserId, peerChatId);
+    if (state.peerLabel === clean) return;
+    state.peerLabel = clean;
+    this.saveBusinessState(state);
+  }
+
+  listBusinessChats(ownerUserId: number): BusinessChatState[] {
+    if (!fs.existsSync(this.businessDir)) {
+      return [];
+    }
+    const prefix = `${String(ownerUserId).replace(/[^0-9-]/g, "")}_`;
+    const states: BusinessChatState[] = [];
+    for (const fileName of fs.readdirSync(this.businessDir)) {
+      if (!fileName.startsWith(prefix) || !fileName.endsWith(".json")) continue;
+      const peerStr = fileName.slice(prefix.length, -5);
+      if (!/^-?\d+$/.test(peerStr)) continue;
+      const peerChatId = Number.parseInt(peerStr, 10);
+      if (!Number.isSafeInteger(peerChatId) || peerChatId === 0) continue;
+      states.push(this.getBusinessState(ownerUserId, peerChatId));
+    }
+    states.sort((a, b) => b.updatedAt - a.updatedAt);
+    return states;
+  }
+
+  findBusinessChatsByRef(ownerUserId: number, ref: string): BusinessChatState[] {
+    const clean = ref.trim();
+    if (!clean) return [];
+    const list = this.listBusinessChats(ownerUserId);
+
+    if (/^\d+$/.test(clean)) {
+      const peerId = Number.parseInt(clean, 10);
+      const byId = list.find((s) => s.peerChatId === peerId);
+      return byId ? [byId] : [];
+    }
+
+    const lower = clean.toLowerCase();
+    const exact = list.filter((s) => (s.peerLabel ?? "").toLowerCase() === lower);
+    if (exact.length > 0) return exact;
+
+    return list.filter((s) => (s.peerLabel ?? "").toLowerCase().includes(lower));
   }
 }
 

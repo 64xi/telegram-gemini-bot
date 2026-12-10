@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     { command: "help", description: "查看使用帮助与当前状态" },
     { command: "reset", description: "清空多轮对话记忆（保留长期记忆）" },
     { command: "model", description: "查看并一键切换 Gemini 模型" },
-    { command: "persona", description: "录入与一键切换人格（支持按钮切换与 /persona add）" },
+    { command: "persona", description: "人格库、后台切好友人格与按人态度规则（仅管理员）" },
     { command: "think", description: "调节思考深度（low 省钱极速 / medium / high / xhigh）" },
     { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
     { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },

@@ -40,6 +40,13 @@ export interface PersonaItem {
   updatedAt: number;
 }
 
+export interface UserAttitudeRule {
+  userId: number;
+  label?: string;
+  rule: string;
+  updatedAt: number;
+}
+
 export type ReminderKind = "plain" | "ai";
 export type ReminderRepeat =
   | "once"
@@ -91,6 +98,7 @@ export interface StyleBinding {
 }
 
 export interface BusinessLogEntry {
+  senderId?: number;
   senderName: string;
   isBot: boolean;
   text: string;
@@ -101,6 +109,7 @@ export interface BusinessChatState {
   key: string;
   ownerUserId: number;
   peerChatId: number;
+  peerLabel?: string;
   summary: string;
   recentMessages: BusinessLogEntry[];
   pendingOverflow: BusinessLogEntry[];

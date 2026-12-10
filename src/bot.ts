@@ -16,7 +16,7 @@ import {
 } from "./formatting.js";
 import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
-import { PersonaStore } from "./personas.js";
+import { PersonaStore, buildSpeakerIdentityAddendum } from "./personas.js";
 import { estimateUsageCost, formatUsd } from "./pricing.js";
 import {
   ReminderStore,
@@ -172,9 +172,18 @@ function describeBusinessMessageForLog(msg: NonNullable<Context["msg"]>): string
   return text || labels.join(" ");
 }
 
-function formatBusinessTranscript(entries: BusinessLogEntry[]): string {
+function formatBusinessTranscript(entries: BusinessLogEntry[], ownerUserId?: number): string {
   return entries
-    .map((e) => `[${e.isBot ? `AI(${e.senderName})` : e.senderName}]: ${e.text}`)
+    .map((e) => {
+      if (e.isBot) {
+        return `[AI(${e.senderName})]: ${e.text}`;
+      }
+      if (ownerUserId && e.senderId) {
+        const roleTag = e.senderId === ownerUserId ? "主人" : "对方好友";
+        return `[${e.senderName}(${roleTag}, ID:${e.senderId})]: ${e.text}`;
+      }
+      return `[${e.senderName}]: ${e.text}`;
+    })
     .join("\n");
 }
 
@@ -198,7 +207,8 @@ function buildBusinessContextPrompt(
   bizState: BusinessChatState,
   senderName: string,
   question: string,
-  quotedText?: string
+  quotedText?: string,
+  senderId?: number
 ): string {
   const sections: string[] = [];
   if (bizState.summary) {
@@ -206,12 +216,17 @@ function buildBusinessContextPrompt(
   }
   const historyLines = bizState.recentMessages.slice(-80);
   if (historyLines.length > 0) {
-    sections.push(`[近期私聊记录（按时间顺序）]\n${formatBusinessTranscript(historyLines)}`);
+    sections.push(
+      `[近期私聊记录（按时间顺序）]\n${formatBusinessTranscript(historyLines, bizState.ownerUserId)}`
+    );
   }
   if (quotedText) {
     sections.push(`[当前消息引用的内容]\n${quotedText}`);
   }
-  sections.push(`[当前向你提问（来自 ${senderName}）]\n${question}`);
+  const speakerMeta = senderId
+    ? `来自 ${senderName}，身份：${senderId === bizState.ownerUserId ? "你的主人" : "对方好友"}，User ID：${senderId}`
+    : `来自 ${senderName}`;
+  sections.push(`[当前向你提问（${speakerMeta}）]\n${question}`);
   return sections.join("\n\n");
 }
 
@@ -771,6 +786,24 @@ export function createBot({
     return store.resolveSystemPrompt(chatId, config.defaultSystemPrompt, userId, resolvePersonaById);
   };
 
+  const appendSpeakerIdentity = (
+    basePrompt: string,
+    params: {
+      userId?: number;
+      displayName?: string;
+      roleLabel: string;
+    }
+  ): string => {
+    const rule = personas.getRule(params.userId)?.rule ?? null;
+    const addendum = buildSpeakerIdentityAddendum({
+      userId: params.userId,
+      displayName: params.displayName,
+      roleLabel: params.roleLabel,
+      attitudeRule: rule,
+    });
+    return addendum ? `${basePrompt}\n\n${addendum}` : basePrompt;
+  };
+
   const resolveBusinessOwnerId = async (
     ctx: Context,
     businessConnectionId: string
@@ -957,7 +990,6 @@ export function createBot({
       "<b>常用命令：</b>",
       "• /reset — 清空当前多轮对话记忆（保留长期记忆）",
       "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
-      "• /persona — 录入与一键切换人格（支持按钮切换、<code>/persona add 名字 设定</code>，别名 <code>/role</code>、<code>/p</code>）",
       "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
       "• /remind — 定时提醒与每日 AI 早报（如 <code>/remind 30m 拿快递</code>、<code>/remind 每天 09:00 ai 早报</code>）",
@@ -967,6 +999,7 @@ export function createBot({
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
       ...(isAdmin
         ? [
+            "• /persona — 录入与切换人格、后台隐身切好友人格与按 User ID 态度规则（仅管理员，别名 <code>/role</code>、<code>/p</code>）",
             "• /system — 管理全局及指定用户的系统提示词（仅管理员）",
             "• /style — 学习并模仿指定用户的说话方式（仅管理员）",
           ]
@@ -1647,7 +1680,25 @@ export function createBot({
     "删除",
     "global",
     "全局",
+    "biz",
+    "friend",
+    "friends",
+    "好友",
+    "rule",
+    "rules",
+    "attitude",
+    "态度",
+    "规则",
   ]);
+
+  const getBizPeerDisplayName = (biz: BusinessChatState): string => {
+    if (biz.peerLabel?.trim()) return biz.peerLabel.trim();
+    const peerMsg = [...biz.recentMessages]
+      .reverse()
+      .find((m) => !m.isBot && m.senderId === biz.peerChatId);
+    if (peerMsg?.senderName) return peerMsg.senderName;
+    return `好友 ${biz.peerChatId}`;
+  };
 
   const buildPersonaKeyboard = (activePersonaId?: string | null): InlineKeyboard => {
     const keyboard = new InlineKeyboard();
@@ -1666,16 +1717,188 @@ export function createBot({
       !activePersonaId ? "✅ 恢复默认提示词" : "🔄 恢复默认提示词",
       "persona_use:default"
     );
+    keyboard.row();
+    keyboard.text("🤫 后台切好友人格", "persona_biz_list");
+    keyboard.text("🎯 按人态度规则", "persona_rule_list");
     return keyboard;
+  };
+
+  const buildBizFriendsView = (
+    ownerUserId: number
+  ): { html: string; keyboard: InlineKeyboard } => {
+    const chats = store.listBusinessChats(ownerUserId);
+    const keyboard = new InlineKeyboard();
+    const lines = [
+      "🤫 <b>后台静默切换好友人格（对方聊天框零提示）</b>",
+      "<i>在自己和机器人的私聊里操作，对面完全看不到任何指令或回执。</i>",
+      "",
+    ];
+
+    if (chats.length === 0) {
+      lines.push("• <i>（暂未记录到 Business 好友私聊；开启 Business Mode 并和好友发过一条消息后会自动出现在这里）</i>");
+    } else {
+      chats.slice(0, 16).forEach((biz, idx) => {
+        const label = getBizPeerDisplayName(biz);
+        const boundPersona = personas.getById(biz.activePersonaId);
+        const hasRule = Boolean(personas.getRule(biz.peerChatId));
+        lines.push(
+          `${idx + 1}. <b>${escapeHtml(label)}</b>（ID: <code>${biz.peerChatId}</code>）— 人格：${boundPersona ? `🎭 <b>${escapeHtml(boundPersona.name)}</b>` : "⚪ 默认"}${hasRule ? " · 🎯已配态度" : ""}`
+        );
+        const btnLabel = `👤 ${truncateText(label, 12)}（${boundPersona ? truncateText(boundPersona.name, 8) : "默认"}）`;
+        keyboard.text(btnLabel, `persona_biz_chat:${biz.peerChatId}`);
+        if (idx % 2 === 1) {
+          keyboard.row();
+        }
+      });
+      if (Math.min(chats.length, 16) % 2 === 1) {
+        keyboard.row();
+      }
+    }
+
+    lines.push(
+      "",
+      "<b>快捷盲切命令：</b>",
+      "• <code>/p biz 好友名或ID 人格名</code> — 静默切换该好友人格",
+      "• <code>/p biz 好友名或ID off</code> — 静默恢复该好友为默认",
+      "• <code>/p rule 好友名或ID 态度描述</code> — 静默配置该用户的专属态度"
+    );
+    keyboard.text("⬅️ 返回人格面板", "persona_home");
+    return { html: lines.join("\n"), keyboard };
+  };
+
+  const buildBizFriendPersonaView = (
+    ownerUserId: number,
+    peerChatId: number,
+    statusBanner?: string
+  ): { html: string; keyboard: InlineKeyboard } => {
+    const biz = store.getBusinessState(ownerUserId, peerChatId);
+    const label = getBizPeerDisplayName(biz);
+    const activePersona = personas.getById(biz.activePersonaId);
+    const rule = personas.getRule(peerChatId);
+    const list = personas.list();
+
+    const keyboard = new InlineKeyboard();
+    list.forEach((item, idx) => {
+      const btnLabel = biz.activePersonaId === item.id ? `✅ ${item.name}` : `🎭 ${item.name}`;
+      keyboard.text(btnLabel, `persona_biz_set:${peerChatId}:${item.id}`);
+      if (idx % 2 === 1) {
+        keyboard.row();
+      }
+    });
+    if (list.length % 2 === 1) {
+      keyboard.row();
+    }
+    keyboard.text(
+      !biz.activePersonaId ? "✅ 恢复默认" : "🔄 恢复默认",
+      `persona_biz_set:${peerChatId}:default`
+    );
+    keyboard.row();
+    keyboard.text("⬅️ 返回好友列表", "persona_biz_list");
+
+    const lines = [
+      ...(statusBanner ? [statusBanner, ""] : []),
+      `🤫 <b>后台控制好友：${escapeHtml(label)}</b>（ID: <code>${peerChatId}</code>）`,
+      `• 当前专属人格：${activePersona ? `🎭 <b>${escapeHtml(activePersona.name)}</b>` : "⚪ 默认（跟随全局）"}`,
+      `• 专属态度规则：${rule ? `🎯 ${escapeHtml(truncateText(rule.rule, 100))}` : "⚪ 未配置"}`,
+      "",
+      "点击下方按钮即可<b>静默切换</b>（对方聊天框无任何提示）：",
+      `<i>配置此人专属态度：</i><code>/p rule ${peerChatId} 态度描述</code>`,
+    ];
+    return { html: lines.join("\n"), keyboard };
+  };
+
+  const renderUserRulesHtml = (ownerUserId: number): string => {
+    const rules = personas.listRules();
+    const bizByPeer = new Map(store.listBusinessChats(ownerUserId).map((b) => [b.peerChatId, b]));
+    const lines = [
+      `🎯 <b>按 User ID 专属态度规则（共 ${rules.length} 条）</b>`,
+      "<i>独立于人格库，按说话人 User ID 自动叠加生效；在私聊中配置，对方全程不可见。</i>",
+      "",
+    ];
+
+    if (rules.length === 0) {
+      lines.push("• <i>（暂未配置任何按人态度规则）</i>");
+    } else {
+      rules.forEach((item, idx) => {
+        const biz = bizByPeer.get(item.userId);
+        const nameLabel =
+          item.userId === ownerUserId
+            ? "自己（主人）"
+            : biz
+              ? getBizPeerDisplayName(biz)
+              : item.label || "用户";
+        lines.push(
+          `${idx + 1}. <b>${escapeHtml(nameLabel)}</b>（<code>${item.userId}</code>）：${escapeHtml(truncateText(item.rule, 160))}`
+        );
+      });
+    }
+
+    lines.push(
+      "",
+      "<b>管理员用法：</b>",
+      "• <code>/p rule me 对我态度温柔热情、永远偏心夸夸</code> — 给自己配规则",
+      "• <code>/p rule 好友名或UserID 对这个人态度敷衍、喜欢反驳</code> — 给指定用户配规则",
+      "• <code>/p rule del 好友名或UserID</code> — 删除某人规则",
+      "• <code>/p rule clear</code> — 清空全部按人态度规则"
+    );
+    return lines.join("\n");
+  };
+
+  const resolveUserTargetByRef = (
+    ownerUserId: number,
+    ref: string
+  ):
+    | { ok: true; userId: number; label?: string }
+    | { ok: false; errorHtml: string } => {
+    const clean = ref.trim();
+    const lower = clean.toLowerCase();
+    if (["me", "self", "我", "自己", "主人"].includes(lower)) {
+      return { ok: true, userId: ownerUserId, label: "主人" };
+    }
+    if (/^\d+$/.test(clean)) {
+      const uid = Number.parseInt(clean, 10);
+      if (!Number.isSafeInteger(uid) || uid <= 0) {
+        return { ok: false, errorHtml: "⚠️ 无效的数字 User ID。" };
+      }
+      const biz = store.hasBusinessState(ownerUserId, uid)
+        ? store.getBusinessState(ownerUserId, uid)
+        : null;
+      return { ok: true, userId: uid, label: biz ? getBizPeerDisplayName(biz) : undefined };
+    }
+
+    const matches = store.findBusinessChatsByRef(ownerUserId, clean);
+    if (matches.length === 1) {
+      return {
+        ok: true,
+        userId: matches[0].peerChatId,
+        label: getBizPeerDisplayName(matches[0]),
+      };
+    }
+    if (matches.length > 1) {
+      const choices = matches
+        .slice(0, 8)
+        .map((m) => `• <b>${escapeHtml(getBizPeerDisplayName(m))}</b>：<code>${m.peerChatId}</code>`)
+        .join("\n");
+      return {
+        ok: false,
+        errorHtml: `⚠️ 匹配到多位好友，请改用精确数字 User ID 以免配错：\n${choices}`,
+      };
+    }
+    return {
+      ok: false,
+      errorHtml:
+        `⚠️ 在你的 Business 好友记录中未找到「<code>${escapeHtml(clean)}</code>」。\n` +
+        "请发送 <code>/p biz</code> 查看好友准确昵称与数字 User ID，或直接填数字 User ID。",
+    };
   };
 
   const renderPersonaOverviewHtml = (params: {
     activePersonaId?: string | null;
     effectivePersonaName?: string;
-    isAdmin: boolean;
     scopeLabel?: string;
   }): string => {
     const list = personas.list();
+    const ruleCount = personas.listRules().length;
     const activeItem = personas.getById(params.activePersonaId);
     const activeLine = activeItem
       ? `🎭 <b>${escapeHtml(activeItem.name)}</b>（当前${params.scopeLabel ?? "会话"}专属）`
@@ -1684,7 +1907,7 @@ export function createBot({
         : "⚪ 默认系统提示词";
 
     const lines = [
-      `🎭 <b>人格库与切换（共 ${list.length} 个）</b>`,
+      `🎭 <b>人格库与切换（共 ${list.length} 个｜按人态度规则 ${ruleCount} 条）</b>`,
       `当前生效：${activeLine}`,
       "",
     ];
@@ -1701,18 +1924,13 @@ export function createBot({
 
     lines.push(
       "",
-      "<b>常用操作：</b>",
-      "• 点下方按钮，或发 <code>/persona 名字/编号</code> — 一键切换人格",
-      "• <code>/persona show 名字/编号</code> — 查看完整人设内容",
-      "• <code>/persona off</code> — 切回默认提示词"
+      "<b>管理员操作（仅管理员可用）：</b>",
+      "• 点按钮或发 <code>/p 名字/编号</code> — 切换当前会话人格（<code>/p off</code> 恢复默认）",
+      "• <code>/p biz</code> / <code>/p biz 好友名 人格名</code> — <b>私聊后台隐身切好友人格</b>（对面无感知）",
+      "• <code>/p rule UserID或好友名 态度描述</code> — <b>按人叠加专属态度</b>（独立于人格）",
+      "• <code>/p add 名字 人设内容</code> — 录入或更新人格（支持换行 / 回复消息录入）",
+      "• <code>/p show 名字</code> / <code>/p del 名字</code> / <code>/p global 名字|off</code>"
     );
-    if (params.isAdmin) {
-      lines.push(
-        "• <code>/persona add 名字 人设内容</code> — 录入或更新人格（支持换行，也支持回复一条消息发 <code>/persona add 名字</code>）",
-        "• <code>/persona del 名字/编号</code> — 删除指定人格",
-        "• <code>/persona global 名字/off</code> — 设置/取消全局默认人格"
-      );
-    }
     return lines.join("\n");
   };
 
@@ -1728,6 +1946,11 @@ export function createBot({
     setActivePersonaId: (personaId: string | null) => void;
     sendReply: (htmlText: string, keyboard?: InlineKeyboard) => Promise<void>;
   }): Promise<void> => {
+    if (!params.isAdmin) {
+      await params.sendReply("⛔ 仅管理员可管理人格与按人态度规则。");
+      return;
+    }
+
     const arg = params.rawArg.trim();
     const withKeyboard = (activeId?: string | null) =>
       params.supportsButtons ? buildPersonaKeyboard(activeId) : undefined;
@@ -1738,7 +1961,6 @@ export function createBot({
         renderPersonaOverviewHtml({
           activePersonaId: activeId,
           effectivePersonaName: params.getEffectivePersonaName(),
-          isAdmin: params.isAdmin,
           scopeLabel: params.scopeLabel,
         }),
         withKeyboard(activeId)
@@ -1751,11 +1973,147 @@ export function createBot({
     const sub = subRaw.toLowerCase();
     const rest = (parsed?.[2] ?? "").trim();
 
-    if (["add", "new", "save", "edit", "录入", "新增", "保存"].includes(sub)) {
-      if (!params.isAdmin) {
-        await params.sendReply("⛔ 仅管理员可录入或修改人格库（你可以直接点击按钮或发 <code>/persona 名字</code> 切换已有的人格）。");
+    // 1. 私聊后台静默切换好友人格：/p biz [好友名/ID] [人格名/off]
+    if (["biz", "friend", "friends", "好友"].includes(sub)) {
+      if (!rest) {
+        const view = buildBizFriendsView(params.actorUserId);
+        await params.sendReply(view.html, params.supportsButtons ? view.keyboard : undefined);
         return;
       }
+
+      const bizMatch = rest.match(/^(\S+)(?:[ \t\r\n]+([\s\S]+))?$/);
+      const targetRef = (bizMatch?.[1] ?? "").trim();
+      const personaArg = (bizMatch?.[2] ?? "").trim();
+      const targetResolved = resolveUserTargetByRef(params.actorUserId, targetRef);
+      if (!targetResolved.ok) {
+        await params.sendReply(targetResolved.errorHtml);
+        return;
+      }
+
+      const peerChatId = targetResolved.userId;
+      if (!personaArg) {
+        const view = buildBizFriendPersonaView(params.actorUserId, peerChatId);
+        await params.sendReply(view.html, params.supportsButtons ? view.keyboard : undefined);
+        return;
+      }
+
+      const peerName =
+        targetResolved.label ??
+        getBizPeerDisplayName(store.getBusinessState(params.actorUserId, peerChatId));
+
+      if (["off", "reset", "default", "默认", "关闭", "恢复默认"].includes(personaArg.toLowerCase())) {
+        store.setBusinessPersona(params.actorUserId, peerChatId, null);
+        const view = buildBizFriendPersonaView(
+          params.actorUserId,
+          peerChatId,
+          `✅ 已静默将好友 <b>${escapeHtml(peerName)}</b>（<code>${peerChatId}</code>）恢复为默认提示词（对方聊天框无任何提示）。`
+        );
+        await params.sendReply(view.html, params.supportsButtons ? view.keyboard : undefined);
+        return;
+      }
+
+      const persona = personas.findByRef(personaArg);
+      if (!persona) {
+        await params.sendReply(
+          `⚠️ 未找到人格 <code>${escapeHtml(personaArg)}</code>，请先用 <code>/p list</code> 查看已录入人格。`
+        );
+        return;
+      }
+
+      store.setBusinessPersona(params.actorUserId, peerChatId, persona.id, targetResolved.label);
+      const view = buildBizFriendPersonaView(
+        params.actorUserId,
+        peerChatId,
+        `✅ 已静默将好友 <b>${escapeHtml(peerName)}</b>（<code>${peerChatId}</code>）切换为人格：🎭 <b>${escapeHtml(persona.name)}</b>（对方聊天框无任何提示）。`
+      );
+      await params.sendReply(view.html, params.supportsButtons ? view.keyboard : undefined);
+      return;
+    }
+
+    // 2. 按 User ID 独立配置专属态度规则：/p rule ...
+    if (["rule", "rules", "attitude", "态度", "规则"].includes(sub)) {
+      if (!rest || ["list", "ls", "列表"].includes(rest.toLowerCase())) {
+        const backBtn = params.supportsButtons
+          ? new InlineKeyboard().text("🤫 后台好友列表", "persona_biz_list").text("⬅️ 返回人格面板", "persona_home")
+          : undefined;
+        await params.sendReply(renderUserRulesHtml(params.actorUserId), backBtn);
+        return;
+      }
+
+      const ruleParsed = rest.match(/^(\S+)(?:[ \t\r\n]+([\s\S]+))?$/);
+      const rSub = (ruleParsed?.[1] ?? "").toLowerCase();
+      const rRest = (ruleParsed?.[2] ?? "").trim();
+
+      if (["clear", "resetall", "清空"].includes(rSub)) {
+        const count = personas.clearRules();
+        await params.sendReply(`🧹 已清空全部 <b>${count}</b> 条按人态度规则。`);
+        return;
+      }
+
+      if (["del", "rm", "delete", "remove", "off", "删除"].includes(rSub)) {
+        if (!rRest) {
+          await params.sendReply("⚠️ 请提供要删除规则的用户 ID 或好友名，例如：<code>/p rule del 123456789</code>");
+          return;
+        }
+        const resolved = resolveUserTargetByRef(params.actorUserId, rRest);
+        if (!resolved.ok) {
+          await params.sendReply(resolved.errorHtml);
+          return;
+        }
+        const removed = personas.removeRule(resolved.userId);
+        if (!removed) {
+          await params.sendReply(`⚠️ 用户 <code>${resolved.userId}</code> 当前没有配置专属态度规则。`);
+          return;
+        }
+        await params.sendReply(
+          `🗑️ 已删除 <b>${escapeHtml(resolved.label ?? removed.label ?? "用户")}</b>（<code>${resolved.userId}</code>）的专属态度规则。`
+        );
+        return;
+      }
+
+      const targetRef = (ruleParsed?.[1] ?? "").trim();
+      const ruleBody = rRest || (params.repliedText ?? "").trim();
+      if (!targetRef || !ruleBody) {
+        await params.sendReply(
+          [
+            "⚠️ 请提供目标 User ID（或好友名 / <code>me</code>）以及态度规则内容：",
+            "• <code>/p rule me 这是你的主人，态度温柔热情、永远偏心夸夸</code>",
+            "• <code>/p rule 123456789 对这个人态度高冷敷衍、喜欢唱反调反驳</code>",
+            "• <code>/p rule 小美 对她态度傲娇但嘴硬心软</code>",
+          ].join("\n")
+        );
+        return;
+      }
+
+      const resolved = resolveUserTargetByRef(params.actorUserId, targetRef);
+      if (!resolved.ok) {
+        await params.sendReply(resolved.errorHtml);
+        return;
+      }
+
+      try {
+        const saved = personas.upsertRule(resolved.userId, ruleBody, resolved.label);
+        const displayLabel = resolved.label ?? saved.item.label ?? "用户";
+        await params.sendReply(
+          [
+            saved.updated
+              ? `✅ 已更新 <b>${escapeHtml(displayLabel)}</b>（<code>${resolved.userId}</code>）的专属态度规则：`
+              : `✅ 已新增 <b>${escapeHtml(displayLabel)}</b>（<code>${resolved.userId}</code>）的专属态度规则：`,
+            "",
+            escapeHtml(saved.item.rule),
+            "",
+            "<i>💡 该规则独立于人格库，会在该用户发言时自动叠加生效；随时可用 <code>/p rule del " +
+              `${resolved.userId}</code> 删除。</i>`,
+          ].join("\n")
+        );
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        await params.sendReply(`⚠️ ${escapeHtml(msg)}`);
+      }
+      return;
+    }
+
+    if (["add", "new", "save", "edit", "录入", "新增", "保存"].includes(sub)) {
       const addMatch = rest.match(/^(\S+)(?:[ \t\r\n]+([\s\S]+))?$/);
       const name = (addMatch?.[1] ?? "").trim();
       const promptBody = (addMatch?.[2] ?? "").trim() || (params.repliedText ?? "").trim();
@@ -1804,10 +2162,6 @@ export function createBot({
     }
 
     if (["del", "rm", "delete", "remove", "删除"].includes(sub)) {
-      if (!params.isAdmin) {
-        await params.sendReply("⛔ 仅管理员可删除人格库中的人格。");
-        return;
-      }
       if (!rest) {
         await params.sendReply("⚠️ 请指定要删除的人格名称或编号，例如：<code>/persona del 猫娘</code> 或 <code>/persona del 1</code>");
         return;
@@ -1861,10 +2215,6 @@ export function createBot({
     }
 
     if (["global", "全局"].includes(sub)) {
-      if (!params.isAdmin) {
-        await params.sendReply("⛔ 仅管理员可设置全局默认人格。");
-        return;
-      }
       if (!rest) {
         const globalId = store.getGlobalPersonaId();
         const globalItem = personas.getById(globalId);
@@ -1903,7 +2253,7 @@ export function createBot({
     if (!target) {
       const activeId = params.getActivePersonaId() ?? null;
       await params.sendReply(
-        `⚠️ 未找到人格 <code>${escapeHtml(targetRef)}</code>。\n请发 <code>/persona</code> 查看已录入的人格列表${params.isAdmin ? "，或用 <code>/persona add 名字 设定</code> 录入新人格" : ""}。`,
+        `⚠️ 未找到人格 <code>${escapeHtml(targetRef)}</code>。\n请发 <code>/persona</code> 查看已录入的人格列表，或用 <code>/persona add 名字 设定</code> 录入新人格。`,
         withKeyboard(activeId)
       );
       return;
@@ -1922,8 +2272,11 @@ export function createBot({
   };
 
   bot.command(["persona", "role", "p"], async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.reply("⛔ 仅管理员可管理人格与按人态度规则。");
+      return;
+    }
     const actorId = ctx.from?.id ?? ctx.chat.id;
-    const isAdmin = isUserAdmin(config, ctx.from?.id);
     const repliedText = (
       ctx.message?.reply_to_message?.text ??
       ctx.message?.reply_to_message?.caption ??
@@ -1932,7 +2285,7 @@ export function createBot({
     await handlePersonaSubcommand({
       rawArg: ctx.match?.trim() ?? "",
       actorUserId: actorId,
-      isAdmin,
+      isAdmin: true,
       repliedText,
       supportsButtons: true,
       getActivePersonaId: () => store.get(ctx.chat.id).activePersonaId,
@@ -1949,7 +2302,135 @@ export function createBot({
     });
   });
 
+  bot.callbackQuery("persona_home", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    const activeId = store.get(chatId).activePersonaId ?? null;
+    const html = renderPersonaOverviewHtml({
+      activePersonaId: activeId,
+      effectivePersonaName: resolveEffectivePrompt(chatId, ctx.from?.id).personaName,
+    });
+    await ctx
+      .editMessageText(html, {
+        parse_mode: "HTML",
+        reply_markup: buildPersonaKeyboard(activeId),
+      })
+      .catch(() => undefined);
+  });
+
+  bot.callbackQuery("persona_rule_list", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const adminId = ctx.from?.id ?? ctx.chat?.id;
+    if (!adminId) return;
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    const kb = new InlineKeyboard()
+      .text("🤫 后台好友列表", "persona_biz_list")
+      .text("⬅️ 返回人格面板", "persona_home");
+    await ctx
+      .editMessageText(renderUserRulesHtml(adminId), {
+        parse_mode: "HTML",
+        reply_markup: kb,
+      })
+      .catch(() => undefined);
+  });
+
+  bot.callbackQuery("persona_biz_list", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const adminId = ctx.from?.id ?? ctx.chat?.id;
+    if (!adminId) return;
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    const view = buildBizFriendsView(adminId);
+    await ctx
+      .editMessageText(view.html, {
+        parse_mode: "HTML",
+        reply_markup: view.keyboard,
+      })
+      .catch(() => undefined);
+  });
+
+  bot.callbackQuery(/^persona_biz_chat:(-?\d+)$/, async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const adminId = ctx.from?.id ?? ctx.chat?.id;
+    const peerChatId = Number.parseInt(ctx.match[1], 10);
+    if (!adminId || !Number.isSafeInteger(peerChatId)) return;
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    const view = buildBizFriendPersonaView(adminId, peerChatId);
+    await ctx
+      .editMessageText(view.html, {
+        parse_mode: "HTML",
+        reply_markup: view.keyboard,
+      })
+      .catch(() => undefined);
+  });
+
+  bot.callbackQuery(/^persona_biz_set:(-?\d+):(default|p\d+)$/, async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const adminId = ctx.from?.id ?? ctx.chat?.id;
+    const peerChatId = Number.parseInt(ctx.match[1], 10);
+    const target = ctx.match[2];
+    if (!adminId || !Number.isSafeInteger(peerChatId)) return;
+
+    const peerName = getBizPeerDisplayName(store.getBusinessState(adminId, peerChatId));
+    if (target === "default") {
+      store.setBusinessPersona(adminId, peerChatId, null);
+      await ctx.answerCallbackQuery({ text: `🤫 已静默恢复「${peerName}」为默认` }).catch(() => undefined);
+      const view = buildBizFriendPersonaView(
+        adminId,
+        peerChatId,
+        `✅ 已静默将好友 <b>${escapeHtml(peerName)}</b> 恢复为默认提示词（对方无任何提示）。`
+      );
+      await ctx
+        .editMessageText(view.html, {
+          parse_mode: "HTML",
+          reply_markup: view.keyboard,
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const item = personas.getById(target);
+    if (!item) {
+      await ctx.answerCallbackQuery({ text: "⚠️ 该人格已被删除", show_alert: true }).catch(() => undefined);
+      return;
+    }
+
+    store.setBusinessPersona(adminId, peerChatId, item.id);
+    await ctx.answerCallbackQuery({ text: `🤫 已静默切换「${peerName}」→ ${item.name}` }).catch(() => undefined);
+    const view = buildBizFriendPersonaView(
+      adminId,
+      peerChatId,
+      `✅ 已静默将好友 <b>${escapeHtml(peerName)}</b> 切换为人格：🎭 <b>${escapeHtml(item.name)}</b>（对方无任何提示）。`
+    );
+    await ctx
+      .editMessageText(view.html, {
+        parse_mode: "HTML",
+        reply_markup: view.keyboard,
+      })
+      .catch(() => undefined);
+  });
+
   bot.callbackQuery(/^persona_use:(default|p\d+)$/, async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
     const target = ctx.match[1];
     const chatId = ctx.chat?.id;
     if (!chatId) {
@@ -1957,14 +2438,12 @@ export function createBot({
       return;
     }
 
-    const isAdmin = isUserAdmin(config, ctx.from?.id);
     if (target === "default") {
       store.setActivePersona(chatId, null);
       await ctx.answerCallbackQuery({ text: "🔄 已恢复默认提示词" }).catch(() => undefined);
       const html = renderPersonaOverviewHtml({
         activePersonaId: null,
         effectivePersonaName: resolveEffectivePrompt(chatId, ctx.from?.id).personaName,
-        isAdmin,
       });
       await ctx
         .editMessageText(html, {
@@ -2807,7 +3286,14 @@ export function createBot({
     const userId = chosen.from.id;
     const state = store.get(userId);
     const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(userId, userId);
-    const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
+    const baseSystemPrompt = appendSpeakerIdentity(
+      buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories),
+      {
+        userId,
+        displayName: formatBusinessSenderName(chosen.from, userId),
+        roleLabel: isUserAdmin(config, userId) ? "主人（管理员）" : "用户",
+      }
+    );
     const styleAddendum = await resolveStyleAddendum(state.style, userId, state.model);
     const styledPrompt = styleAddendum
       ? `${baseSystemPrompt}\n\n${styleAddendum}`
@@ -3013,7 +3499,21 @@ export function createBot({
       userId,
       bizStatePre?.activePersonaId
     );
-    const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories);
+    const guestRoleLabel = linkedBiz
+      ? userId === linkedBiz.ownerUserId
+        ? "你的主人"
+        : "对方好友"
+      : isUserAdmin(config, userId)
+        ? "主人（管理员）"
+        : "用户";
+    const baseSystemPrompt = appendSpeakerIdentity(
+      buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories),
+      {
+        userId,
+        displayName: formatBusinessSenderName(msg.from, linkedBiz?.ownerUserId ?? userId),
+        roleLabel: guestRoleLabel,
+      }
+    );
     const guestStyleAddendum = await resolveStyleAddendum(
       bizStatePre?.style ?? state.style,
       userId,
@@ -3077,7 +3577,8 @@ export function createBot({
           bizState,
           callerName,
           baseQuestion,
-          quotedText || undefined
+          quotedText || undefined,
+          userId
         );
       } else if (quotedText && !(urls.allUrls.length > 0 && (!rawText || isBareUrlText(rawText)))) {
         promptText = `[引用的聊天消息：${quotedText}]\n\n${rawText || "请根据上方引用的消息回复。"}`;
@@ -3135,6 +3636,7 @@ export function createBot({
         const guestLog = describeBusinessMessageForLog(msg);
         if (guestLog) {
           store.appendBusinessMessage(linkedBiz.ownerUserId, linkedBiz.peerChatId, {
+            senderId: userId,
             senderName: callerName,
             isBot: false,
             text: guestLog,
@@ -3232,7 +3734,18 @@ export function createBot({
         const userMemories =
           memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
         const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(chatId, ctx.from?.id);
-        const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
+        const baseSystemPrompt = appendSpeakerIdentity(
+          buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories),
+          {
+            userId: ctx.from?.id,
+            displayName: ctx.from ? formatBusinessSenderName(ctx.from, memoryOwnerId) : undefined,
+            roleLabel: isUserAdmin(config, ctx.from?.id)
+              ? "主人（管理员）"
+              : isGroupChat(ctx)
+                ? "群成员"
+                : "用户",
+          }
+        );
         const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
         const styledPrompt = styleAddendum
           ? `${baseSystemPrompt}\n\n${styleAddendum}`
@@ -3383,16 +3896,27 @@ export function createBot({
       isReplyToBot || matchesBusinessTrigger(rawText, ctx.me.username, config.businessTriggers);
 
     const logText = describeBusinessMessageForLog(msg);
+    const peerLabel =
+      [msg.chat.first_name, msg.chat.last_name].filter(Boolean).join(" ").trim() ||
+      (msg.chat.username ? `@${msg.chat.username}` : undefined);
 
     // 平时正常私聊：静默记录原文缓冲（及已关注用户的说话样本），不调 Gemini，零费用
     if (!isTriggered) {
       if (logText) {
-        store.appendBusinessMessage(ownerUserId, peerChatId, {
-          senderName,
-          isBot: false,
-          text: logText,
-          timestamp: Date.now(),
-        });
+        store.appendBusinessMessage(
+          ownerUserId,
+          peerChatId,
+          {
+            senderId: msg.from?.id,
+            senderName,
+            isBot: false,
+            text: logText,
+            timestamp: Date.now(),
+          },
+          peerLabel
+        );
+      } else if (peerLabel) {
+        store.touchBusinessPeerLabel(ownerUserId, peerChatId, peerLabel);
       }
       if (rawText) {
         maybeRecordWatchedSample(msg.from, rawText, ownerUserId);
@@ -3647,7 +4171,12 @@ export function createBot({
             ownerState.model
           );
           const styledBase = styleAddendum ? `${withMemory}\n\n${styleAddendum}` : withMemory;
-          const businessRolePrompt = `${styledBase}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」，请结合上下文自然、简明地回应当前提问，不要机械复述聊天记录。`;
+          const withSpeaker = appendSpeakerIdentity(styledBase, {
+            userId: msg.from?.id,
+            displayName: senderName,
+            roleLabel: msg.from?.id === ownerUserId ? "你的主人" : "对方好友",
+          });
+          const businessRolePrompt = `${withSpeaker}\n\n[聊天助手说明] 你正在两位好友的私聊中作为聊天助手接话。你会看到「前情提要」和「近期私聊记录」（其中已标注谁是「主人」、谁是「对方好友」及对应 User ID），请结合上下文与当前说话人身份自然、简明地回应，不要机械复述聊天记录。`;
           const effectiveSystemPrompt = ownerState.stickerEnabled
             ? `${businessRolePrompt}\n\n${stickers.buildPromptAddendum("chat")}`
             : businessRolePrompt;
@@ -3656,7 +4185,8 @@ export function createBot({
             bizState,
             senderName,
             effectiveQuestion,
-            quotedText || undefined
+            quotedText || undefined,
+            msg.from?.id
           );
 
           let lastEditTime = 0;
@@ -3735,12 +4265,20 @@ export function createBot({
 
           // 把本轮触发消息和机器人回复都记入共享原文缓冲，方便后续追问
           if (logText) {
-            store.appendBusinessMessage(ownerUserId, peerChatId, {
-              senderName,
-              isBot: false,
-              text: logText,
-              timestamp: Date.now(),
-            });
+            store.appendBusinessMessage(
+              ownerUserId,
+              peerChatId,
+              {
+                senderId: msg.from?.id,
+                senderName,
+                isBot: false,
+                text: logText,
+                timestamp: Date.now(),
+              },
+              peerLabel
+            );
+          } else if (peerLabel) {
+            store.touchBusinessPeerLabel(ownerUserId, peerChatId, peerLabel);
           }
           if (cleanedQuestion) {
             maybeRecordWatchedSample(msg.from, cleanedQuestion, ownerUserId);
