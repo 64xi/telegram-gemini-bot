@@ -55,7 +55,8 @@ export type ReminderRepeat =
   | "cn_offday"
   | "weekday"
   | "weekend"
-  | "weekly";
+  | "weekly"
+  | "monthly";
 
 export interface ReminderItem {
   id: number;
@@ -68,6 +69,8 @@ export interface ReminderItem {
   dailyTime?: string;
   /** 仅 repeat === "weekly" 时使用，0=周日..6=周六 */
   daysOfWeek?: number[];
+  /** 仅 repeat === "monthly" 时使用，1..31 表示几号，-1 表示每月最后一天（月底） */
+  daysOfMonth?: number[];
   nextRunAt: number;
   createdAt: number;
 }

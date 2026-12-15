@@ -1237,6 +1237,7 @@ export function createBot({
         "• <code>/remind 工作日 09:00 打卡</code>（自动按<b>中国大陆法定节假日 + 调休补班</b>！）",
         "• <code>/remind 休息日 10:00 睡懒觉</code> / <code>/remind 周一至周五 09:00 写日报</code> / <code>/remind 周末 10:00 跑步</code>",
         "• <code>/remind 每周一三五 20:00 健身</code> / <code>/remind 每周五 17:30 交周报</code>",
+        "• <code>/remind 每月1号 09:00 交房租</code> / <code>/remind 每月1,15日 10:00 对账</code> / <code>/remind 每月月底 18:00 写月报</code>",
         "• <code>/remind 工作日 08:30 ai 联网汇总今日 AI 科技热点</code>（加 <code>ai</code> 到点由 Gemini 自动生成）",
         "• <code>/remind del 1</code> 删除 / <code>/remind clear</code> 清空"
       );
@@ -1284,7 +1285,7 @@ export function createBot({
     if (!spec) {
       await params.sendReply(
         "⚠️ 未能识别提醒时间或时间已过期。\n" +
-          "示例：<code>/remind 30m 拿快递</code>、<code>/remind 工作日 09:00 打卡</code>、<code>/remind 每周一三五 20:00 健身</code>、<code>/remind 每天 09:00 ai 联网总结今日热点</code>"
+          "示例：<code>/remind 30m 拿快递</code>、<code>/remind 工作日 09:00 打卡</code>、<code>/remind 每周一三五 20:00 健身</code>、<code>/remind 每月1号 09:00 交房租</code>、<code>/remind 每月月底 18:00 写月报</code>、<code>/remind 每天 09:00 ai 联网总结今日热点</code>"
       );
       return;
     }
@@ -1299,6 +1300,7 @@ export function createBot({
         text: spec.text,
         dailyTime: spec.dailyTime,
         daysOfWeek: spec.daysOfWeek,
+        daysOfMonth: spec.daysOfMonth,
         nextRunAt: spec.nextRunAt,
       });
 

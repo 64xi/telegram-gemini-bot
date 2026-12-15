@@ -36,6 +36,7 @@ import { PersonaStore, buildSpeakerIdentityAddendum } from "../src/personas.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
 import {
   ReminderStore,
+  formatRepeatBadge,
   formatZonedDateTime,
   parseReminderSpec,
   shouldEnableSearchForAiReminder,
@@ -2022,6 +2023,59 @@ describe("StickerCatalog & intent utilities", () => {
     expect(weekly?.repeat).toBe("weekly");
     expect(weekly?.daysOfWeek).toEqual([1, 3, 5]);
     expect(formatZonedDateTime(weekly!.nextRunAt, "Asia/Shanghai")).toBe("2026-10-09 20:00");
+  });
+
+  it("supports monthly reminders (single day, multi-day, spaced syntax, month-end, and 31st clamping in Feb/Apr)", () => {
+    // 2026-01-31 10:00+08:00 == 2026-01-31T02:00:00Z
+    const jan31Morning = Date.parse("2026-01-31T02:00:00Z");
+
+    // 1. 每月1号 09:00 -> 2026-02-01 09:00
+    const firstOfMonth = parseReminderSpec("每月1号 09:00 交房租", jan31Morning, "Asia/Shanghai");
+    expect(firstOfMonth?.repeat).toBe("monthly");
+    expect(firstOfMonth?.daysOfMonth).toEqual([1]);
+    expect(formatRepeatBadge(firstOfMonth!)).toBe("🔁 每月1日 09:00");
+    expect(formatZonedDateTime(firstOfMonth!.nextRunAt, "Asia/Shanghai")).toBe("2026-02-01 09:00");
+
+    // 2. 带空格写法 + 多日期：每月 1,15日 10:00 对账 -> 先到 2026-02-01 10:00
+    const multiDay = parseReminderSpec("每月 1,15日 10:00 对账", jan31Morning, "Asia/Shanghai");
+    expect(multiDay?.repeat).toBe("monthly");
+    expect(multiDay?.daysOfMonth).toEqual([1, 15]);
+    expect(formatRepeatBadge(multiDay!)).toBe("🔁 每月1日、15日 10:00");
+    expect(formatZonedDateTime(multiDay!.nextRunAt, "Asia/Shanghai")).toBe("2026-02-01 10:00");
+
+    // 3. 每月31号 09:00（1月31日10:00已过09:00 -> 自动落入2月最后一天 2026-02-28 09:00）
+    const day31 = parseReminderSpec("每月31号 09:00 交话费", jan31Morning, "Asia/Shanghai");
+    expect(day31?.daysOfMonth).toEqual([31]);
+    expect(formatZonedDateTime(day31!.nextRunAt, "Asia/Shanghai")).toBe("2026-02-28 09:00");
+
+    // 4. 每月月底 18:00 写月报（1月31日10:00未过18:00 -> 当天 2026-01-31 18:00；触发后推进到 2026-02-28 18:00）
+    const dataDir = createTempDir();
+    const store = new ReminderStore({ dataDir, timeZone: "Asia/Shanghai" });
+    const monthEnd = parseReminderSpec("每月月底 18:00 写月报", jan31Morning, "Asia/Shanghai");
+    expect(monthEnd?.repeat).toBe("monthly");
+    expect(monthEnd?.daysOfMonth).toEqual([-1]);
+    expect(formatRepeatBadge(monthEnd!)).toBe("🔁 每月月底 18:00");
+    expect(formatZonedDateTime(monthEnd!.nextRunAt, "Asia/Shanghai")).toBe("2026-01-31 18:00");
+
+    store.add({
+      chatId: 111,
+      userId: 111,
+      kind: monthEnd!.kind,
+      repeat: monthEnd!.repeat,
+      text: monthEnd!.text,
+      dailyTime: monthEnd!.dailyTime,
+      daysOfMonth: monthEnd!.daysOfMonth,
+      nextRunAt: monthEnd!.nextRunAt,
+    });
+    const dueJan = store.takeDue(monthEnd!.nextRunAt);
+    expect(dueJan).toHaveLength(1);
+    const nextAfterJan = store.listByUser(111)[0];
+    expect(formatZonedDateTime(nextAfterJan.nextRunAt, "Asia/Shanghai")).toBe("2026-02-28 18:00");
+
+    // 2028 闰年2月 -> 应准确落在 2028-02-29 18:00
+    const feb2028 = Date.parse("2028-02-01T02:00:00Z");
+    const leapMonthEnd = parseReminderSpec("每月 最后一天 18:00 闰年对账", feb2028, "Asia/Shanghai");
+    expect(formatZonedDateTime(leapMonthEnd!.nextRunAt, "Asia/Shanghai")).toBe("2028-02-29 18:00");
   });
 
   it("sanitizes style samples and parses distilled JSON safely", () => {

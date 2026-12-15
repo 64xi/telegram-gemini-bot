@@ -9,6 +9,7 @@ export interface ParsedReminderSpec {
   text: string;
   dailyTime?: string;
   daysOfWeek?: number[];
+  daysOfMonth?: number[];
   nextRunAt: number;
 }
 
@@ -100,7 +101,9 @@ export function formatZonedDateTime(utcMs: number, timeZone: string): string {
   return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}`;
 }
 
-export function formatRepeatBadge(item: Pick<ReminderItem, "repeat" | "dailyTime" | "daysOfWeek">): string {
+export function formatRepeatBadge(
+  item: Pick<ReminderItem, "repeat" | "dailyTime" | "daysOfWeek" | "daysOfMonth">
+): string {
   const time = item.dailyTime ?? "";
   switch (item.repeat) {
     case "daily":
@@ -120,9 +123,19 @@ export function formatRepeatBadge(item: Pick<ReminderItem, "repeat" | "dailyTime
         .join("、");
       return `🔁 每${days || "周"} ${time}`;
     }
+    case "monthly": {
+      const days = (item.daysOfMonth ?? [])
+        .map((d) => (d === -1 ? "月底" : `${d}日`))
+        .join("、");
+      return `🔁 每月${days || ""} ${time}`;
+    }
     default:
       return "⏰ 单次";
   }
+}
+
+function getDaysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
 function matchesRepeatDate(
@@ -131,7 +144,8 @@ function matchesRepeatDate(
   month: number,
   day: number,
   calendar?: CnHolidayCalendar,
-  daysOfWeek?: number[]
+  daysOfWeek?: number[],
+  daysOfMonth?: number[]
 ): boolean {
   const dow = getDayOfWeek(year, month, day);
   switch (repeat) {
@@ -143,6 +157,14 @@ function matchesRepeatDate(
       return dow === 0 || dow === 6;
     case "weekly":
       return Array.isArray(daysOfWeek) && daysOfWeek.includes(dow);
+    case "monthly": {
+      if (!Array.isArray(daysOfMonth) || daysOfMonth.length === 0) return false;
+      const lastDay = getDaysInMonth(year, month);
+      return daysOfMonth.some((target) => {
+        if (target === -1) return day === lastDay;
+        return day === Math.min(target, lastDay);
+      });
+    }
     case "cn_workday":
       return calendar ? calendar.isWorkday(year, month, day) : dow >= 1 && dow <= 5;
     case "cn_offday":
@@ -158,7 +180,8 @@ export function computeNextRecurringRunAt(
   afterUtcMs: number,
   timeZone: string,
   calendar?: CnHolidayCalendar,
-  daysOfWeek?: number[]
+  daysOfWeek?: number[],
+  daysOfMonth?: number[]
 ): number {
   const [hourStr, minuteStr] = dailyTime.split(":");
   const hour = Number.parseInt(hourStr, 10);
@@ -171,7 +194,7 @@ export function computeNextRecurringRunAt(
     const month = d.getUTCMonth() + 1;
     const day = d.getUTCDate();
 
-    if (!matchesRepeatDate(repeat, year, month, day, calendar, daysOfWeek)) {
+    if (!matchesRepeatDate(repeat, year, month, day, calendar, daysOfWeek, daysOfMonth)) {
       continue;
     }
 
@@ -219,9 +242,63 @@ function parseWeeklyToken(raw: string): number[] | null {
   return Array.from(set).sort((a, b) => a - b);
 }
 
+function parseMonthlyDaySpec(rawSpec: string): number[] | null {
+  const cleaned = rawSpec.trim().toLowerCase();
+  if (!cleaned) return null;
+  if (["月底", "月末", "最后一天", "末日", "last", "end"].includes(cleaned)) {
+    return [-1];
+  }
+  if (["月初", "初一", "首日", "第一天"].includes(cleaned)) {
+    return [1];
+  }
+
+  // 支持：1号 / 15日 / 1,15号 / 1、15、28日 / 1号、15号 / 15
+  const parts = cleaned
+    .split(/[、,，/]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const set = new Set<number>();
+  for (const part of parts) {
+    if (["月底", "月末", "最后一天", "末日", "last", "end"].includes(part)) {
+      set.add(-1);
+      continue;
+    }
+    const m = part.match(/^(\d{1,2})(?:号|日|st|nd|rd|th)?$/i);
+    if (!m) return null;
+    const day = Number.parseInt(m[1], 10);
+    if (!Number.isSafeInteger(day) || day < 1 || day > 31) return null;
+    set.add(day);
+  }
+
+  const days = Array.from(set).sort((a, b) => {
+    // 把月底(-1)排在数字日期后面，方便展示（如 15日、月底）
+    if (a === -1) return 1;
+    if (b === -1) return -1;
+    return a - b;
+  });
+  return days.length > 0 ? days : null;
+}
+
+function parseMonthlyToken(raw: string): number[] | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (["月底", "月末", "每月月底", "每月月末", "每个月月底", "每个月月末", "每月最后一天", "每个月最后一天"].includes(lower)) {
+    return [-1];
+  }
+  if (["月初", "每月初", "每个月初"].includes(lower)) {
+    return [1];
+  }
+
+  const m = trimmed.match(/^(?:(?:每逢?|逢)个?月|monthly)(.+)$/i);
+  if (!m) return null;
+  return parseMonthlyDaySpec(m[1]);
+}
+
 function parseRepeatToken(
   token: string
-): { repeat: Exclude<ReminderRepeat, "once">; daysOfWeek?: number[] } | null {
+): { repeat: Exclude<ReminderRepeat, "once">; daysOfWeek?: number[]; daysOfMonth?: number[] } | null {
   const normalized = token.trim().toLowerCase();
   if (["每天", "每日", "daily"].includes(normalized)) {
     return { repeat: "daily" };
@@ -245,6 +322,12 @@ function parseRepeatToken(
   }
   if (["周末", "每周末", "双休日", "weekend", "weekends"].includes(normalized)) {
     return { repeat: "weekend" };
+  }
+
+  // 按月指定日期或月底（如 每月1号 / 每月15日 / 每月1,15号 / 每月月底 / 月底 / 每月最后一天）
+  const monthlyDays = parseMonthlyToken(token.trim());
+  if (monthlyDays) {
+    return { repeat: "monthly", daysOfMonth: monthlyDays };
   }
 
   // 每周指定星期几（必须带"每"前缀，如 每周一 / 每周一三五 / 每星期五）
@@ -319,6 +402,34 @@ export function parseReminderSpec(
   const input = rawInput.trim();
   if (!input) return null;
 
+  // 0. 带空格的按月写法：每月 1号 09:00 交房租 / 每月 1,15日 09:00 ... / 每月 最后一天 18:00 ... / monthly 15 09:00 ...
+  const spacedMonthlyMatch = input.match(
+    /^(?:每月|每个月|每逢月|monthly)\s+(\S+)\s+(\d{1,2}[:：]\d{2})\s+([\s\S]+)$/i
+  );
+  if (spacedMonthlyMatch) {
+    const daysOfMonth = parseMonthlyDaySpec(spacedMonthlyMatch[1]);
+    const clock = parseClockTime(spacedMonthlyMatch[2]);
+    const body = extractKindAndText(spacedMonthlyMatch[3]);
+    if (daysOfMonth && clock && body.text) {
+      return {
+        kind: body.kind,
+        repeat: "monthly",
+        text: body.text,
+        dailyTime: clock.normalized,
+        daysOfMonth,
+        nextRunAt: computeNextRecurringRunAt(
+          "monthly",
+          clock.normalized,
+          nowMs,
+          timeZone,
+          calendar,
+          undefined,
+          daysOfMonth
+        ),
+      };
+    }
+  }
+
   // 1. <循环规则> HH:mm 内容 或 HH:mm <循环规则> 内容
   const twoTokens = input.match(/^(\S+)\s+(\S+)\s+([\s\S]+)$/);
   if (twoTokens) {
@@ -335,13 +446,15 @@ export function parseReminderSpec(
         text: body.text,
         dailyTime: clockSecond.normalized,
         daysOfWeek: repeatFirst.daysOfWeek,
+        daysOfMonth: repeatFirst.daysOfMonth,
         nextRunAt: computeNextRecurringRunAt(
           repeatFirst.repeat,
           clockSecond.normalized,
           nowMs,
           timeZone,
           calendar,
-          repeatFirst.daysOfWeek
+          repeatFirst.daysOfWeek,
+          repeatFirst.daysOfMonth
         ),
       };
     }
@@ -357,13 +470,15 @@ export function parseReminderSpec(
         text: body.text,
         dailyTime: clockFirst.normalized,
         daysOfWeek: repeatSecond.daysOfWeek,
+        daysOfMonth: repeatSecond.daysOfMonth,
         nextRunAt: computeNextRecurringRunAt(
           repeatSecond.repeat,
           clockFirst.normalized,
           nowMs,
           timeZone,
           calendar,
-          repeatSecond.daysOfWeek
+          repeatSecond.daysOfWeek,
+          repeatSecond.daysOfMonth
         ),
       };
     }
@@ -593,7 +708,8 @@ export class ReminderStore {
               nowMs,
               this.timeZone,
               this.calendar,
-              item.daysOfWeek
+              item.daysOfWeek,
+              item.daysOfMonth
             ),
           });
         }
