@@ -1,4 +1,4 @@
-import { createBot, startReminderScheduler } from "./bot.js";
+import { createBot, startReminderScheduler, startVpsAlertScheduler } from "./bot.js";
 import { loadConfig } from "./config.js";
 import { DnfGoldService } from "./dnf.js";
 import { GeminiService } from "./gemini.js";
@@ -8,6 +8,7 @@ import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
 import { StyleStore } from "./styles.js";
+import { VpsMonitor } from "./vps.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -37,6 +38,7 @@ async function main(): Promise<void> {
   });
   const personas = new PersonaStore({ dataDir: config.dataDir });
   const dnfGold = new DnfGoldService();
+  const vps = new VpsMonitor({ dataDir: config.dataDir });
   const bot = createBot({
     config,
     store,
@@ -47,6 +49,7 @@ async function main(): Promise<void> {
     styles,
     personas,
     dnfGold,
+    vps,
   });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
@@ -77,6 +80,7 @@ async function main(): Promise<void> {
     { command: "sticker", description: "开关表情包与动态表情功能" },
     { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
     { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
+    { command: "vps", description: "VPS 探针监控（CPU/内存/磁盘/API延迟与告警，仅管理员）" },
     { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
     { command: "id", description: "查看我的 Telegram User ID" },
   ]);
@@ -90,10 +94,15 @@ async function main(): Promise<void> {
     holidays,
     personas,
   });
+  const stopVpsMonitor = startVpsAlertScheduler(bot, {
+    config,
+    vps,
+  });
 
   const stop = (signal: string) => {
     console.log(`\n收到 ${signal}，正在优雅停止机器人...`);
     stopReminders();
+    stopVpsMonitor();
     bot.stop();
   };
 

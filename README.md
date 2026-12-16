@@ -19,6 +19,7 @@
 - **定时提醒 & 每日 AI 早报（`/remind`）**：基于 `data/reminders.json` 持久化（VPS 重启不丢），支持相对时间（`30m`、`1h30m`、`半小时`）、绝对时间（`18:30`、`明天 09:00`、`2026-12-08 09:00`）、**中国大陆法定工作日/休息日（自动同步国务院放假与调休补班表 `holiday-cn` 并缓存到 `data/holidays/`）**、常规周一至周五/周末、每周指定日（如 `每周一三五 20:00`）以及**按月重复（如 `每月1号 09:00`、`每月1,15日 10:00`、`每月月底 18:00`，31 号遇小月/2 月自动落该月最后一天）**；内容前加 `ai` 或 `[ai]` 可到点自动调用 Gemini 生成早报推送，也支持在好友私聊框用 `@哈基米 /remind 工作日 09:00 打卡`。
 - **渐进式说话风格学习（`/style`）**：支持静默采集指定用户的真实聊天发言（持久化到 `data/styles/<UserID>.json`），也支持 `/style add` 手动粘贴多行原话快速喂料；每攒满一批或发 `/style learn` 自动提炼「风格画像 + 精选真实原话范例（Few-shot）」，支持 `light`（微调语气）与 `full`（深度还原）两档模仿强度。
 - **DNF 实时金价查询（`/dnf` 或 `/gold`）**：直连 UU898 实时挂单（0 Gemini Token 消耗、60 秒缓存），覆盖现役全部 7 大跨区（跨1/跨2/跨3A/跨3B/跨5/跨6/跨7，兼容原跨4/跨8与省区名），同时展示买金主流比例、最高比例、商人收货比例与 1 亿金币折合人民币，支持按钮一键切换与全跨区总览（好友私聊框也支持 `@哈基米 /dnf 跨6`）。
+- **VPS 实时探针与资源告警（`/vps`，仅管理员）**：0 AI 费用实时采集 CPU 占用/负载、Linux 真实可用内存（`/proc/meminfo`）、磁盘空间、`data/` 目录占用、机器人进程 RSS 与运行时长，以及 Telegram / Gemini API 实时延迟；支持按钮一键刷新与后台低频巡检（默认磁盘 ≥85% 或内存 ≥90% 主动私聊告警，内置 6 小时冷却防刷屏）。
 - **Google 联网搜索 & 美元费用账单**：`/search` 按需开关 Google Search Grounding（附带参考来源链接）；`/usage` 分模型统计累计 Token（含思考 Token）并自动折算美元估算费用，管理员支持 `/usage all` 查看全部用户全局账单排行。
 
 ---
@@ -121,6 +122,7 @@ sudo systemctl enable --now telegram-gemini-bot
 | `/sticker` | 开关表情包与动态表情（`/sticker on` / `off` / `status`） |
 | `/system` | **仅管理员**：管理全局及指定用户/群聊系统提示词（支持 `global`、`user <ID>`、`list`、`reset`、`resetall`） |
 | `/style` | **仅管理员 / Business 主人**：学习并模仿指定用户的说话方式（`watch` / `add` / `learn` / `on` / `off` / `mode light\|full` / `reset`） |
+| `/vps` | **仅管理员**：查看 VPS CPU/内存/磁盘/数据目录与 API 延迟探针，支持 `/vps alert disk\|mem\|on\|off` 自动告警 |
 | `/usage` | 查看累计 Token、分模型美元估算与记忆轮数；**管理员**可用 `/usage all` 查看全局用户账单 |
 | `/id` | 查看自己的 Telegram User ID 与授权/管理员状态 |
 

@@ -50,6 +50,13 @@ import type {
   ThinkingLevelSetting,
 } from "./types.js";
 import { buildLinkSummaryPrompt, extractUrls, isBareUrlText } from "./urls.js";
+import {
+  VpsMonitor,
+  formatBytes,
+  formatDurationZh,
+  renderProgressBar,
+  type VpsSnapshot,
+} from "./vps.js";
 
 const STREAM_EDIT_INTERVAL_MS = 900;
 const STREAM_MIN_DELTA_CHARS = 30;
@@ -64,6 +71,7 @@ export interface BotDependencies {
   styles?: StyleStore;
   personas?: PersonaStore;
   dnfGold?: DnfGoldService;
+  vps?: VpsMonitor;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -670,6 +678,7 @@ export function createBot({
   }),
   personas = new PersonaStore({ dataDir: config.dataDir }),
   dnfGold = new DnfGoldService(),
+  vps = new VpsMonitor({ dataDir: config.dataDir }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -1002,6 +1011,7 @@ export function createBot({
             "• /persona — 录入与切换人格、后台隐身切好友人格与按 User ID 态度规则（仅管理员，别名 <code>/role</code>、<code>/p</code>）",
             "• /system — 管理全局及指定用户的系统提示词（仅管理员）",
             "• /style — 学习并模仿指定用户的说话方式（仅管理员）",
+            "• /vps — 查看 VPS CPU/内存/磁盘/延迟探针与自动告警设置（仅管理员）",
           ]
         : []),
       isAdmin
@@ -2684,6 +2694,235 @@ export function createBot({
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       await ctx.reply(`⚠️ 查询 DNF 金价失败：${msg}`);
+    }
+  });
+
+  const buildVpsKeyboard = (): InlineKeyboard => {
+    const alertCfg = vps.getAlertConfig();
+    return new InlineKeyboard()
+      .text("🔄 刷新状态", "vps_refresh:fast")
+      .text("🌐 含测速刷新", "vps_refresh:net")
+      .row()
+      .text(alertCfg.enabled ? "🔕 关闭自动告警" : "🔔 开启自动告警", "vps_alert_toggle");
+  };
+
+  const formatVpsSnapshotHtml = (snapshot: VpsSnapshot): string => {
+    const alertCfg = vps.getAlertConfig();
+    const loadStr = snapshot.loadAvg.map((n) => n.toFixed(2)).join(" / ");
+    const memSourceNote = snapshot.memory.source === "proc_meminfo" ? "" : "（系统估算）";
+    const lines = [
+      "🖥️ <b>VPS 实时状态探针</b>",
+      "",
+      `⚙️ <b>CPU：</b><code>${renderProgressBar(snapshot.cpuUsagePercent)}</code>（${snapshot.cpuCores} 核）`,
+      `   负载：<code>${loadStr}</code>（1 / 5 / 15m）`,
+      `🧠 <b>内存：</b><code>${renderProgressBar(snapshot.memory.usedPercent)}</code>${memSourceNote}`,
+      `   已用 <code>${formatBytes(snapshot.memory.usedBytes)}</code> / <code>${formatBytes(snapshot.memory.totalBytes)}</code>（可用 <code>${formatBytes(snapshot.memory.availableBytes)}</code>）`,
+    ];
+
+    if (snapshot.disk) {
+      lines.push(
+        `💾 <b>磁盘：</b><code>${renderProgressBar(snapshot.disk.usedPercent)}</code>`,
+        `   已用 <code>${formatBytes(snapshot.disk.usedBytes)}</code> / <code>${formatBytes(snapshot.disk.totalBytes)}</code>（剩余 <code>${formatBytes(snapshot.disk.availableBytes)}</code>）`
+      );
+    } else {
+      lines.push("💾 <b>磁盘：</b><i>暂不可读取</i>");
+    }
+
+    lines.push(
+      "",
+      "🤖 <b>机器人与运行环境：</b>",
+      `• 进程内存：<code>${formatBytes(snapshot.processRssBytes)}</code> RSS（Heap <code>${formatBytes(snapshot.processHeapUsedBytes)}</code>）`,
+      `• 运行时长：Bot <code>${escapeHtml(formatDurationZh(snapshot.processUptimeSec))}</code> ｜ 系统 <code>${escapeHtml(formatDurationZh(snapshot.systemUptimeSec))}</code>`,
+      `• 数据目录：<code>${formatBytes(snapshot.dataDir.totalBytes)}</code>（${snapshot.dataDir.fileCount} 个文件）`,
+      `• 系统版本：<code>${escapeHtml(snapshot.platform)}/${escapeHtml(snapshot.arch)}</code> · Node <code>${escapeHtml(snapshot.nodeVersion)}</code>`
+    );
+
+    if (snapshot.network && snapshot.network.length > 0) {
+      lines.push("", "🌐 <b>API 连通延迟：</b>");
+      for (const probe of snapshot.network) {
+        if (probe.ok && probe.latencyMs !== null) {
+          const icon = probe.latencyMs < 200 ? "🟢" : probe.latencyMs < 600 ? "🟡" : "🟠";
+          lines.push(`• ${escapeHtml(probe.name)}：${icon} <code>${probe.latencyMs} ms</code>`);
+        } else {
+          lines.push(`• ${escapeHtml(probe.name)}：🔴 <code>${escapeHtml(probe.error ?? "失败")}</code>`);
+        }
+      }
+    }
+
+    lines.push(
+      "",
+      `🔔 <b>自动告警：</b>${alertCfg.enabled ? `🟢 已开启（磁盘 ≥${alertCfg.diskThresholdPct}% ｜ 内存 ≥${alertCfg.memThresholdPct}%）` : "⚪ 已关闭"}`,
+      `<i>调整阈值：<code>/vps alert disk 85</code> / <code>/vps alert mem 90</code> / <code>/vps alert off</code></i>`,
+      `🕒 采样时间：${escapeHtml(formatZonedDateTime(snapshot.collectedAt, config.timeZone))}`
+    );
+    return lines.join("\n");
+  };
+
+  bot.command(["vps", "server", "sys"], async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.reply("⛔ 仅管理员可查看 VPS 探针状态与告警配置。");
+      return;
+    }
+
+    const arg = ctx.match?.trim() ?? "";
+    if (arg) {
+      const parts = arg.split(/\s+/);
+      const sub = parts[0].toLowerCase();
+
+      if (["alert", "alarm", "告警", "报警"].includes(sub)) {
+        const sub2 = (parts[1] ?? "").toLowerCase();
+        const sub3 = parts[2];
+
+        if (!sub2) {
+          const cfg = vps.getAlertConfig();
+          await ctx.reply(
+            [
+              `🔔 <b>VPS 自动告警设置：</b>${cfg.enabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+              `• 磁盘告警阈值：<b>${cfg.diskThresholdPct}%</b>`,
+              `• 内存告警阈值：<b>${cfg.memThresholdPct}%</b>`,
+              "",
+              "<b>用法：</b>",
+              "• <code>/vps alert on</code> / <code>/vps alert off</code>",
+              "• <code>/vps alert disk 85</code>（范围 50~99）",
+              "• <code>/vps alert mem 90</code>（范围 50~99）",
+            ].join("\n"),
+            { parse_mode: "HTML" }
+          );
+          return;
+        }
+
+        if (["on", "1", "true", "开", "开启"].includes(sub2)) {
+          const cfg = vps.updateAlertConfig({ enabled: true });
+          await ctx.reply(
+            `🔔 已开启 VPS 自动告警（磁盘 ≥<b>${cfg.diskThresholdPct}%</b> 或 内存 ≥<b>${cfg.memThresholdPct}%</b> 时通知管理员，冷却 6 小时）。`,
+            { parse_mode: "HTML" }
+          );
+          return;
+        }
+
+        if (["off", "0", "false", "关", "关闭"].includes(sub2)) {
+          vps.updateAlertConfig({ enabled: false });
+          await ctx.reply("🔕 已关闭 VPS 自动告警。");
+          return;
+        }
+
+        if (["disk", "磁盘", "硬盘"].includes(sub2) && sub3) {
+          const val = Number.parseInt(sub3.replace(/%$/, ""), 10);
+          if (!Number.isSafeInteger(val) || val < 50 || val > 99) {
+            await ctx.reply("⚠️ 磁盘告警阈值需在 50 ~ 99 之间，例如：<code>/vps alert disk 85</code>", {
+              parse_mode: "HTML",
+            });
+            return;
+          }
+          const cfg = vps.updateAlertConfig({ diskThresholdPct: val, enabled: true });
+          await ctx.reply(
+            `✅ 磁盘告警阈值已设为 <b>${cfg.diskThresholdPct}%</b>（自动告警已开启）。`,
+            { parse_mode: "HTML" }
+          );
+          return;
+        }
+
+        if (["mem", "memory", "ram", "内存"].includes(sub2) && sub3) {
+          const val = Number.parseInt(sub3.replace(/%$/, ""), 10);
+          if (!Number.isSafeInteger(val) || val < 50 || val > 99) {
+            await ctx.reply("⚠️ 内存告警阈值需在 50 ~ 99 之间，例如：<code>/vps alert mem 90</code>", {
+              parse_mode: "HTML",
+            });
+            return;
+          }
+          const cfg = vps.updateAlertConfig({ memThresholdPct: val, enabled: true });
+          await ctx.reply(
+            `✅ 内存告警阈值已设为 <b>${cfg.memThresholdPct}%</b>（自动告警已开启）。`,
+            { parse_mode: "HTML" }
+          );
+          return;
+        }
+
+        await ctx.reply(
+          "⚠️ 未识别的告警子命令。\n示例：<code>/vps alert on</code> / <code>/vps alert off</code> / <code>/vps alert disk 85</code> / <code>/vps alert mem 90</code>",
+          { parse_mode: "HTML" }
+        );
+        return;
+      }
+    }
+
+    const placeholder = await ctx.reply("🖥️ 正在采样 VPS 状态与网络延迟...");
+    try {
+      const snapshot = await vps.collectSnapshot({ includeNetwork: true });
+      const html = formatVpsSnapshotHtml(snapshot);
+      await ctx.api
+        .editMessageText(ctx.chat.id, placeholder.message_id, html, {
+          parse_mode: "HTML",
+          reply_markup: buildVpsKeyboard(),
+        })
+        .catch(async () => {
+          await ctx.reply(html, {
+            parse_mode: "HTML",
+            reply_markup: buildVpsKeyboard(),
+          });
+        });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await ctx.api
+        .editMessageText(ctx.chat.id, placeholder.message_id, `⚠️ 采集 VPS 状态失败：${msg}`)
+        .catch(async () => {
+          await ctx.reply(`⚠️ 采集 VPS 状态失败：${msg}`);
+        });
+    }
+  });
+
+  bot.callbackQuery(/^vps_refresh:(fast|net)$/, async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const includeNetwork = ctx.match[1] === "net";
+    await ctx
+      .answerCallbackQuery({ text: includeNetwork ? "🌐 正在采样并测速..." : "🔄 正在刷新 VPS 状态..." })
+      .catch(() => undefined);
+    try {
+      const snapshot = await vps.collectSnapshot({ includeNetwork });
+      const html = formatVpsSnapshotHtml(snapshot);
+      await ctx
+        .editMessageText(html, {
+          parse_mode: "HTML",
+          reply_markup: buildVpsKeyboard(),
+        })
+        .catch(async (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("message is not modified")) {
+            await ctx.reply(html, {
+              parse_mode: "HTML",
+              reply_markup: buildVpsKeyboard(),
+            });
+          }
+        });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await ctx.reply(`⚠️ 刷新 VPS 状态失败：${msg}`);
+    }
+  });
+
+  bot.callbackQuery("vps_alert_toggle", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+    const next = vps.updateAlertConfig({ enabled: !vps.getAlertConfig().enabled });
+    await ctx
+      .answerCallbackQuery({ text: next.enabled ? "🔔 已开启自动告警" : "🔕 已关闭自动告警" })
+      .catch(() => undefined);
+    try {
+      const snapshot = await vps.collectSnapshot({ includeNetwork: false });
+      const html = formatVpsSnapshotHtml(snapshot);
+      await ctx
+        .editMessageText(html, {
+          parse_mode: "HTML",
+          reply_markup: buildVpsKeyboard(),
+        })
+        .catch(() => undefined);
+    } catch {
+      // ignore
     }
   });
 
@@ -4484,6 +4723,66 @@ export function startReminderScheduler(
   };
 
   void tick();
+  const timer = setInterval(() => {
+    void tick();
+  }, intervalMs);
+
+  return () => {
+    clearInterval(timer);
+  };
+}
+
+export async function processVpsAlerts(
+  bot: Bot,
+  deps: { config: AppConfig; vps: VpsMonitor },
+  nowMs: number = Date.now()
+): Promise<number> {
+  const { config, vps } = deps;
+  if (!vps.getAlertConfig().enabled || config.adminUserIds.size === 0) {
+    return 0;
+  }
+
+  const snapshot = await vps.collectSnapshot({ includeNetwork: false });
+  const events = vps.evaluateAlerts(snapshot, nowMs);
+  if (events.length === 0) return 0;
+
+  const body = [
+    "🚨 <b>VPS 资源告警</b>",
+    "",
+    ...events.map((ev) => `• ${ev.summary}`),
+    "",
+    `🤖 机器人进程内存：<code>${formatBytes(snapshot.processRssBytes)}</code> ｜ 数据目录：<code>${formatBytes(snapshot.dataDir.totalBytes)}</code>`,
+    `🕒 检测时间：${escapeHtml(formatZonedDateTime(snapshot.collectedAt, config.timeZone))}`,
+    "<i>发送 /vps 查看完整探针，或 /vps alert off 暂停告警（同类告警 6 小时冷却）。</i>",
+  ].join("\n");
+
+  for (const adminId of config.adminUserIds) {
+    await bot.api
+      .sendMessage(adminId, body, { parse_mode: "HTML" })
+      .catch((err) => console.error(`[VPS Alert Send Error -> ${adminId}]`, err));
+  }
+
+  return events.length;
+}
+
+export function startVpsAlertScheduler(
+  bot: Bot,
+  deps: { config: AppConfig; vps: VpsMonitor },
+  intervalMs: number = 5 * 60 * 1000
+): () => void {
+  let ticking = false;
+  const tick = async () => {
+    if (ticking) return;
+    ticking = true;
+    try {
+      await processVpsAlerts(bot, deps);
+    } catch (err) {
+      console.error("[VPS Alert Scheduler Error]", err);
+    } finally {
+      ticking = false;
+    }
+  };
+
   const timer = setInterval(() => {
     void tick();
   }, intervalMs);

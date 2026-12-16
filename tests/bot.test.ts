@@ -6,6 +6,7 @@ import {
   createBot,
   matchesBusinessTrigger,
   processDueReminders,
+  processVpsAlerts,
   stripBusinessTriggers,
 } from "../src/bot.js";
 import {
@@ -55,6 +56,14 @@ import {
 } from "../src/stickers.js";
 import { ChatStore, trimHistory } from "../src/storage.js";
 import type { AppConfig, GeminiReplyResult } from "../src/types.js";
+import {
+  VpsMonitor,
+  computeCpuPercentFromSamples,
+  formatBytes,
+  formatDurationZh,
+  parseLinuxMeminfo,
+  renderProgressBar,
+} from "../src/vps.js";
 
 const tempDirs: string[] = [];
 
@@ -278,6 +287,7 @@ describe("Telegram bot integration", () => {
       geminiOverride?: Partial<GeminiClientLike>;
       stickers?: StickerCatalog;
       dnfGold?: DnfGoldService;
+      vps?: VpsMonitor;
       businessMaxRecentMessages?: number;
       businessSummarizeBatchSize?: number;
       onApiCall?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -374,6 +384,19 @@ describe("Telegram bot integration", () => {
           ].join("\n"),
       });
 
+    const vps =
+      options?.vps ??
+      new VpsMonitor({
+        dataDir,
+        cpuSampleMs: 5,
+        probeFn: async (name) => ({
+          name,
+          ok: true,
+          latencyMs: name.includes("Telegram") ? 32 : 58,
+          statusCode: 200,
+        }),
+      });
+
     const bot = createBot({
       config,
       store,
@@ -384,6 +407,7 @@ describe("Telegram bot integration", () => {
       styles,
       personas,
       dnfGold,
+      vps,
     });
     bot.botInfo = {
       id: 999999,
@@ -444,7 +468,7 @@ describe("Telegram bot integration", () => {
       return { ok: true, result: true } as never;
     });
 
-    return { bot, config, store, gemini, reminders, styles, personas, dnfGold, streamCalls, apiCalls };
+    return { bot, config, store, gemini, reminders, styles, personas, dnfGold, vps, streamCalls, apiCalls };
   }
 
   function makeTextUpdate(updateId: number, userId: number, text: string) {
@@ -1775,6 +1799,84 @@ describe("Telegram bot integration", () => {
     expect(streamCalls).toHaveLength(4);
     expect(streamCalls[3].systemPrompt).toContain("默认提示词");
   });
+
+  it("exposes admin-only /vps probe dashboard, alert threshold controls, and proactive alert dispatch with cooldown", async () => {
+    const { bot, config, vps, streamCalls, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+    });
+
+    // 1. 非管理员无权调用 /vps 及探针按钮
+    await bot.handleUpdate(makeTextUpdate(1, 222, "/vps"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
+
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 2,
+      callback_query: {
+        id: "cb_vps_deny",
+        from: { id: 222, is_bot: false, first_name: "Bob" },
+        chat_instance: "inst_vps",
+        data: "vps_refresh:fast",
+        message: {
+          message_id: 100,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 222, type: "private" as const, first_name: "Bob" },
+          text: "old",
+        },
+      },
+    });
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "answerCallbackQuery" && String(c.payload.text).includes("仅管理员")
+      )
+    ).toBe(true);
+
+    // 2. 管理员调用 /vps -> 输出 CPU/内存/磁盘/延迟，零 Gemini 调用
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(3, 111, "/vps"));
+    const vpsEdit = apiCalls.find((c) => c.method === "editMessageText");
+    const vpsText = String(vpsEdit?.payload.text);
+    expect(vpsText).toContain("VPS 实时状态探针");
+    expect(vpsText).toContain("Telegram API");
+    expect(vpsText).toContain("32 ms");
+    expect(vpsText).toContain("Gemini API");
+    expect(vpsText).toContain("58 ms");
+    expect(streamCalls).toHaveLength(0);
+
+    // 3. 管理员调整阈值与开关告警
+    await bot.handleUpdate(makeTextUpdate(4, 111, "/vps alert disk 80"));
+    expect(vps.getAlertConfig().diskThresholdPct).toBe(80);
+    await bot.handleUpdate(makeTextUpdate(5, 111, "/vps alert mem 88"));
+    expect(vps.getAlertConfig().memThresholdPct).toBe(88);
+    await bot.handleUpdate(makeTextUpdate(6, 111, "/vps alert off"));
+    expect(vps.getAlertConfig().enabled).toBe(false);
+    await bot.handleUpdate(makeTextUpdate(7, 111, "/vps alert on"));
+    expect(vps.getAlertConfig().enabled).toBe(true);
+
+    // 4. 后台巡检触发磁盘/内存告警并通知管理员（且冷却期内不重复发送）
+    const fakeSnapshot = await vps.collectSnapshot({ includeNetwork: false });
+    fakeSnapshot.memory.usedPercent = 95;
+    if (fakeSnapshot.disk) {
+      fakeSnapshot.disk.usedPercent = 91;
+    }
+    vi.spyOn(vps, "collectSnapshot").mockResolvedValue(fakeSnapshot);
+
+    apiCalls.length = 0;
+    const t0 = Date.now();
+    const firedCount = await processVpsAlerts(bot, { config, vps }, t0);
+    expect(firedCount).toBeGreaterThanOrEqual(1);
+    const alertSend = apiCalls.find(
+      (c) => c.method === "sendMessage" && c.payload.chat_id === 111
+    );
+    expect(String(alertSend?.payload.text)).toContain("VPS 资源告警");
+
+    // 1 分钟后再次巡检 -> 命中 6 小时冷却，不重复发消息
+    apiCalls.length = 0;
+    const firedAgain = await processVpsAlerts(bot, { config, vps }, t0 + 60_000);
+    expect(firedAgain).toBe(0);
+    expect(apiCalls).toHaveLength(0);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -2172,5 +2274,26 @@ describe("StickerCatalog & intent utilities", () => {
 
     expect(store3.removeRule(555)?.userId).toBe(555);
     expect(store3.getRule(555)).toBeNull();
+  });
+
+  it("parses Linux /proc/meminfo accurately and formats VPS probe metrics cleanly", () => {
+    const mem = parseLinuxMeminfo(
+      [
+        "MemTotal:        2048000 kB",
+        "MemFree:          102400 kB",
+        "MemAvailable:    1024000 kB",
+        "Buffers:          200000 kB",
+        "Cached:           700000 kB",
+      ].join("\n")
+    );
+    expect(mem).not.toBeNull();
+    expect(mem?.usedPercent).toBeCloseTo(50, 1);
+    expect(mem?.source).toBe("proc_meminfo");
+
+    expect(computeCpuPercentFromSamples({ idle: 100, total: 200 }, { idle: 175, total: 300 })).toBeCloseTo(25, 4);
+    expect(formatBytes(1536)).toBe("1.50 KB");
+    expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe("2.00 GB");
+    expect(formatDurationZh(90061)).toBe("1天1小时1分");
+    expect(renderProgressBar(50, 10)).toBe("█████░░░░░ 50.0%");
   });
 });
