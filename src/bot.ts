@@ -14,7 +14,14 @@ import {
   markdownToTelegramHtml,
   splitTextChunks,
 } from "./formatting.js";
-import { formatGeminiError, type GeminiClientLike } from "./gemini.js";
+import {
+  FALLBACK_MODELS,
+  NON_ADMIN_MAX_MODEL,
+  formatGeminiError,
+  isModelAllowedForNonAdmin,
+  resolveModelForRole,
+  type GeminiClientLike,
+} from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
 import { PersonaStore, buildSpeakerIdentityAddendum } from "./personas.js";
 import { estimateUsageCost, formatUsd } from "./pricing.js";
@@ -1007,11 +1014,12 @@ export function createBot({
     const memoryOwnerId = ctx.from?.id ?? ctx.chat.id;
     const memoryCount = store.get(memoryOwnerId).memories.length;
     const isAdmin = isUserAdmin(config, ctx.from?.id);
+    const effectiveModel = resolveModelForRole(state.model, isAdmin);
     const resolvedPrompt = resolveEffectivePrompt(ctx.chat.id, ctx.from?.id);
     const helpText = [
       "🤖 <b>Gemini 私人助手已就绪</b>",
       "",
-      `当前模型：<code>${escapeHtml(state.model)}</code>`,
+      `当前模型：<code>${escapeHtml(effectiveModel)}</code>`,
       `当前人格：${resolvedPrompt.personaName ? `🎭 <b>${escapeHtml(resolvedPrompt.personaName)}</b>` : "⚪ 默认提示词"}`,
       `思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
       `联网搜索：${state.searchEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
@@ -1097,10 +1105,11 @@ export function createBot({
       }
     });
 
+    const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, ctx.from?.id));
     await ctx.reply(
       [
         `🧠 <b>当前思考深度：</b>${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
-        `当前模型：<code>${escapeHtml(state.model)}</code>`,
+        `当前模型：<code>${escapeHtml(effectiveModel)}</code>`,
         "",
         "💡 <b>省钱提示：</b>Gemini Helium / 4 默认采用 High 深度思考，思考 Token 按输出单价计费；日常闲聊切 <b>Minimal</b>（Helium 专属）或 <b>Low</b> 回复更快、费用大降。",
         "<i>注：Minimal 仅 Gemini Helium / 3 系列原生支持（其他 Gemini 4 自动安全降级为 Low）；gemini-4-carbon 最高支持 High（选 XHigh 自动安全降级为 High）。</i>",
@@ -1535,7 +1544,10 @@ export function createBot({
         await params.sendReply("⚠️ 请先用 <code>/style watch</code> 绑定要学习的目标用户。");
         return;
       }
-      const ownerModel = store.get(params.usageOwnerId).model;
+      const ownerModel = resolveModelForRole(
+        store.get(params.usageOwnerId).model,
+        isUserAdmin(config, params.usageOwnerId)
+      );
       try {
         const updated = await distillStyleForUser(targetId, params.usageOwnerId, ownerModel);
         await params.sendReply(
@@ -1582,7 +1594,10 @@ export function createBot({
       let extraNote = "";
       if (!profile.summary && profile.samples.length >= 5) {
         try {
-          const ownerModel = store.get(params.usageOwnerId).model;
+          const ownerModel = resolveModelForRole(
+            store.get(params.usageOwnerId).model,
+            isUserAdmin(config, params.usageOwnerId)
+          );
           await distillStyleForUser(targetId, params.usageOwnerId, ownerModel);
           extraNote = "\n✨ 已顺手提炼好首版风格画像！";
         } catch {
@@ -2990,11 +3005,12 @@ export function createBot({
       try {
         const state = store.get(chatId);
         const memoryOwnerId = ctx.from?.id ?? chatId;
+        const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, ctx.from?.id));
         const userMemories =
           memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
         const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(chatId, ctx.from?.id);
         const baseSystemPrompt = buildSystemPromptWithMemories(resolvedSystemPrompt, userMemories);
-        const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
+        const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, effectiveModel);
         const styledPrompt = styleAddendum
           ? `${baseSystemPrompt}\n\n${styleAddendum}`
           : baseSystemPrompt;
@@ -3006,7 +3022,7 @@ export function createBot({
         let lastEditedLen = 0;
 
         const result = await gemini.streamReply({
-          model: state.model,
+          model: effectiveModel,
           history: state.history,
           userText: promptText,
           youtubeUrls: urls.youtubeUrls,
@@ -3056,7 +3072,7 @@ export function createBot({
           bodyText,
           result.inputTokens,
           result.outputTokens,
-          state.model
+          effectiveModel
         );
       } catch (error) {
         const errText = formatGeminiError(error);
@@ -3383,15 +3399,16 @@ export function createBot({
 
     const state = store.get(ctx.chat.id);
     const memoryOwnerId = ctx.from?.id ?? ctx.chat.id;
+    const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, ctx.from?.id));
     const memoryCount = store.get(memoryOwnerId).memories.length;
     const turns = Math.floor(state.history.length / 2);
     const totalTokens = state.usage.totalInputTokens + state.usage.totalOutputTokens;
-    const cost = estimateUsageCost(state.usage, state.model);
+    const cost = estimateUsageCost(state.usage, effectiveModel);
 
     const lines = [
       "📊 <b>当前会话状态与用量统计</b>",
       "",
-      `• 当前模型：<code>${escapeHtml(state.model)}</code>`,
+      `• 当前模型：<code>${escapeHtml(effectiveModel)}</code>`,
       `• 思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
       `• 联网搜索：${state.searchEnabled ? "🟢 开启" : "⚪ 关闭"}`,
       `• 表情功能：${state.stickerEnabled ? "🟢 开启" : "⚪ 关闭"}`,
@@ -3429,11 +3446,20 @@ export function createBot({
   });
 
   bot.command("model", async (ctx) => {
+    const isAdmin = isUserAdmin(config, ctx.from?.id);
     const manualModelRaw = ctx.match?.trim();
     if (manualModelRaw) {
       const manualModel = resolveManualModelAlias(manualModelRaw);
       if (!/^[a-zA-Z0-9._-]+$/.test(manualModel)) {
         await ctx.reply("⚠️ 模型名称格式不正确，例如：`/model gemini-helium` 或 `/model 氦`");
+        return;
+      }
+      if (!isAdmin && !isModelAllowedForNonAdmin(manualModel)) {
+        await ctx.reply(
+          `⛔ 仅管理员可使用高级模型（<code>${escapeHtml(manualModel)}</code>）。\n` +
+            `普通用户最高仅限使用 <code>${NON_ADMIN_MAX_MODEL}</code>（氦）及以下 Hydrogen / Flash 模型。`,
+          { parse_mode: "HTML" }
+        );
         return;
       }
       store.setModel(ctx.chat.id, manualModel);
@@ -3444,20 +3470,30 @@ export function createBot({
     }
 
     const state = store.get(ctx.chat.id);
-    const models = await gemini.listAvailableModels();
+    const effectiveModel = resolveModelForRole(state.model, isAdmin);
+    const allModels = await gemini.listAvailableModels();
+    const visibleModels = isAdmin
+      ? allModels
+      : (() => {
+          const filtered = allModels.filter(isModelAllowedForNonAdmin);
+          return filtered.length > 0 ? filtered : FALLBACK_MODELS.filter(isModelAllowedForNonAdmin);
+        })();
     const keyboard = new InlineKeyboard();
 
-    models.forEach((modelId, idx) => {
-      const label = modelId === state.model ? `✅ ${modelId}` : modelId;
+    visibleModels.forEach((modelId, idx) => {
+      const label = modelId === effectiveModel ? `✅ ${modelId}` : modelId;
       keyboard.text(label, `set_model:${modelId}`);
       if (idx % 2 === 1) {
         keyboard.row();
       }
     });
 
+    const limitHint = isAdmin
+      ? ""
+      : `\n<i>注：普通用户最高可使用 <code>${NON_ADMIN_MAX_MODEL}</code>（氦），高阶模型仅限管理员。</i>`;
     await ctx.reply(
-      `🎛️ 当前模型：<code>${escapeHtml(state.model)}</code>\n` +
-        `点击下方按钮一键切换，或手动输入 <code>/model 模型ID</code>：`,
+      `🎛️ 当前模型：<code>${escapeHtml(effectiveModel)}</code>\n` +
+        `点击下方按钮一键切换，或手动输入 <code>/model 模型ID</code>：${limitHint}`,
       {
         parse_mode: "HTML",
         reply_markup: keyboard,
@@ -3470,6 +3506,13 @@ export function createBot({
     const chatId = ctx.chat?.id;
     if (!chatId) {
       await ctx.answerCallbackQuery({ text: "无法识别会话" });
+      return;
+    }
+    if (!isUserAdmin(config, ctx.from?.id) && !isModelAllowedForNonAdmin(nextModel)) {
+      await ctx.answerCallbackQuery({
+        text: `⛔ 仅管理员可使用高级模型（最高仅限 ${NON_ADMIN_MAX_MODEL}）`,
+        show_alert: true,
+      });
       return;
     }
 
@@ -3502,15 +3545,16 @@ export function createBot({
 
     const userId = ctx.from.id;
     const state = store.get(userId);
+    const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, userId));
     const pendingKeyboard = new InlineKeyboard().text("⏳ Gemini 思考中...", "inline_busy");
-    const placeholderHtml = `<b>💬 ${escapeHtml(query)}</b>\n\n⏳ Gemini（<code>${escapeHtml(state.model)}</code>）思考中...`;
+    const placeholderHtml = `<b>💬 ${escapeHtml(query)}</b>\n\n⏳ Gemini（<code>${escapeHtml(effectiveModel)}</code>）思考中...`;
 
     await ctx.answerInlineQuery(
       [
         {
           type: "article",
           id: "ask_default",
-          title: `🤖 问 Gemini（${state.model}）`,
+          title: `🤖 问 Gemini（${effectiveModel}）`,
           description: query,
           input_message_content: {
             message_text: placeholderHtml,
@@ -3521,7 +3565,7 @@ export function createBot({
         {
           type: "article",
           id: "ask_search",
-          title: `🔎 联网问 Gemini（${state.model}）`,
+          title: `🔎 联网问 Gemini（${effectiveModel}）`,
           description: `使用 Google 搜索回答：${query}`,
           input_message_content: {
             message_text: `<b>💬 ${escapeHtml(query)}</b>\n\n🔎 Gemini 正在联网检索...`,
@@ -3550,6 +3594,7 @@ export function createBot({
 
     const userId = chosen.from.id;
     const state = store.get(userId);
+    const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, userId));
     const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(userId, userId);
     const baseSystemPrompt = appendSpeakerIdentity(
       buildSystemPromptWithMemories(resolvedSystemPrompt, state.memories),
@@ -3559,7 +3604,7 @@ export function createBot({
         roleLabel: isUserAdmin(config, userId) ? "主人（管理员）" : "用户",
       }
     );
-    const styleAddendum = await resolveStyleAddendum(state.style, userId, state.model);
+    const styleAddendum = await resolveStyleAddendum(state.style, userId, effectiveModel);
     const styledPrompt = styleAddendum
       ? `${baseSystemPrompt}\n\n${styleAddendum}`
       : baseSystemPrompt;
@@ -3577,7 +3622,7 @@ export function createBot({
 
     try {
       const result = await gemini.streamReply({
-        model: state.model,
+        model: effectiveModel,
         history: [],
         userText: effectiveQuery,
         youtubeUrls: urls.youtubeUrls,
@@ -3628,7 +3673,7 @@ export function createBot({
         { inline_keyboard: [] }
       );
 
-      store.recordUsage(userId, result.inputTokens, result.outputTokens, state.model);
+      store.recordUsage(userId, result.inputTokens, result.outputTokens, effectiveModel);
     } catch (error) {
       const errText = `💬 ${query}\n\n${formatGeminiError(error)}`;
       await ctx.api
@@ -3779,10 +3824,11 @@ export function createBot({
         roleLabel: guestRoleLabel,
       }
     );
+    const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, userId));
     const guestStyleAddendum = await resolveStyleAddendum(
       bizStatePre?.style ?? state.style,
       userId,
-      state.model
+      effectiveModel
     );
     const guestStyledPrompt = guestStyleAddendum
       ? `${baseSystemPrompt}\n\n${guestStyleAddendum}`
@@ -3822,7 +3868,7 @@ export function createBot({
         ? await maybeCompressBusinessSummary(
             linkedBiz.ownerUserId,
             linkedBiz.peerChatId,
-            state.model
+            effectiveModel
           )
         : null;
 
@@ -3853,7 +3899,7 @@ export function createBot({
       let lastEditedLen = 0;
 
       const result = await gemini.streamReply({
-        model: state.model,
+        model: effectiveModel,
         history: [],
         userText: promptText,
         attachment,
@@ -3916,7 +3962,7 @@ export function createBot({
         });
       }
 
-      store.recordUsage(userId, result.inputTokens, result.outputTokens, state.model);
+      store.recordUsage(userId, result.inputTokens, result.outputTokens, effectiveModel);
     } catch (error) {
       const errText = truncateText(formatGeminiError(error), 4050);
       await ctx.api.editMessageTextInline(inlineMessageId, errText).catch(() => undefined);
@@ -3996,6 +4042,7 @@ export function createBot({
 
         const state = store.get(chatId);
         const memoryOwnerId = ctx.from?.id ?? chatId;
+        const effectiveModel = resolveModelForRole(state.model, isUserAdmin(config, ctx.from?.id));
         const userMemories =
           memoryOwnerId === chatId ? state.memories : store.get(memoryOwnerId).memories;
         const { prompt: resolvedSystemPrompt } = resolveEffectivePrompt(chatId, ctx.from?.id);
@@ -4011,7 +4058,7 @@ export function createBot({
                 : "用户",
           }
         );
-        const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, state.model);
+        const styleAddendum = await resolveStyleAddendum(state.style, memoryOwnerId, effectiveModel);
         const styledPrompt = styleAddendum
           ? `${baseSystemPrompt}\n\n${styleAddendum}`
           : baseSystemPrompt;
@@ -4023,7 +4070,7 @@ export function createBot({
         let lastEditedLen = 0;
 
         const result = await gemini.streamReply({
-          model: state.model,
+          model: effectiveModel,
           history: state.history,
           userText: promptText,
           attachment,
@@ -4102,7 +4149,7 @@ export function createBot({
           historyModelEntry,
           result.inputTokens,
           result.outputTokens,
-          state.model
+          effectiveModel
         );
 
         if (rawText) {
@@ -4402,11 +4449,15 @@ export function createBot({
         });
 
         try {
+          const effectiveOwnerModel = resolveModelForRole(
+            ownerState.model,
+            isUserAdmin(config, ownerUserId)
+          );
           // 先检查溢出旧消息是否达到压缩批次，达到则顺手压缩合并进前情提要
           const bizState = await maybeCompressBusinessSummary(
             ownerUserId,
             peerChatId,
-            ownerState.model
+            effectiveOwnerModel
           );
 
           const attachment = hasOwnMedia
@@ -4433,7 +4484,7 @@ export function createBot({
           const styleAddendum = await resolveStyleAddendum(
             bizState.style ?? ownerState.style,
             ownerUserId,
-            ownerState.model
+            effectiveOwnerModel
           );
           const styledBase = styleAddendum ? `${withMemory}\n\n${styleAddendum}` : withMemory;
           const withSpeaker = appendSpeakerIdentity(styledBase, {
@@ -4458,7 +4509,7 @@ export function createBot({
           let lastEditedLen = 0;
 
           const result = await gemini.streamReply({
-            model: ownerState.model,
+            model: effectiveOwnerModel,
             history: [],
             userText: promptText,
             attachment,
@@ -4556,7 +4607,7 @@ export function createBot({
             timestamp: Date.now(),
           });
 
-          store.recordUsage(ownerUserId, result.inputTokens, result.outputTokens, ownerState.model);
+          store.recordUsage(ownerUserId, result.inputTokens, result.outputTokens, effectiveOwnerModel);
         } catch (error) {
           const errText = formatGeminiError(error);
           await ctx.api
@@ -4645,6 +4696,10 @@ export async function processDueReminders(
 
       // AI 定时任务 / 每日早报
       const userState = store.get(item.userId);
+      const effectiveModel = resolveModelForRole(
+        userState.model,
+        isUserAdmin(config, item.userId)
+      );
       const { prompt: resolvedSystemPrompt } = store.resolveSystemPrompt(
         item.chatId,
         config.defaultSystemPrompt,
@@ -4663,7 +4718,7 @@ export async function processDueReminders(
       const urls = extractUrls(item.text);
 
       const result = await gemini.streamReply({
-        model: userState.model,
+        model: effectiveModel,
         history: [],
         userText: item.text,
         youtubeUrls: urls.youtubeUrls,
@@ -4710,7 +4765,7 @@ export async function processDueReminders(
         }
       }
 
-      store.recordUsage(item.userId, result.inputTokens, result.outputTokens, userState.model);
+      store.recordUsage(item.userId, result.inputTokens, result.outputTokens, effectiveModel);
     } catch (error) {
       console.error(`[Reminder #${item.id} Error]`, error);
       const errText =

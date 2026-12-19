@@ -28,9 +28,12 @@ import {
 } from "../src/formatting.js";
 import {
   FALLBACK_MODELS,
+  NON_ADMIN_MAX_MODEL,
   VERTEX_EXPRESS_MODELS,
   buildThinkingConfig,
   formatGeminiError,
+  isModelAllowedForNonAdmin,
+  resolveModelForRole,
   type GeminiClientLike,
   type StreamReplyInput,
 } from "../src/gemini.js";
@@ -1073,6 +1076,137 @@ describe("Telegram bot integration", () => {
     expect(streamCalls[0].thinkingLevel).toBe("minimal");
   });
 
+  it("caps non-admin users at gemini-helium across /model menu, manual input, callbacks, and runtime calls", async () => {
+    const { bot, store, streamCalls, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+      geminiOverride: {
+        listAvailableModels: vi.fn(async () => [
+          "gemini-helium",
+          "gemini-4-hydrogen",
+          "gemini-4-neon",
+          "gemini-4-argon",
+          "gemini-4-carbon",
+          "gemini-2.5-pro",
+          "gemini-2.5-flash",
+        ]),
+      },
+    });
+
+    // 1. 管理员 111 可以切换到任意高阶模型，且 /model 菜单能看到全部模型
+    await bot.handleUpdate(makeTextUpdate(1, 111, "/model gemini-4-neon"));
+    expect(store.get(111).model).toBe("gemini-4-neon");
+
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(2, 111, "/model"));
+    const adminMenuMarkup = JSON.stringify(apiCalls[apiCalls.length - 1]?.payload.reply_markup);
+    expect(adminMenuMarkup).toContain("gemini-4-neon");
+    expect(adminMenuMarkup).toContain("gemini-4-carbon");
+    expect(adminMenuMarkup).toContain("gemini-2.5-pro");
+
+    // 2. 普通用户 222 只能看到 <= 氦 的模型，手输高阶模型或别名会被拦截
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(3, 222, "/model"));
+    const userMenuMarkup = JSON.stringify(apiCalls[apiCalls.length - 1]?.payload.reply_markup);
+    expect(userMenuMarkup).toContain("gemini-helium");
+    expect(userMenuMarkup).toContain("gemini-4-hydrogen");
+    expect(userMenuMarkup).toContain("gemini-2.5-flash");
+    expect(userMenuMarkup).not.toContain("gemini-4-neon");
+    expect(userMenuMarkup).not.toContain("gemini-4-argon");
+    expect(userMenuMarkup).not.toContain("gemini-4-carbon");
+    expect(userMenuMarkup).not.toContain("gemini-2.5-pro");
+
+    await bot.handleUpdate(makeTextUpdate(4, 222, "/model gemini-4-neon"));
+    await bot.handleUpdate(makeTextUpdate(5, 222, "/model 碳"));
+    await bot.handleUpdate(makeTextUpdate(6, 222, "/model gemini-2.5-pro"));
+    expect(store.get(222).model).toBe("gemini-flash-latest");
+
+    // 可以正常切换到氦模型
+    await bot.handleUpdate(makeTextUpdate(7, 222, "/model 氦"));
+    expect(store.get(222).model).toBe("gemini-helium");
+
+    // 3. 普通用户点击历史消息中的高阶模型回调按钮会被弹窗拦截
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 8,
+      callback_query: {
+        id: "cb_block_neon",
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        chat_instance: "ci_222",
+        message: {
+          message_id: 99,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 222, type: "private", first_name: "User222" },
+          text: "model menu",
+        },
+        data: "set_model:gemini-4-neon",
+      },
+    });
+    expect(store.get(222).model).toBe("gemini-helium");
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "answerCallbackQuery" &&
+          c.payload.show_alert === true &&
+          String(c.payload.text).includes("仅管理员")
+      )
+    ).toBe(true);
+
+    // 4. 即使历史存档中已有高阶模型，普通用户在私聊、内联、访客和群聊中也会在运行时自动封顶为 gemini-helium
+    store.setModel(222, "gemini-4-carbon");
+    await bot.handleUpdate(makeTextUpdate(9, 222, "私聊测试封顶"));
+    expect(streamCalls[0].model).toBe(NON_ADMIN_MAX_MODEL);
+
+    await bot.handleUpdate({
+      update_id: 10,
+      guest_message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        guest_query_id: "gq_cap_222",
+        chat: { id: 888, type: "private", first_name: "Friend" },
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        text: "@gemini_test_bot 访客测试封顶",
+      },
+    });
+    expect(streamCalls[1].model).toBe(NON_ADMIN_MAX_MODEL);
+
+    await bot.handleUpdate({
+      update_id: 11,
+      chosen_inline_result: {
+        result_id: "ask_default",
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        inline_message_id: "inline_cap_222",
+        query: "内联测试封顶",
+      },
+    });
+    expect(streamCalls[2].model).toBe(NON_ADMIN_MAX_MODEL);
+
+    // 群聊被管理员设为 gemini-4-neon：管理员发消息用 neon，普通用户在同群发消息自动封顶为 helium
+    store.setModel(-10099, "gemini-4-neon");
+    await bot.handleUpdate({
+      update_id: 12,
+      message: {
+        message_id: 12,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: -10099, type: "supergroup", title: "Group" },
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        text: "@gemini_test_bot 管理员群聊",
+      },
+    });
+    expect(streamCalls[3].model).toBe("gemini-4-neon");
+
+    await bot.handleUpdate({
+      update_id: 13,
+      message: {
+        message_id: 13,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: -10099, type: "supergroup", title: "Group" },
+        from: { id: 222, is_bot: false, first_name: "User222" },
+        text: "@gemini_test_bot 普通用户群聊",
+      },
+    });
+    expect(streamCalls[4].model).toBe(NON_ADMIN_MAX_MODEL);
+  });
+
   it("supports /think level switching, /memory persistence across /reset, and admin /usage all", async () => {
     const { bot, store, streamCalls, apiCalls } = setupTestBot([111, 222], {
       adminUserIds: [111],
@@ -1120,7 +1254,7 @@ describe("Telegram bot integration", () => {
     expect(store.get(111).memories.map((m) => m.text)).toEqual(["写代码优先用 TypeScript"]);
 
     // 用户 222 发一次消息产生用量，然后测试 /usage all 权限与账单汇总
-    await bot.handleUpdate(makeTextUpdate(9, 222, "/model gemini-4-neon"));
+    await bot.handleUpdate(makeTextUpdate(9, 222, "/model gemini-helium"));
     await bot.handleUpdate(makeTextUpdate(10, 222, "你好"));
 
     apiCalls.length = 0;
@@ -2018,6 +2152,26 @@ describe("StickerCatalog & intent utilities", () => {
     expect(buildThinkingConfig("gemini-2.5-flash", "minimal")).toEqual({ thinkingBudget: 512 });
     expect(buildThinkingConfig("gemini-2.5-flash", "low")).toEqual({ thinkingBudget: 1024 });
     expect(buildThinkingConfig("gemini-1.5-pro", "low")).toBeUndefined();
+  });
+
+  it("enforces non-admin model allowlist capped at gemini-helium", () => {
+    expect(isModelAllowedForNonAdmin("gemini-helium")).toBe(true);
+    expect(isModelAllowedForNonAdmin("gemini-4-hydrogen")).toBe(true);
+    expect(isModelAllowedForNonAdmin("gemini-flash-latest")).toBe(true);
+    expect(isModelAllowedForNonAdmin("gemini-3.8-flash")).toBe(true);
+    expect(isModelAllowedForNonAdmin("gemini-2.5-flash-lite")).toBe(true);
+
+    expect(isModelAllowedForNonAdmin("gemini-4-neon")).toBe(false);
+    expect(isModelAllowedForNonAdmin("gemini-4-argon")).toBe(false);
+    expect(isModelAllowedForNonAdmin("gemini-4-carbon")).toBe(false);
+    expect(isModelAllowedForNonAdmin("gemini-pro-latest")).toBe(false);
+    expect(isModelAllowedForNonAdmin("gemini-3.1-pro-preview")).toBe(false);
+    expect(isModelAllowedForNonAdmin("gemini-2.5-pro")).toBe(false);
+    expect(isModelAllowedForNonAdmin("gemini-5-oxygen")).toBe(false);
+
+    expect(resolveModelForRole("gemini-4-neon", true)).toBe("gemini-4-neon");
+    expect(resolveModelForRole("gemini-4-neon", false)).toBe("gemini-helium");
+    expect(resolveModelForRole("gemini-2.5-flash", false)).toBe("gemini-2.5-flash");
   });
 
   it("estimates per-model USD cost accurately including legacy unattributed tokens", () => {

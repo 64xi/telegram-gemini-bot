@@ -15,6 +15,27 @@ import type {
 } from "./types.js";
 import { extractUrls, fetchFallbackWebContext } from "./urls.js";
 
+export const NON_ADMIN_MAX_MODEL = "gemini-helium";
+
+export function isModelAllowedForNonAdmin(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  if (!normalized) return false;
+  // 明确排除 Pro / Neon / Argon / Carbon / Ultra 等高阶模型
+  if (/(?:^|[-_.])(pro|neon|argon|carbon|ultra)(?:$|[-_.])/.test(normalized)) {
+    return false;
+  }
+  // 仅允许 Helium（氦）、Hydrogen（氢）及各类 Flash / Flash-Lite 模型
+  if (/^gemini-(?:4-)?helium(?:[-._].*)?$/.test(normalized)) return true;
+  if (/^gemini-4-hydrogen(?:[-._].*)?$/.test(normalized)) return true;
+  if (/^gemini-[a-z0-9._-]*flash(?:[-._a-z0-9]*)?$/.test(normalized)) return true;
+  return false;
+}
+
+export function resolveModelForRole(model: string, isAdmin: boolean): string {
+  if (isAdmin) return model;
+  return isModelAllowedForNonAdmin(model) ? model : NON_ADMIN_MAX_MODEL;
+}
+
 export const FALLBACK_MODELS = [
   "gemini-helium",
   "gemini-4-hydrogen",

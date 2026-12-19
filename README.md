@@ -9,7 +9,7 @@
 - **Telegram Business / Secretary Mode（私聊静默旁听 + 滚动压缩记忆）**：绑定 Telegram Business 后，平时你和好友正常私聊完全闭嘴（0 费用）并持久化缓存近期 80 条原文；超出条数自动进入滚动前情摘要压缩，聊几百条也不失忆；双方发 **`@哈基米`** / **`@ai`** / **`@机器人用户名`** 或直接回复机器人气泡即可带着完整上下文接话。
 - **访客模式（Guest Mode，类似 Mira Bot）**：在 `@BotFather` 开启 Guest Mode 后，无需拉群，直接在与好友的私聊或任意群聊中发送 `@机器人 问题`（支持引用好友文字/图片消息），机器人自带头像引用回复并流式刷新。
 - **内联模式 & 群聊 `@` 触发**：支持任意聊天框 `@机器人 问题` 内联卡片召唤（含单次强制联网搜索选项），以及拉入群聊后仅在 `@机器人` 或回复机器人时触发。
-- **严格白名单与管理员权限**：仅 `ALLOWED_USER_IDS` 中的用户可调用 Gemini API（支持多人英文逗号分隔），内置 `/id` 方便快速查询 Telegram User ID；支持 `ADMIN_USER_IDS`（未配置时默认首位白名单用户），仅管理员可通过 `/system` 统一控制全局与指定用户的系统提示词。
+- **严格白名单与管理员权限**：仅 `ALLOWED_USER_IDS` 中的用户可调用 Gemini API（支持多人英文逗号分隔），内置 `/id` 方便快速查询 Telegram User ID；支持 `ADMIN_USER_IDS`（未配置时默认首位白名单用户），仅管理员可使用高阶模型（`neon`/`argon`/`carbon`/`pro` 等，普通白名单用户最高封顶 `gemini-helium` 氦及以下模型）并通过 `/system` 统一控制全局与指定用户的系统提示词。
 - **多轮记忆、跨 `/reset` 长期个人记忆与防膨胀裁剪**：按聊天持久化到 `data/chats/*.json`（原子写入，重启不丢失），支持 `/reset` 清空与轮数/字符上限自动裁剪；支持 `/memory` 管理跨 `/reset` 持久保留的个人长期记忆（并在私聊、群聊、内联与访客模式下自动生效）。
 - **人格库录入与一键切换（`/persona`，仅管理员，别名 `/role`、`/p`）**：持久化存储到 `data/personas.json`，支持单行/多行及「回复消息直接录入」长人设、按钮一键切换、全局默认人格设置、**私聊后台静默切换好友 Business 人格（`/p biz` / `🤫 后台切好友人格`，对方完全无感知）**，以及**独立于人格库的按 `User ID` 专属态度规则（`/p rule`）与全场景说话人 `User ID`/身份自动标注**。
 - **思考深度调节（`/think`）**：支持一键切换 `minimal`（Gemini Helium 专属极速省钱档） / `low` / `medium` / `high` / `xhigh` / `default` 思考深度（自动兼容 Gemini 2.5 预算、非 Helium 模型自动降级 `minimal` 为 `low`，以及 `gemini-4-carbon` 上限），日常闲聊开 `minimal` 或 `low` 速度更快、费用立减。
@@ -111,7 +111,7 @@ sudo systemctl enable --now telegram-gemini-bot
 | --- | --- |
 | `/help` | 查看帮助、当前模型、思考深度、长期记忆与联网搜索状态 |
 | `/reset` | 清空当前多轮对话记忆（自动保留 `/memory` 长期个人记忆） |
-| `/model` | 弹出按钮一键切换 Gemini 模型，或 `/model 模型ID`（支持 `/model 氦` / `helium` 等快捷别名） |
+| `/model` | 弹出按钮一键切换 Gemini 模型，或 `/model 模型ID`（支持 `/model 氦` / `helium` 等快捷别名；普通用户最高封顶 `gemini-helium`，高阶模型仅限管理员） |
 | `/persona` | **仅管理员**：录入与切换人格、私聊后台隐身切好友人格（`/p biz`）及按 User ID 专属态度规则（`/p rule`），别名 `/role`、`/p` |
 | `/think` | 弹出按钮或 `/think minimal \| low \| medium \| high \| xhigh \| default` 调节思考深度 |
 | `/memory` | 管理跨 `/reset` 保留的长期个人记忆（`add` / `list` / `del <编号>` / `clear`，支持别名 `/mem`） |
