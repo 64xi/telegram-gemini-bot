@@ -16,6 +16,7 @@ import type {
 import { extractUrls, fetchFallbackWebContext } from "./urls.js";
 
 export const FALLBACK_MODELS = [
+  "gemini-helium",
   "gemini-4-hydrogen",
   "gemini-4-argon",
   "gemini-4-neon",
@@ -27,6 +28,7 @@ export const FALLBACK_MODELS = [
 ];
 
 export const VERTEX_EXPRESS_MODELS = [
+  "gemini-helium",
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
   "gemini-2.5-pro",
@@ -57,19 +59,25 @@ export function buildThinkingConfig(
 
   const normalized = model.trim().toLowerCase();
 
-  // Gemini 3 / 4 系列使用官方 thinkingLevel 参数
-  if (/^gemini-[34]\b|^gemini-[34][.-]/.test(normalized)) {
+  // Gemini 3 / 4 系列及 Gemini Helium 使用官方 thinkingLevel 参数
+  if (/^gemini-(?:[34](?:\b|[.-])|helium\b)/.test(normalized)) {
     const isCarbon = normalized.startsWith("gemini-4-carbon");
+    const supportsMinimal =
+      /^gemini-(?:4-)?helium\b/.test(normalized) || /^gemini-3(?:\b|[.-])/.test(normalized);
     const mappedLevel: ThinkingLevel =
-      level === "low"
-        ? ThinkingLevel.LOW
-        : level === "medium"
-          ? ThinkingLevel.MEDIUM
-          : level === "high"
-            ? ThinkingLevel.HIGH
-            : isCarbon
+      level === "minimal"
+        ? supportsMinimal
+          ? ThinkingLevel.MINIMAL
+          : ThinkingLevel.LOW
+        : level === "low"
+          ? ThinkingLevel.LOW
+          : level === "medium"
+            ? ThinkingLevel.MEDIUM
+            : level === "high"
               ? ThinkingLevel.HIGH
-              : ThinkingLevel.XHIGH;
+              : isCarbon
+                ? ThinkingLevel.HIGH
+                : ThinkingLevel.XHIGH;
 
     return { thinkingLevel: mappedLevel };
   }
@@ -77,6 +85,7 @@ export function buildThinkingConfig(
   // Gemini 2.5 系列使用 thinkingBudget（Token 预算）
   if (normalized.startsWith("gemini-2.5")) {
     const budgetMap: Record<Exclude<ThinkingLevelSetting, "default">, number> = {
+      minimal: 512,
       low: 1024,
       medium: 4096,
       high: 12288,
@@ -281,6 +290,7 @@ export class GeminiService implements GeminiClientLike {
 
       // 将常用模型排在前面，其余按字母倒序（新版本号通常靠前）
       const priority = [
+        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-4-argon",
         "gemini-4-neon",
@@ -325,7 +335,7 @@ export function formatGeminiError(error: unknown): string {
     return `❌ Gemini API Key 无效或无权限，请检查 .env 中的 GEMINI_API_KEY。\n详情：${message.slice(0, 220)}`;
   }
   if (/429|RESOURCE_EXHAUSTED|quota/i.test(message)) {
-    return "⏳ 触发 Gemini API 频率或配额限制（429），请稍等几秒重试，或用 /model 切换到 Flash / Hydrogen 模型。";
+    return "⏳ 触发 Gemini API 频率或配额限制（429），请稍等几秒重试，或用 /model 切换到 Helium / Flash / Hydrogen 模型。";
   }
   if (/404|NOT_FOUND|not found/i.test(message)) {
     return `❌ 当前模型不可用或名称有误，请发送 /model 切换为可用模型。\n详情：${message.slice(0, 260)}`;

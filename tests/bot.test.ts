@@ -27,6 +27,8 @@ import {
   splitTextChunks,
 } from "../src/formatting.js";
 import {
+  FALLBACK_MODELS,
+  VERTEX_EXPRESS_MODELS,
   buildThinkingConfig,
   formatGeminiError,
   type GeminiClientLike,
@@ -1050,6 +1052,27 @@ describe("Telegram bot integration", () => {
     expect(streamCalls[7].systemPrompt).toContain("默认提示词");
   });
 
+  it("supports switching to gemini-helium via aliases and /think minimal", async () => {
+    const { bot, store, streamCalls } = setupTestBot([111]);
+
+    await bot.handleUpdate(makeTextUpdate(1, 111, "/model 氦"));
+    expect(store.get(111).model).toBe("gemini-helium");
+
+    await bot.handleUpdate(makeTextUpdate(2, 111, "/model gemini-4-helium"));
+    expect(store.get(111).model).toBe("gemini-helium");
+
+    await bot.handleUpdate(makeTextUpdate(3, 111, "/model helium"));
+    expect(store.get(111).model).toBe("gemini-helium");
+
+    await bot.handleUpdate(makeTextUpdate(4, 111, "/think minimal"));
+    expect(store.get(111).thinkingLevel).toBe("minimal");
+
+    await bot.handleUpdate(makeTextUpdate(5, 111, "测试氦模型"));
+    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls[0].model).toBe("gemini-helium");
+    expect(streamCalls[0].thinkingLevel).toBe("minimal");
+  });
+
   it("supports /think level switching, /memory persistence across /reset, and admin /usage all", async () => {
     const { bot, store, streamCalls, apiCalls } = setupTestBot([111, 222], {
       adminUserIds: [111],
@@ -1975,18 +1998,31 @@ describe("StickerCatalog & intent utilities", () => {
     expect(catalog.pickStickerByEmoji("🎉")).toBe("official_party");
   });
 
-  it("builds safe thinkingConfig across Gemini 4, Carbon, and 2.5 models", () => {
+  it("builds safe thinkingConfig across Gemini Helium, Gemini 4, Carbon, and 2.5 models", () => {
+    expect(FALLBACK_MODELS[0]).toBe("gemini-helium");
+    expect(VERTEX_EXPRESS_MODELS[0]).toBe("gemini-helium");
+
+    expect(buildThinkingConfig("gemini-helium", "default")).toBeUndefined();
+    expect(buildThinkingConfig("gemini-helium", "minimal")).toEqual({ thinkingLevel: "MINIMAL" });
+    expect(buildThinkingConfig("gemini-helium", "low")).toEqual({ thinkingLevel: "LOW" });
+    expect(buildThinkingConfig("gemini-helium", "high")).toEqual({ thinkingLevel: "HIGH" });
+    expect(buildThinkingConfig("gemini-helium", "xhigh")).toEqual({ thinkingLevel: "XHIGH" });
+
     expect(buildThinkingConfig("gemini-4-hydrogen", "default")).toBeUndefined();
+    // 非 Helium 的 Gemini 4 选 minimal 时安全降级为 LOW
+    expect(buildThinkingConfig("gemini-4-hydrogen", "minimal")).toEqual({ thinkingLevel: "LOW" });
     expect(buildThinkingConfig("gemini-4-hydrogen", "low")).toEqual({ thinkingLevel: "LOW" });
     expect(buildThinkingConfig("gemini-4-neon", "xhigh")).toEqual({ thinkingLevel: "XHIGH" });
     // gemini-4-carbon 最高支持 HIGH，选择 xhigh 时自动安全降级
     expect(buildThinkingConfig("gemini-4-carbon", "xhigh")).toEqual({ thinkingLevel: "HIGH" });
+    expect(buildThinkingConfig("gemini-2.5-flash", "minimal")).toEqual({ thinkingBudget: 512 });
     expect(buildThinkingConfig("gemini-2.5-flash", "low")).toEqual({ thinkingBudget: 1024 });
     expect(buildThinkingConfig("gemini-1.5-pro", "low")).toBeUndefined();
   });
 
   it("estimates per-model USD cost accurately including legacy unattributed tokens", () => {
-    // 1M input ($1.50) + 1M output ($7.50) = $9.00 on gemini-4-hydrogen
+    // 1M input ($1.50) + 1M output ($7.50) = $9.00 on gemini-helium and gemini-4-hydrogen
+    expect(estimateModelCostUsd("gemini-helium", 1_000_000, 1_000_000)).toBeCloseTo(9.0, 6);
     expect(estimateModelCostUsd("gemini-4-hydrogen", 1_000_000, 1_000_000)).toBeCloseTo(9.0, 6);
     // 1M input ($3.00) + 1M output ($15.00) = $18.00 on gemini-4-neon
     expect(estimateModelCostUsd("gemini-4-neon", 1_000_000, 1_000_000)).toBeCloseTo(18.0, 6);

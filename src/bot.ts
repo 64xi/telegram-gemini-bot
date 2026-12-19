@@ -308,8 +308,29 @@ async function sendBusinessFormattedReply(
   }
 }
 
+const MODEL_ALIASES: Record<string, string> = {
+  氦: "gemini-helium",
+  helium: "gemini-helium",
+  "gemini-4-helium": "gemini-helium",
+  氢: "gemini-4-hydrogen",
+  hydrogen: "gemini-4-hydrogen",
+  氖: "gemini-4-neon",
+  neon: "gemini-4-neon",
+  氩: "gemini-4-argon",
+  argon: "gemini-4-argon",
+  碳: "gemini-4-carbon",
+  carbon: "gemini-4-carbon",
+};
+
+function resolveManualModelAlias(raw: string): string {
+  const trimmed = raw.trim();
+  return MODEL_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+}
+
 function formatThinkingLevel(level: ThinkingLevelSetting): string {
   switch (level) {
+    case "minimal":
+      return "🪶 Minimal（近乎不思考 / 极速最省）";
     case "low":
       return "⚡ Low（省钱 / 快速）";
     case "medium":
@@ -326,7 +347,8 @@ function formatThinkingLevel(level: ThinkingLevelSetting): string {
 function parseExplicitThinkingLevel(raw: string): ThinkingLevelSetting | null {
   const normalized = raw.trim().toLowerCase();
   if (["default", "auto", "reset", "默认", "自动"].includes(normalized)) return "default";
-  if (["low", "minimal", "min", "低", "省钱", "快"].includes(normalized)) return "low";
+  if (["minimal", "min", "极低", "最省", "极速"].includes(normalized)) return "minimal";
+  if (["low", "低", "省钱", "快"].includes(normalized)) return "low";
   if (["medium", "med", "mid", "中", "均衡"].includes(normalized)) return "medium";
   if (["high", "高", "深度"].includes(normalized)) return "high";
   if (["xhigh", "max", "ultra", "极高", "极限"].includes(normalized)) return "xhigh";
@@ -998,8 +1020,8 @@ export function createBot({
       "",
       "<b>常用命令：</b>",
       "• /reset — 清空当前多轮对话记忆（保留长期记忆）",
-      "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>）",
-      "• /think — 调节 Gemini 4 思考深度（<code>low</code> 省钱极速 / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
+      "• /model — 查看并一键切换 Gemini 模型（也支持 <code>/model 模型名</code>，如 <code>/model 氦</code>）",
+      "• /think — 调节思考深度（<code>minimal</code> / <code>low</code> / <code>medium</code> / <code>high</code> / <code>xhigh</code>）",
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
       "• /remind — 定时提醒与每日 AI 早报（如 <code>/remind 30m 拿快递</code>、<code>/remind 每天 09:00 ai 早报</code>）",
       "• /dnf — 查询 DNF 实时金价（如 <code>/dnf 跨6</code>、<code>/dnf all</code>，别名 <code>/gold</code>）",
@@ -1043,8 +1065,8 @@ export function createBot({
       const parsed = parseExplicitThinkingLevel(arg);
       if (!parsed) {
         await ctx.reply(
-          "⚠️ 无效的思考深度。可选值：<code>default</code> / <code>low</code> / <code>medium</code> / <code>high</code> / <code>xhigh</code>\n" +
-            "例如：<code>/think low</code>（日常聊天最省额度且更快）",
+          "⚠️ 无效的思考深度。可选值：<code>default</code> / <code>minimal</code> / <code>low</code> / <code>medium</code> / <code>high</code> / <code>xhigh</code>\n" +
+            "例如：<code>/think minimal</code>（Gemini Helium 极速最省）或 <code>/think low</code>",
           { parse_mode: "HTML" }
         );
         return;
@@ -1058,7 +1080,8 @@ export function createBot({
     }
 
     const levels: Array<{ id: ThinkingLevelSetting; label: string }> = [
-      { id: "low", label: "⚡ Low（省钱极速）" },
+      { id: "minimal", label: "🪶 Minimal（极速最省）" },
+      { id: "low", label: "⚡ Low（省钱快速）" },
       { id: "medium", label: "⚖️ Medium（均衡）" },
       { id: "high", label: "🧠 High（深度）" },
       { id: "xhigh", label: "🚀 XHigh（极限）" },
@@ -1079,8 +1102,8 @@ export function createBot({
         `🧠 <b>当前思考深度：</b>${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
         `当前模型：<code>${escapeHtml(state.model)}</code>`,
         "",
-        "💡 <b>省钱提示：</b>Gemini 4 默认采用 High 深度思考，思考 Token 按输出单价计费；日常闲聊切 <b>Low</b> 回复更快且可省一半以上费用。",
-        "<i>注：gemini-4-carbon 最高支持 High（选 XHigh 时会自动安全降级为 High）。</i>",
+        "💡 <b>省钱提示：</b>Gemini Helium / 4 默认采用 High 深度思考，思考 Token 按输出单价计费；日常闲聊切 <b>Minimal</b>（Helium 专属）或 <b>Low</b> 回复更快、费用大降。",
+        "<i>注：Minimal 仅 Gemini Helium / 3 系列原生支持（其他 Gemini 4 自动安全降级为 Low）；gemini-4-carbon 最高支持 High（选 XHigh 自动安全降级为 High）。</i>",
       ].join("\n"),
       {
         parse_mode: "HTML",
@@ -3406,10 +3429,11 @@ export function createBot({
   });
 
   bot.command("model", async (ctx) => {
-    const manualModel = ctx.match?.trim();
-    if (manualModel) {
+    const manualModelRaw = ctx.match?.trim();
+    if (manualModelRaw) {
+      const manualModel = resolveManualModelAlias(manualModelRaw);
       if (!/^[a-zA-Z0-9._-]+$/.test(manualModel)) {
-        await ctx.reply("⚠️ 模型名称格式不正确，例如：`/model gemini-flash-latest`");
+        await ctx.reply("⚠️ 模型名称格式不正确，例如：`/model gemini-helium` 或 `/model 氦`");
         return;
       }
       store.setModel(ctx.chat.id, manualModel);

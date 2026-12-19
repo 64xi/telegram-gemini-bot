@@ -8,6 +8,7 @@ export interface ModelPricing {
 }
 
 const MODEL_PRICING_RULES: Array<{ pattern: RegExp; pricing: ModelPricing }> = [
+  { pattern: /^gemini-(?:4-)?helium\b/i, pricing: { inputPerMillion: 1.5, outputPerMillion: 7.5 } },
   { pattern: /^gemini-4-hydrogen\b/i, pricing: { inputPerMillion: 1.5, outputPerMillion: 7.5 } },
   { pattern: /^gemini-4-neon\b/i, pricing: { inputPerMillion: 3.0, outputPerMillion: 15.0 } },
   { pattern: /^gemini-4-argon\b/i, pricing: { inputPerMillion: 4.0, outputPerMillion: 20.0 } },

@@ -9,7 +9,8 @@ export function parseThinkingLevel(
   if (!value) return fallback;
   const normalized = value.trim().toLowerCase();
   if (["default", "auto", "reset", "默认", "自动"].includes(normalized)) return "default";
-  if (["low", "minimal", "min", "低", "省钱", "快"].includes(normalized)) return "low";
+  if (["minimal", "min", "极低", "最省", "极速"].includes(normalized)) return "minimal";
+  if (["low", "低", "省钱", "快"].includes(normalized)) return "low";
   if (["medium", "med", "mid", "中", "均衡"].includes(normalized)) return "medium";
   if (["high", "高", "深度"].includes(normalized)) return "high";
   if (["xhigh", "max", "ultra", "极高", "极限"].includes(normalized)) return "xhigh";

@@ -1,4 +1,4 @@
-export type ThinkingLevelSetting = "default" | "low" | "medium" | "high" | "xhigh";
+export type ThinkingLevelSetting = "default" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export interface MemoryItem {
   id: number;
