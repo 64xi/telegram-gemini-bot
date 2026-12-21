@@ -13,6 +13,7 @@ import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
 import { StyleStore } from "./styles.js";
+import { TelegraphService } from "./telegraph.js";
 import { VpsMonitor } from "./vps.js";
 
 async function main(): Promise<void> {
@@ -46,6 +47,7 @@ async function main(): Promise<void> {
   const personas = new PersonaStore({ dataDir: config.dataDir });
   const dnfGold = new DnfGoldService();
   const vps = new VpsMonitor({ dataDir: config.dataDir });
+  const telegraph = new TelegraphService({ dataDir: config.dataDir });
   const bot = createBot({
     config,
     store,
@@ -57,6 +59,7 @@ async function main(): Promise<void> {
     personas,
     dnfGold,
     vps,
+    telegraph,
   });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;

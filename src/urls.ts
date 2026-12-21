@@ -71,6 +71,7 @@ export interface WechatArticleResult {
   accountName: string | null;
   publishTime: string | null;
   content: string | null;
+  rawContentHtml: string | null;
   imageUrls: string[];
 }
 
@@ -909,6 +910,7 @@ export function parseWechatArticleHtml(html: string, url: string): WechatArticle
     accountName,
     publishTime,
     content,
+    rawContentHtml: jsContentHtml,
     imageUrls,
   };
 }

@@ -53,6 +53,7 @@ import {
   buildStylePromptAddendum,
   parseDistilledStyleResponse,
 } from "./styles.js";
+import { TelegraphService } from "./telegraph.js";
 import type {
   AppConfig,
   BusinessChatState,
@@ -63,7 +64,7 @@ import type {
   StyleIntensity,
   ThinkingLevelSetting,
 } from "./types.js";
-import { buildLinkSummaryPrompt, extractUrls, isBareUrlText } from "./urls.js";
+import { buildLinkSummaryPrompt, extractUrls, isBareUrlText, isWechatArticleUrl } from "./urls.js";
 import {
   VpsMonitor,
   formatBytes,
@@ -86,6 +87,7 @@ export interface BotDependencies {
   personas?: PersonaStore;
   dnfGold?: DnfGoldService;
   vps?: VpsMonitor;
+  telegraph?: TelegraphService;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -715,6 +717,7 @@ export function createBot({
   personas = new PersonaStore({ dataDir: config.dataDir }),
   dnfGold = new DnfGoldService(),
   vps = new VpsMonitor({ dataDir: config.dataDir }),
+  telegraph = new TelegraphService({ dataDir: config.dataDir }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -1040,6 +1043,7 @@ export function createBot({
       "• /memory — 管理跨 /reset 保留的长期个人记忆（<code>add</code> / <code>list</code> / <code>del</code> / <code>clear</code>）",
       "• /remind — 定时提醒与每日 AI 早报（如 <code>/remind 30m 拿快递</code>、<code>/remind 每天 09:00 ai 早报</code>）",
       "• /dnf — 查询 DNF 实时金价（如 <code>/dnf 跨6</code>、<code>/dnf all</code>，别名 <code>/gold</code>）",
+      "• /iv — 微信公众号链接转 Telegram 即时预览（<code>/iv 公众号链接</code> 或回复链接发 /iv）",
       "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
@@ -3084,6 +3088,83 @@ export function createBot({
     }
   });
 
+  const buildWechatIvReply = async (
+    rawArg: string,
+    repliedText?: string
+  ): Promise<{ ok: true; html: string; telegraphUrl: string } | { ok: false; html: string }> => {
+    const urls = extractUrls(rawArg, repliedText);
+    const wechatUrl = urls.webUrls.find((u) => isWechatArticleUrl(u));
+    if (!wechatUrl) {
+      return {
+        ok: false,
+        html: [
+          "📖 <b>微信公众号即时预览（Instant View）用法：</b>",
+          "• <code>/iv https://mp.weixin.qq.com/s/...</code>",
+          "• 或者回复一条包含微信公众号链接的消息并发送 <code>/iv</code>",
+          "",
+          "<i>全程 0 AI 费用，生成 Telegram 官方 Telegraph 阅读页并自动弹出即时预览卡片。</i>",
+        ].join("\n"),
+      };
+    }
+
+    try {
+      const page = await telegraph.createWechatInstantView(wechatUrl);
+      const authorSuffix = page.accountName ? `（${escapeHtml(page.accountName)}）` : "";
+      const html = [
+        "📖 <b>Instant View 即时预览已生成</b>",
+        "",
+        `<b>${escapeHtml(page.title)}</b>${authorSuffix}`,
+        `👉 <a href="${escapeHtml(page.url)}">${escapeHtml(page.url)}</a>`,
+        "",
+        "<i>点击下方预览卡片的「Instant View / 即时预览」即可在 Telegram 内秒开无广告阅读。</i>",
+      ].join("\n");
+      return { ok: true, html, telegraphUrl: page.url };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        html: `⚠️ 生成 Instant View 失败：${escapeHtml(msg)}`,
+      };
+    }
+  };
+
+  bot.command(["iv", "instantview"], async (ctx) => {
+    const arg = ctx.match?.trim() ?? "";
+    const repliedText = (
+      ctx.message?.reply_to_message?.text ??
+      ctx.message?.reply_to_message?.caption ??
+      ""
+    ).trim();
+
+    const urls = extractUrls(arg, repliedText);
+    if (!urls.webUrls.some((u) => isWechatArticleUrl(u))) {
+      const usage = await buildWechatIvReply(arg, repliedText);
+      await ctx.reply(usage.html, {
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+      });
+      return;
+    }
+
+    const placeholder = await ctx.reply("📖 正在抓取公众号并生成 Instant View...");
+    const result = await buildWechatIvReply(arg, repliedText);
+    const previewOpts = result.ok
+      ? { is_disabled: false, url: result.telegraphUrl, show_above_text: false }
+      : { is_disabled: true };
+
+    await ctx.api
+      .editMessageText(ctx.chat.id, placeholder.message_id, result.html, {
+        parse_mode: "HTML",
+        link_preview_options: previewOpts,
+      })
+      .catch(async () => {
+        await ctx.reply(result.html, {
+          parse_mode: "HTML",
+          link_preview_options: previewOpts,
+        });
+      });
+  });
+
   bot.command(["sum", "summary"], async (ctx) => {
     const chatId = ctx.chat.id;
     const arg = ctx.match?.trim() ?? "";
@@ -3887,6 +3968,29 @@ export function createBot({
       return;
     }
 
+    // 访客模式生成微信公众号 Instant View（不走 Gemini API，零费用）
+    const guestIvMatch = rawText.match(/^\/(?:iv|instantview)(?:\s+([\s\S]*))?$/i);
+    if (guestIvMatch) {
+      const sent = await ctx.api.answerGuestQuery(guestQueryId, {
+        type: "article",
+        id: `guest_iv_${msg.message_id}`,
+        title: "Instant View",
+        input_message_content: {
+          message_text: "📖 正在生成 Instant View...",
+        },
+      });
+      const res = await buildWechatIvReply(guestIvMatch[1] ?? "", quotedText);
+      await ctx.api
+        .editMessageTextInline(sent.inline_message_id, res.html, {
+          parse_mode: "HTML",
+          link_preview_options: res.ok
+            ? { is_disabled: false, url: res.telegraphUrl, show_above_text: false }
+            : { is_disabled: true },
+        })
+        .catch(() => undefined);
+      return;
+    }
+
     // 访客模式直查或切换人格（不走 Gemini API，零费用）
     const guestPersonaMatch = rawText.match(/^\/(?:persona|role|p)(?:\s+([\s\S]*))?$/i);
     if (guestPersonaMatch) {
@@ -4441,6 +4545,25 @@ export function createBot({
               .catch(() => undefined);
           },
         });
+        return;
+      }
+
+      // 支持在好友私聊框里直接用 "@哈基米 /iv 公众号链接"（或回复链接发 "@哈基米 /iv"）生成即时预览（零 AI 费用）
+      const bizIvMatch = cleanedQuestion.match(/^\/(?:iv|instantview)(?:\s+([\s\S]*))?$/i);
+      if (bizIvMatch) {
+        const quotedForIv =
+          replied && !isReplyToBot ? (replied.text ?? replied.caption ?? "").trim() : "";
+        const res = await buildWechatIvReply(bizIvMatch[1] ?? "", quotedForIv);
+        await ctx.api
+          .sendMessage(peerChatId, res.html, {
+            business_connection_id: businessConnectionId,
+            parse_mode: "HTML",
+            link_preview_options: res.ok
+              ? { is_disabled: false, url: res.telegraphUrl, show_above_text: false }
+              : { is_disabled: true },
+            reply_parameters: { message_id: msg.message_id },
+          })
+          .catch(() => undefined);
         return;
       }
 
@@ -5005,6 +5128,7 @@ export const USER_BOT_COMMANDS: Array<{ command: string; description: string }> 
   { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
   { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
   { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+  { command: "iv", description: "微信公众号链接转 Telegram 即时预览（Instant View）" },
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },
   { command: "sticker", description: "开关表情包与动态表情功能" },
@@ -5021,6 +5145,7 @@ export const ADMIN_BOT_COMMANDS: Array<{ command: string; description: string }>
   { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
   { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
   { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+  { command: "iv", description: "微信公众号链接转 Telegram 即时预览（Instant View）" },
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },
   { command: "sticker", description: "开关表情包与动态表情功能" },

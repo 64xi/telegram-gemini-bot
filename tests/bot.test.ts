@@ -64,6 +64,11 @@ import {
   sanitizeStyleSample,
 } from "../src/styles.js";
 import {
+  TelegraphService,
+  buildWechatImageProxyUrl,
+  wechatArticleToTelegraphNodes,
+} from "../src/telegraph.js";
+import {
   buildLinkSummaryPrompt,
   extractUrls,
   formatFetchedTweetContext,
@@ -319,6 +324,7 @@ describe("Telegram bot integration", () => {
       stickers?: StickerCatalog;
       dnfGold?: DnfGoldService;
       vps?: VpsMonitor;
+      telegraph?: TelegraphService;
       nonameTgLogPath?: string;
       businessMaxRecentMessages?: number;
       businessSummarizeBatchSize?: number;
@@ -441,6 +447,7 @@ describe("Telegram bot integration", () => {
       personas,
       dnfGold,
       vps,
+      telegraph: options?.telegraph,
     });
     bot.botInfo = {
       id: 999999,
@@ -2216,6 +2223,91 @@ describe("Telegram bot integration", () => {
     );
     expect(regularDelete).toBeDefined();
   });
+
+  it("converts WeChat articles into Telegram Instant View links via /iv (direct & Business reply) with link preview enabled and zero Gemini calls", async () => {
+    const dataDir = createTempDir();
+    const mockFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://mp.weixin.qq.com/s/iv_demo") {
+        return new Response(
+          [
+            "<html><body>",
+            '<h1 id="activity-name">测试公众号文章</h1>',
+            '<a id="js_name">测试号</a>',
+            '<div id="js_content"><h2>小节一</h2><p>这是正文第一段。</p><img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/pic1/640" /></div>',
+            "</body></html>",
+          ].join("\n"),
+          { status: 200, headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+      if (url === "https://api.telegra.ph/createAccount") {
+        return new Response(
+          JSON.stringify({ ok: true, result: { access_token: "tok_demo_123" } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "https://api.telegra.ph/createPage") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { url: "https://telegra.ph/Test-Article-12-21", path: "Test-Article-12-21" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const telegraph = new TelegraphService({ dataDir, fetchFn: mockFetch });
+    const { bot, streamCalls, apiCalls } = setupTestBot([111], { telegraph });
+
+    // 1. 不带链接 -> 提示用法
+    await bot.handleUpdate(makeTextUpdate(1, 111, "/iv"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("微信公众号即时预览");
+
+    // 2. 私聊 /iv 公众号链接 -> 生成 Telegraph 链接且显式开启链接预览
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(2, 111, "/iv https://mp.weixin.qq.com/s/iv_demo"));
+    const ivEdit = apiCalls.find((c) => c.method === "editMessageText");
+    expect(String(ivEdit?.payload.text)).toContain("https://telegra.ph/Test-Article-12-21");
+    expect(ivEdit?.payload.link_preview_options).toMatchObject({
+      is_disabled: false,
+      url: "https://telegra.ph/Test-Article-12-21",
+    });
+
+    // 3. Business Mode 回复好友发的公众号链接发 "@哈基米 /iv" -> 命中缓存直接回 Instant View
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 3,
+      business_message: {
+        message_id: 3,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_owner_111",
+        chat: { id: 555, type: "private" as const, first_name: "小美" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@哈基米 /iv",
+        reply_to_message: {
+          message_id: 2,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 555, type: "private" as const, first_name: "小美" },
+          from: { id: 555, is_bot: false, first_name: "小美" },
+          text: "看看这篇 https://mp.weixin.qq.com/s/iv_demo",
+        },
+      },
+    });
+    const bizIv = apiCalls.find(
+      (c) => c.method === "sendMessage" && c.payload.business_connection_id === "bc_owner_111"
+    );
+    expect(String(bizIv?.payload.text)).toContain("https://telegra.ph/Test-Article-12-21");
+    expect(bizIv?.payload.link_preview_options).toMatchObject({
+      is_disabled: false,
+      url: "https://telegra.ph/Test-Article-12-21",
+    });
+    expect(streamCalls).toHaveLength(0);
+    // createAccount 与 createPage 都只被调过一次（第二次命中 24h 缓存）
+    expect(mockFetch.mock.calls.filter((c) => String(c[0]).includes("createAccount"))).toHaveLength(1);
+    expect(mockFetch.mock.calls.filter((c) => String(c[0]).includes("createPage"))).toHaveLength(1);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -3004,5 +3096,37 @@ describe("StickerCatalog & intent utilities", () => {
       { uri: "https://mp.weixin.qq.com/s/test1", title: "极客前线：深度解析 2026 AI 架构" },
       { uri: "https://www.bilibili.com/video/BV1xx411c7mD", title: "B站：十分钟讲透分布式缓存" },
     ]);
+  });
+
+  it("converts WeChat HTML to Telegraph nodes with wsrv.nl image proxy and preserves formatting", () => {
+    expect(buildWechatImageProxyUrl("https://mmbiz.qpic.cn/mmbiz_png/abc/640")).toContain(
+      "https://wsrv.nl/?url="
+    );
+    expect(buildWechatImageProxyUrl("https://example.com/photo.jpg")).toBe(
+      "https://example.com/photo.jpg"
+    );
+
+    const article = parseWechatArticleHtml(
+      [
+        "<html><body>",
+        '<h1 id="activity-name">测试标题</h1>',
+        '<a id="js_name">测试公众号</a>',
+        '<div id="js_content">',
+        "<h2>一、背景</h2>",
+        "<blockquote>重要引言内容</blockquote>",
+        "<p><strong>小标题加粗</strong></p>",
+        "<p>正文内容段落。</p>",
+        '<img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/abc/640" />',
+        "</div></body></html>",
+      ].join("\n"),
+      "https://mp.weixin.qq.com/s/node_test"
+    );
+    const nodes = wechatArticleToTelegraphNodes(article);
+    const json = JSON.stringify(nodes);
+    expect(json).toContain('"tag":"h3"');
+    expect(json).toContain('"tag":"blockquote"');
+    expect(json).toContain('"tag":"strong"');
+    expect(json).toContain("https://wsrv.nl/?url=");
+    expect(json).toContain("https://mp.weixin.qq.com/s/node_test");
   });
 });
