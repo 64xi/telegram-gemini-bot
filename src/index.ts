@@ -1,4 +1,9 @@
-import { createBot, startReminderScheduler, startVpsAlertScheduler } from "./bot.js";
+import {
+  createBot,
+  startReminderScheduler,
+  startVpsAlertScheduler,
+  syncBotCommands,
+} from "./bot.js";
 import { loadConfig } from "./config.js";
 import { DnfGoldService } from "./dnf.js";
 import { GeminiService } from "./gemini.js";
@@ -66,25 +71,7 @@ async function main(): Promise<void> {
     `🎭 已索引官方/公开贴纸 ${stickerStats.stickerCount} 张（${stickerStats.loadedStickerSets.length} 个包），动态表情 ${stickerStats.customEmojiCount} 个（${stickerStats.loadedCustomEmojiSets.length} 个包）。`
   );
 
-  await bot.api.setMyCommands([
-    { command: "help", description: "查看使用帮助与当前状态" },
-    { command: "reset", description: "清空多轮对话记忆（保留长期记忆）" },
-    { command: "model", description: "查看并一键切换 Gemini 模型" },
-    { command: "persona", description: "人格库、后台切好友人格与按人态度规则（仅管理员）" },
-    { command: "think", description: "调节思考深度（low 省钱极速 / medium / high / xhigh）" },
-    { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
-    { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
-    { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
-    { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
-    { command: "search", description: "开关 Google 联网搜索" },
-    { command: "sticker", description: "开关表情包与动态表情功能" },
-    { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
-    { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
-    { command: "vps", description: "VPS 探针监控（CPU/内存/磁盘/API延迟与告警，仅管理员）" },
-    { command: "nonamelog", description: "查看无名杀小程序访问登录日志（仅管理员）" },
-    { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
-    { command: "id", description: "查看我的 Telegram User ID" },
-  ]);
+  await syncBotCommands(bot, config);
 
   const stopReminders = startReminderScheduler(bot, {
     config,

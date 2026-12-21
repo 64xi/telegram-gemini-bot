@@ -3,11 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ADMIN_BOT_COMMANDS,
+  USER_BOT_COMMANDS,
   createBot,
   matchesBusinessTrigger,
   processDueReminders,
   processVpsAlerts,
   stripBusinessTriggers,
+  syncBotCommands,
 } from "../src/bot.js";
 import {
   loadConfig,
@@ -2156,6 +2159,47 @@ describe("Telegram bot integration", () => {
     const cbEdit = apiCalls.find((c) => c.method === "editMessageText");
     expect(String(cbEdit?.payload.text)).toContain("无名杀小程序访问用户汇总");
     expect(streamCalls).toHaveLength(0);
+  });
+
+  it("syncs tiered bot command menus hiding admin commands from default scope while granting admins chat-scoped menu", async () => {
+    const { bot, config, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+    });
+
+    await syncBotCommands(bot, config);
+
+    const defaultSet = apiCalls.find(
+      (c) => c.method === "setMyCommands" && c.payload.scope === undefined
+    );
+    const defaultNames = (
+      (defaultSet?.payload.commands as Array<{ command: string }>) ?? []
+    ).map((c) => c.command);
+    expect(defaultNames).toEqual(USER_BOT_COMMANDS.map((c) => c.command));
+    expect(defaultNames).not.toContain("persona");
+    expect(defaultNames).not.toContain("system");
+    expect(defaultNames).not.toContain("style");
+    expect(defaultNames).not.toContain("vps");
+    expect(defaultNames).not.toContain("nonamelog");
+
+    const adminSet = apiCalls.find(
+      (c) =>
+        c.method === "setMyCommands" &&
+        (c.payload.scope as { type?: string; chat_id?: number } | undefined)?.chat_id === 111
+    );
+    const adminNames = (
+      (adminSet?.payload.commands as Array<{ command: string }>) ?? []
+    ).map((c) => c.command);
+    expect(adminNames).toEqual(ADMIN_BOT_COMMANDS.map((c) => c.command));
+    expect(adminNames).toContain("persona");
+    expect(adminNames).toContain("vps");
+    expect(adminNames).toContain("nonamelog");
+
+    const regularDelete = apiCalls.find(
+      (c) =>
+        c.method === "deleteMyCommands" &&
+        (c.payload.scope as { type?: string; chat_id?: number } | undefined)?.chat_id === 222
+    );
+    expect(regularDelete).toBeDefined();
   });
 });
 

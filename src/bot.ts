@@ -4990,3 +4990,64 @@ export function startVpsAlertScheduler(
     clearInterval(timer);
   };
 }
+
+export const USER_BOT_COMMANDS: Array<{ command: string; description: string }> = [
+  { command: "help", description: "查看使用帮助与当前状态" },
+  { command: "reset", description: "清空多轮对话记忆（保留长期记忆）" },
+  { command: "model", description: "查看并一键切换 Gemini 模型" },
+  { command: "think", description: "调节思考深度（minimal / low / medium / high / xhigh）" },
+  { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
+  { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
+  { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+  { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
+  { command: "search", description: "开关 Google 联网搜索" },
+  { command: "sticker", description: "开关表情包与动态表情功能" },
+  { command: "usage", description: "查看累计 Token 用量与美元估算" },
+  { command: "id", description: "查看我的 Telegram User ID" },
+];
+
+export const ADMIN_BOT_COMMANDS: Array<{ command: string; description: string }> = [
+  { command: "help", description: "查看使用帮助与当前状态" },
+  { command: "reset", description: "清空多轮对话记忆（保留长期记忆）" },
+  { command: "model", description: "查看并一键切换 Gemini 模型" },
+  { command: "persona", description: "人格库、后台切好友人格与按人态度规则（仅管理员）" },
+  { command: "think", description: "调节思考深度（minimal / low / medium / high / xhigh）" },
+  { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
+  { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
+  { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+  { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
+  { command: "search", description: "开关 Google 联网搜索" },
+  { command: "sticker", description: "开关表情包与动态表情功能" },
+  { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
+  { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
+  { command: "vps", description: "VPS 探针监控（CPU/内存/磁盘/API延迟与告警，仅管理员）" },
+  { command: "nonamelog", description: "查看无名杀小程序访问登录日志（仅管理员）" },
+  { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
+  { command: "id", description: "查看我的 Telegram User ID" },
+];
+
+export async function syncBotCommands(bot: Bot, config: AppConfig): Promise<void> {
+  // 1. 默认全局菜单：仅展示普通用户命令，彻底对非管理员隐藏管理指令
+  await bot.api.setMyCommands(USER_BOT_COMMANDS);
+
+  // 2. 为每位管理员私聊单独下发完整管理菜单（若管理员尚未与机器人发过消息则安全忽略）
+  for (const adminId of config.adminUserIds) {
+    await bot.api
+      .setMyCommands(ADMIN_BOT_COMMANDS, {
+        scope: { type: "chat", chat_id: adminId },
+      })
+      .catch((err) => {
+        console.warn(`⚠️ 为管理员 ${adminId} 设置专属菜单失败（可能尚未私聊过机器人）：`, err);
+      });
+  }
+
+  // 3. 清理非管理员白名单用户可能残留的旧私聊专属菜单（例如曾经是管理员后降权）
+  for (const userId of config.allowedUserIds) {
+    if (config.adminUserIds.has(userId)) continue;
+    await bot.api
+      .deleteMyCommands({
+        scope: { type: "chat", chat_id: userId },
+      })
+      .catch(() => undefined);
+  }
+}
