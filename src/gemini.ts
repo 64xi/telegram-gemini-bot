@@ -13,7 +13,7 @@ import type {
   MediaAttachment,
   ThinkingLevelSetting,
 } from "./types.js";
-import { extractUrls, fetchFallbackWebContext, prefetchTwitterUrls } from "./urls.js";
+import { extractUrls, fetchFallbackWebContext, prefetchSupportedWebUrls } from "./urls.js";
 
 export const NON_ADMIN_MAX_MODEL = "gemini-helium";
 
@@ -127,9 +127,15 @@ export interface GeminiClientLike {
 export class GeminiService implements GeminiClientLike {
   private readonly ai: GoogleGenAI;
   private readonly useVertexAi: boolean;
+  private readonly bilibiliSessdata: string | null;
 
-  constructor(apiKey: string, useVertexAi: boolean = false) {
+  constructor(
+    apiKey: string,
+    useVertexAi: boolean = false,
+    options?: { bilibiliSessdata?: string | null }
+  ) {
     this.useVertexAi = useVertexAi;
+    this.bilibiliSessdata = options?.bilibiliSessdata?.trim() || null;
     this.ai = useVertexAi
       ? new GoogleGenAI({ vertexai: true, apiKey })
       : new GoogleGenAI({ apiKey });
@@ -143,9 +149,11 @@ export class GeminiService implements GeminiClientLike {
 
     const candidateWebUrls =
       input.webUrls ?? (input.urlContextEnabled ? extractUrls(input.userText).webUrls : []);
-    const twitterPrefetch =
+    const webPrefetch =
       candidateWebUrls.length > 0
-        ? await prefetchTwitterUrls(candidateWebUrls)
+        ? await prefetchSupportedWebUrls(candidateWebUrls, {
+            bilibiliSessdata: this.bilibiliSessdata,
+          })
         : {
             contextText: null,
             attachments: [],
@@ -162,11 +170,11 @@ export class GeminiService implements GeminiClientLike {
         },
       });
     }
-    for (const tweetImage of twitterPrefetch.attachments) {
+    for (const prefetchedImage of webPrefetch.attachments) {
       currentParts.push({
         inlineData: {
-          mimeType: tweetImage.mimeType,
-          data: tweetImage.data.toString("base64"),
+          mimeType: prefetchedImage.mimeType,
+          data: prefetchedImage.data.toString("base64"),
         },
       });
     }
@@ -178,8 +186,8 @@ export class GeminiService implements GeminiClientLike {
         },
       });
     }
-    const effectiveUserText = twitterPrefetch.contextText
-      ? `${input.userText}\n\n以下是服务端已直接抓取到的 X/Twitter 推文原始内容（请直接基于以下内容回答，不要再说推文链接无法访问）：\n${twitterPrefetch.contextText}`
+    const effectiveUserText = webPrefetch.contextText
+      ? `${input.userText}\n\n以下是服务端已直接抓取到的页面/推文/视频内容（请直接基于以下内容回答，不要再说链接无法访问；若明确提示触发验证则如实转告用户）：\n${webPrefetch.contextText}`
       : input.userText;
     currentParts.push({ text: effectiveUserText });
     contents.push({ role: "user", parts: currentParts });
@@ -189,17 +197,17 @@ export class GeminiService implements GeminiClientLike {
     let inputTokens = 0;
     let outputTokens = 0;
     const sourcesMap = new Map<string, GroundingSource>();
-    for (const src of twitterPrefetch.sources) {
+    for (const src of webPrefetch.sources) {
       sourcesMap.set(src.uri, src);
     }
 
     const remainingWebUrls = candidateWebUrls.filter(
-      (u) => !twitterPrefetch.handledOriginalUrls.has(u)
+      (u) => !webPrefetch.handledOriginalUrls.has(u)
     );
     const thinkingConfig = buildThinkingConfig(input.model, input.thinkingLevel);
     let useUrlContextTool =
       Boolean(input.urlContextEnabled) &&
-      (twitterPrefetch.handledOriginalUrls.size === 0 || remainingWebUrls.length > 0);
+      (webPrefetch.handledOriginalUrls.size === 0 || remainingWebUrls.length > 0);
     let usedFallbackWebFetch = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {

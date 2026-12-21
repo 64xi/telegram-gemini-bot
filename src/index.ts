@@ -28,7 +28,9 @@ async function main(): Promise<void> {
     maxMemories: config.maxMemories,
     businessMaxRecentMessages: config.businessMaxRecentMessages,
   });
-  const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi);
+  const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi, {
+    bilibiliSessdata: config.bilibiliSessdata,
+  });
   const stickers = new StickerCatalog();
   const holidays = new CnHolidayCalendar({ dataDir: config.dataDir });
   const reminders = new ReminderStore({

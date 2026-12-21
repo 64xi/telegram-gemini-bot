@@ -180,4 +180,5 @@ export interface AppConfig {
   styleLearnBatchSize: number;
   dataDir: string;
   nonameTgLogPath: string;
+  bilibiliSessdata?: string | null;
 }

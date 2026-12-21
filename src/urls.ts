@@ -8,7 +8,10 @@ const TWITTER_API_TIMEOUT_MS = 8000;
 const TWITTER_IMAGE_TIMEOUT_MS = 6000;
 const TWITTER_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const TWITTER_MAX_IMAGES_PER_REQUEST = 3;
+const WECHAT_MAX_IMAGES_FOR_SHORT_POST = 2;
 const TWITTER_USER_AGENT = "TelegramGeminiBot/1.0 (+https://github.com/64xi/telegram-gemini-bot)";
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 export interface ExtractedUrls {
   allUrls: string[];
@@ -60,6 +63,54 @@ export interface PrefetchedTwitterResult {
   sources: GroundingSource[];
   handledOriginalUrls: Set<string>;
 }
+
+export interface WechatArticleResult {
+  url: string;
+  blockedByVerify: boolean;
+  title: string | null;
+  accountName: string | null;
+  publishTime: string | null;
+  content: string | null;
+  imageUrls: string[];
+}
+
+export interface BilibiliUrlRef {
+  originalUrl: string;
+  bvid?: string;
+  aid?: string;
+  isShortUrl?: boolean;
+}
+
+export interface BilibiliCommentItem {
+  author: string;
+  likes: number;
+  text: string;
+}
+
+export interface BilibiliVideoResult {
+  canonicalUrl: string;
+  bvid: string | null;
+  aid: string | null;
+  title: string;
+  ownerName: string | null;
+  category: string | null;
+  durationSec: number | null;
+  pubDateText: string | null;
+  desc: string | null;
+  pages: string[];
+  stats: {
+    view: number | null;
+    like: number | null;
+    coin: number | null;
+    favorite: number | null;
+    reply: number | null;
+    danmaku: number | null;
+  };
+  hotComments: BilibiliCommentItem[];
+  subtitleText: string | null;
+}
+
+export type PrefetchedWebResult = PrefetchedTwitterResult;
 
 const TWITTER_HOSTS = new Set([
   "x.com",
@@ -125,6 +176,47 @@ export function parseTwitterStatusUrl(rawUrl: string): TwitterUrlRef | null {
 
 export function isTwitterStatusUrl(url: string): boolean {
   return parseTwitterStatusUrl(url) !== null;
+}
+
+export function isWechatArticleUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "mp.weixin.qq.com") return false;
+    return parsed.pathname === "/s" || parsed.pathname.startsWith("/s/");
+  } catch {
+    return false;
+  }
+}
+
+export function parseBilibiliVideoUrl(rawUrl: string): BilibiliUrlRef | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www\.|m\.)/, "");
+
+    if (host === "b23.tv" && parsed.pathname.length > 1) {
+      return { originalUrl: rawUrl, isShortUrl: true };
+    }
+    if (host !== "bilibili.com") return null;
+
+    const bvMatch = parsed.pathname.match(/\/video\/(BV[0-9A-Za-z]{10})/i);
+    if (bvMatch) {
+      return { originalUrl: rawUrl, bvid: `BV${bvMatch[1].slice(2)}` };
+    }
+    const avMatch = parsed.pathname.match(/\/video\/av(\d+)/i);
+    if (avMatch) {
+      return { originalUrl: rawUrl, aid: avMatch[1] };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isBilibiliVideoUrl(rawUrl: string): boolean {
+  return parseBilibiliVideoUrl(rawUrl) !== null;
 }
 
 export function isPrivateOrUnsafeHost(hostname: string): boolean {
@@ -556,7 +648,8 @@ async function fetchJsonWithTimeout(
 
 async function downloadSafeImage(
   imageUrl: string,
-  fetchFn: typeof fetch
+  fetchFn: typeof fetch,
+  extraHeaders?: Record<string, string>
 ): Promise<MediaAttachment | null> {
   try {
     const parsed = new URL(imageUrl);
@@ -572,6 +665,7 @@ async function downloadSafeImage(
         headers: {
           "User-Agent": TWITTER_USER_AGENT,
           Accept: "image/*",
+          ...extraHeaders,
         },
       });
       if (!res.ok) return null;
@@ -683,39 +777,609 @@ export async function prefetchTwitterUrls(
   };
 }
 
-function htmlToReadableText(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
-    .replace(/<\/(p|div|h[1-6]|li|br|tr|section|article)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+function decodeHtmlEntities(text: string): string {
+  return text
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const n = Number.parseInt(code, 10);
+      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : "";
+    });
+}
+
+function htmlToReadableText(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+      .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+      .replace(/<\/(p|div|h[1-6]|li|br|tr|section|article|blockquote)>/gi, "\n")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+  )
     .replace(/[ \t]+/g, " ")
+    .replace(/[ \t]*\n[ \t]*/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
-export async function fetchFallbackWebContext(webUrls: string[]): Promise<string | null> {
-  if (webUrls.length === 0) return null;
-  const sections: string[] = [];
+function extractBalancedDivById(html: string, id: string): string | null {
+  const openRegex = new RegExp(`<div\\b[^>]*\\bid=["']${id}["'][^>]*>`, "i");
+  const openMatch = openRegex.exec(html);
+  if (!openMatch) return null;
 
-  for (const url of webUrls.slice(0, 3)) {
+  const contentStart = openMatch.index + openMatch[0].length;
+  const tagRegex = /<\/?div\b[^>]*>/gi;
+  tagRegex.lastIndex = contentStart;
+
+  let depth = 1;
+  let match: RegExpExecArray | null;
+  while ((match = tagRegex.exec(html)) !== null) {
+    if (/^<\/div/i.test(match[0])) {
+      depth -= 1;
+      if (depth === 0) {
+        return html.slice(contentStart, match.index);
+      }
+    } else if (!/\/>$/.test(match[0])) {
+      depth += 1;
+    }
+  }
+
+  // 兜底：若闭合标签异常，截取后续一段避免报错
+  return html.slice(contentStart, contentStart + 60000);
+}
+
+function formatUnixSecToShanghai(unixSec: number): string {
+  try {
+    const formatter = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    return formatter.format(new Date(unixSec * 1000)).replace("T", " ");
+  } catch {
+    return String(unixSec);
+  }
+}
+
+export function parseWechatArticleHtml(html: string, url: string): WechatArticleResult {
+  const jsContentHtml = extractBalancedDivById(html, "js_content");
+
+  const titleFromH1 = html.match(/<h1[^>]*id=["']activity-name["'][^>]*>([\s\S]*?)<\/h1>/i)?.[1];
+  const titleFromOg =
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
+    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i)?.[1];
+  const titleFromVar = html.match(/var\s+msg_title\s*=\s*['"]([^'"]+)['"]/i)?.[1];
+  const title = asNonEmptyString(
+    htmlToReadableText(titleFromH1 ?? "") ||
+      decodeHtmlEntities(titleFromOg ?? "") ||
+      decodeHtmlEntities(titleFromVar ?? "")
+  );
+
+  const authorFromTag = html.match(/<a[^>]*id=["']js_name["'][^>]*>([\s\S]*?)<\/a>/i)?.[1];
+  const authorFromVar = html.match(/var\s+nickname\s*=\s*(?:htmlDecode\()?["']([^"']+)["']/i)?.[1];
+  const authorFromMeta =
+    html.match(/<meta[^>]+name=["']author["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
+    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']author["']/i)?.[1];
+  const accountName = asNonEmptyString(
+    htmlToReadableText(authorFromTag ?? "") ||
+      decodeHtmlEntities(authorFromVar ?? "") ||
+      decodeHtmlEntities(authorFromMeta ?? "")
+  );
+
+  const createTimeVar = html.match(/var\s+createTime\s*=\s*['"]([^'"]+)['"]/i)?.[1];
+  const ctSecMatch = html.match(/(?:var\s+ct\s*=|"ct"\s*:)\s*["']?(\d{10})["']?/i)?.[1];
+  const publishTime =
+    asNonEmptyString(createTimeVar) ??
+    (ctSecMatch ? formatUnixSecToShanghai(Number.parseInt(ctSecMatch, 10)) : null);
+
+  const imageUrls: string[] = [];
+  if (jsContentHtml) {
+    const imgRegex = /<img\b[^>]*\b(?:data-src|src)=["'](https?:\/\/[^"']+)["'][^>]*>/gi;
+    const seenImgs = new Set<string>();
+    for (const m of jsContentHtml.matchAll(imgRegex)) {
+      const imgUrl = decodeHtmlEntities(m[1]);
+      if (seenImgs.has(imgUrl)) continue;
+      seenImgs.add(imgUrl);
+      imageUrls.push(imgUrl);
+      if (imageUrls.length >= 6) break;
+    }
+  }
+
+  const content = jsContentHtml
+    ? asNonEmptyString(htmlToReadableText(jsContentHtml).slice(0, FALLBACK_MAX_CHARS_PER_URL))
+    : null;
+
+  const looksLikeVerify =
+    !content &&
+    /(环境异常|完成验证|去验证|secitptpage|访问过于频繁|请在微信客户端打开链接)/i.test(html);
+
+  return {
+    url,
+    blockedByVerify: looksLikeVerify,
+    title,
+    accountName,
+    publishTime,
+    content,
+    imageUrls,
+  };
+}
+
+export function formatWechatArticleContext(article: WechatArticleResult): string {
+  if (article.blockedByVerify) {
+    return [
+      `[微信公众号文章抓取受限：${article.url}]`,
+      "服务端请求该公众号文章时触发了微信的环境验证页面，无法直接读取正文。",
+      "请直接、礼貌地告知用户：该公众号链接触发了微信验证，麻烦复制文章正文或截图发给你来进行总结，不要编造文章内容。",
+    ].join("\n");
+  }
+
+  const lines = [`[微信公众号文章：${article.url}]`];
+  if (article.title) lines.push(`标题：${article.title}`);
+  const metaParts = [
+    article.accountName ? `公众号：${article.accountName}` : "",
+    article.publishTime ? `发布时间：${article.publishTime}` : "",
+  ].filter(Boolean);
+  if (metaParts.length > 0) lines.push(metaParts.join(" | "));
+  if (article.content) {
+    lines.push("", "文章正文：", article.content);
+  }
+  return lines.join("\n").slice(0, FALLBACK_MAX_CHARS_PER_URL);
+}
+
+export async function fetchWechatArticle(
+  url: string,
+  options?: { fetchFn?: typeof fetch }
+): Promise<WechatArticleResult | null> {
+  const fetchFn = options?.fetchFn ?? fetch;
+  try {
+    const parsed = new URL(url);
+    if (isPrivateOrUnsafeHost(parsed.hostname)) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FALLBACK_FETCH_TIMEOUT_MS);
     try {
-      const twitterRef = parseTwitterStatusUrl(url);
-      if (twitterRef) {
-        const tweet = await fetchTwitterStatus(twitterRef);
-        if (tweet) {
-          sections.push(formatFetchedTweetContext(tweet));
-          continue;
+      const res = await fetchFn(url, {
+        signal: controller.signal,
+        redirect: "follow",
+        headers: {
+          "User-Agent": BROWSER_USER_AGENT,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "zh-CN,zh;q=0.9",
+        },
+      });
+      if (!res.ok) return null;
+      const finalUrl = res.url || url;
+      if (isPrivateOrUnsafeHost(new URL(finalUrl).hostname)) return null;
+      const html = await res.text();
+      const article = parseWechatArticleHtml(html, url);
+      if (!article.blockedByVerify && !article.content && !article.title && article.imageUrls.length === 0) {
+        return null;
+      }
+      return article;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function formatDurationMmSs(seconds: number | null): string | null {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+export function parseBilibiliViewPayload(payload: unknown): {
+  video: BilibiliVideoResult;
+  cid: number | null;
+} | null {
+  if (!payload || typeof payload !== "object") return null;
+  const root = payload as Record<string, unknown>;
+  if (root.code !== 0 || !root.data || typeof root.data !== "object") return null;
+
+  const data = root.data as Record<string, unknown>;
+  const title = asNonEmptyString(data.title);
+  if (!title) return null;
+
+  const bvid = asNonEmptyString(data.bvid);
+  const aidNum = asFiniteNumber(data.aid);
+  const aid = aidNum !== null ? String(Math.floor(aidNum)) : asNonEmptyString(data.aid);
+  const cid = asFiniteNumber(data.cid);
+  const owner = (data.owner ?? {}) as Record<string, unknown>;
+  const stat = (data.stat ?? {}) as Record<string, unknown>;
+  const pubdate = asFiniteNumber(data.pubdate);
+
+  const rawPages = Array.isArray(data.pages) ? data.pages : [];
+  const pages =
+    rawPages.length > 1
+      ? rawPages
+          .slice(0, 20)
+          .map((p, idx) => {
+            if (!p || typeof p !== "object") return null;
+            const part = asNonEmptyString((p as Record<string, unknown>).part);
+            return part ? `P${idx + 1}: ${part}` : null;
+          })
+          .filter((s): s is string => Boolean(s))
+      : [];
+
+  const canonicalUrl = bvid
+    ? `https://www.bilibili.com/video/${bvid}`
+    : aid
+      ? `https://www.bilibili.com/video/av${aid}`
+      : "https://www.bilibili.com";
+
+  return {
+    cid,
+    video: {
+      canonicalUrl,
+      bvid,
+      aid,
+      title,
+      ownerName: asNonEmptyString(owner.name),
+      category: asNonEmptyString(data.tname),
+      durationSec: asFiniteNumber(data.duration),
+      pubDateText: pubdate !== null ? formatUnixSecToShanghai(pubdate) : null,
+      desc: asNonEmptyString(data.desc),
+      pages,
+      stats: {
+        view: asFiniteNumber(stat.view),
+        like: asFiniteNumber(stat.like),
+        coin: asFiniteNumber(stat.coin),
+        favorite: asFiniteNumber(stat.favorite),
+        reply: asFiniteNumber(stat.reply),
+        danmaku: asFiniteNumber(stat.danmaku),
+      },
+      hotComments: [],
+      subtitleText: null,
+    },
+  };
+}
+
+export function parseBilibiliRepliesPayload(payload: unknown): BilibiliCommentItem[] {
+  if (!payload || typeof payload !== "object") return [];
+  const root = payload as Record<string, unknown>;
+  if (root.code !== 0 || !root.data || typeof root.data !== "object") return [];
+  const data = root.data as Record<string, unknown>;
+  const hots = Array.isArray(data.hots) ? data.hots : [];
+  const replies = Array.isArray(data.replies) ? data.replies : [];
+  const list = hots.length > 0 ? hots : replies;
+
+  const result: BilibiliCommentItem[] = [];
+  for (const item of list.slice(0, 5)) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const member = (obj.member ?? {}) as Record<string, unknown>;
+    const content = (obj.content ?? {}) as Record<string, unknown>;
+    const text = asNonEmptyString(content.message);
+    if (!text) continue;
+    result.push({
+      author: asNonEmptyString(member.uname) ?? "网友",
+      likes: asFiniteNumber(obj.like) ?? 0,
+      text: text.replace(/\s+/g, " ").slice(0, 280),
+    });
+  }
+  return result;
+}
+
+export function formatBilibiliVideoContext(video: BilibiliVideoResult): string {
+  const lines = [
+    `[B站视频信息：${video.canonicalUrl}]`,
+    `标题：${video.title}`,
+  ];
+
+  const metaParts = [
+    video.ownerName ? `UP主：${video.ownerName}` : "",
+    video.category ? `分区：${video.category}` : "",
+    formatDurationMmSs(video.durationSec) ? `时长：${formatDurationMmSs(video.durationSec)}` : "",
+    video.pubDateText ? `发布：${video.pubDateText}` : "",
+  ].filter(Boolean);
+  if (metaParts.length > 0) lines.push(metaParts.join(" | "));
+
+  const statParts: string[] = [];
+  if (video.stats.view !== null) statParts.push(`播放 ${video.stats.view}`);
+  if (video.stats.like !== null) statParts.push(`点赞 ${video.stats.like}`);
+  if (video.stats.coin !== null) statParts.push(`投币 ${video.stats.coin}`);
+  if (video.stats.favorite !== null) statParts.push(`收藏 ${video.stats.favorite}`);
+  if (video.stats.danmaku !== null) statParts.push(`弹幕 ${video.stats.danmaku}`);
+  if (statParts.length > 0) lines.push(`数据：${statParts.join(" · ")}`);
+
+  if (video.desc) {
+    lines.push("", "视频简介：", video.desc.slice(0, 2000));
+  }
+
+  if (video.pages.length > 0) {
+    lines.push("", "分 P 章节目录：", video.pages.join("\n"));
+  }
+
+  if (video.subtitleText) {
+    lines.push("", "视频字幕逐字稿：", video.subtitleText.slice(0, 8000));
+  } else {
+    lines.push(
+      "",
+      "（注：当前未获取到视频字幕逐字稿，请基于上方标题、简介、分 P 目录与高赞热评提炼重点，如信息不足可如实说明。）"
+    );
+  }
+
+  if (video.hotComments.length > 0) {
+    lines.push(
+      "",
+      "高赞热门评论参考：",
+      ...video.hotComments.map(
+        (c, idx) => `${idx + 1}. ${c.author}（👍${c.likes}）：${c.text}`
+      )
+    );
+  }
+
+  return lines.join("\n").slice(0, FALLBACK_MAX_CHARS_PER_URL);
+}
+
+async function resolveBilibiliShortUrl(
+  shortUrl: string,
+  fetchFn: typeof fetch
+): Promise<BilibiliUrlRef | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FALLBACK_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(shortUrl, {
+      signal: controller.signal,
+      redirect: "follow",
+      headers: { "User-Agent": BROWSER_USER_AGENT },
+    });
+    const finalUrl = res.url || shortUrl;
+    if (isPrivateOrUnsafeHost(new URL(finalUrl).hostname)) return null;
+    const parsed = parseBilibiliVideoUrl(finalUrl);
+    return parsed && !parsed.isShortUrl ? { ...parsed, originalUrl: shortUrl } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBilibiliJson(
+  url: string,
+  fetchFn: typeof fetch,
+  sessdata?: string | null
+): Promise<unknown | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FALLBACK_FETCH_TIMEOUT_MS);
+  try {
+    const headers: Record<string, string> = {
+      "User-Agent": BROWSER_USER_AGENT,
+      Referer: "https://www.bilibili.com/",
+      Accept: "application/json",
+    };
+    if (sessdata?.trim()) {
+      headers.Cookie = `SESSDATA=${sessdata.trim()}`;
+    }
+    const res = await fetchFn(url, {
+      signal: controller.signal,
+      redirect: "follow",
+      headers,
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBilibiliSubtitleText(
+  bvid: string,
+  cid: number,
+  fetchFn: typeof fetch,
+  sessdata?: string | null
+): Promise<string | null> {
+  const endpoints = [
+    `https://api.bilibili.com/x/player/wbi/v2?bvid=${encodeURIComponent(bvid)}&cid=${cid}`,
+    `https://api.bilibili.com/x/player/v2?bvid=${encodeURIComponent(bvid)}&cid=${cid}`,
+  ];
+
+  let subtitleUrl: string | null = null;
+  for (const ep of endpoints) {
+    const json = await fetchBilibiliJson(ep, fetchFn, sessdata);
+    if (!json || typeof json !== "object") continue;
+    const root = json as Record<string, unknown>;
+    if (root.code !== 0 || !root.data || typeof root.data !== "object") continue;
+    const subtitleObj = (root.data as Record<string, unknown>).subtitle as
+      | Record<string, unknown>
+      | undefined;
+    const list = Array.isArray(subtitleObj?.subtitles) ? subtitleObj.subtitles : [];
+    if (list.length === 0) continue;
+
+    const preferred =
+      list.find(
+        (s) =>
+          s &&
+          typeof s === "object" &&
+          /^(?:zh|ai-zh)/i.test(String((s as Record<string, unknown>).lan ?? ""))
+      ) ?? list[0];
+
+    const rawUrl =
+      preferred && typeof preferred === "object"
+        ? asNonEmptyString((preferred as Record<string, unknown>).subtitle_url)
+        : null;
+    if (rawUrl) {
+      subtitleUrl = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
+      break;
+    }
+  }
+
+  if (!subtitleUrl) return null;
+  try {
+    if (isPrivateOrUnsafeHost(new URL(subtitleUrl).hostname)) return null;
+  } catch {
+    return null;
+  }
+
+  const subJson = await fetchBilibiliJson(subtitleUrl, fetchFn);
+  if (!subJson || typeof subJson !== "object") return null;
+  const body = Array.isArray((subJson as Record<string, unknown>).body)
+    ? ((subJson as Record<string, unknown>).body as unknown[])
+    : [];
+  const lines = body
+    .map((row) =>
+      row && typeof row === "object"
+        ? asNonEmptyString((row as Record<string, unknown>).content)
+        : null
+    )
+    .filter((s): s is string => Boolean(s));
+  return lines.length > 0 ? lines.join(" ").slice(0, 8000) : null;
+}
+
+export async function fetchBilibiliVideo(
+  ref: BilibiliUrlRef,
+  options?: { fetchFn?: typeof fetch; sessdata?: string | null }
+): Promise<BilibiliVideoResult | null> {
+  const fetchFn = options?.fetchFn ?? fetch;
+  const resolved = ref.isShortUrl ? await resolveBilibiliShortUrl(ref.originalUrl, fetchFn) : ref;
+  if (!resolved || (!resolved.bvid && !resolved.aid)) return null;
+
+  const query = resolved.bvid
+    ? `bvid=${encodeURIComponent(resolved.bvid)}`
+    : `aid=${encodeURIComponent(resolved.aid!)}`;
+  const viewJson = await fetchBilibiliJson(
+    `https://api.bilibili.com/x/web-interface/view?${query}`,
+    fetchFn,
+    options?.sessdata
+  );
+  const parsed = parseBilibiliViewPayload(viewJson);
+  if (!parsed) return null;
+
+  const { video, cid } = parsed;
+
+  // 并发拉取高赞热评与可选字幕（任一失败均不影响返回基础视频信息）
+  const [replyJson, subtitleText] = await Promise.all([
+    video.aid
+      ? fetchBilibiliJson(
+          `https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(video.aid)}&sort=2&ps=5`,
+          fetchFn,
+          options?.sessdata
+        )
+      : Promise.resolve(null),
+    video.bvid && cid
+      ? fetchBilibiliSubtitleText(video.bvid, cid, fetchFn, options?.sessdata)
+      : Promise.resolve(null),
+  ]);
+
+  video.hotComments = parseBilibiliRepliesPayload(replyJson);
+  video.subtitleText = subtitleText;
+  return video;
+}
+
+export async function prefetchSupportedWebUrls(
+  urls: string[],
+  options?: { fetchFn?: typeof fetch; downloadImages?: boolean; bilibiliSessdata?: string | null }
+): Promise<PrefetchedWebResult> {
+  const fetchFn = options?.fetchFn ?? fetch;
+  const downloadImages = options?.downloadImages ?? true;
+
+  // 1. 先处理 X / Twitter 链接
+  const tw = await prefetchTwitterUrls(urls, { fetchFn, downloadImages });
+
+  const sections: string[] = tw.contextText ? [tw.contextText] : [];
+  const attachments: MediaAttachment[] = [...tw.attachments];
+  const sources: GroundingSource[] = [...tw.sources];
+  const handledOriginalUrls = new Set<string>(tw.handledOriginalUrls);
+
+  const seenWechat = new Set<string>();
+  const seenBili = new Set<string>();
+
+  for (const url of urls) {
+    if (handledOriginalUrls.has(url)) continue;
+
+    // 2. 微信公众号文章
+    if (isWechatArticleUrl(url) && !seenWechat.has(url) && seenWechat.size < 2) {
+      seenWechat.add(url);
+      const article = await fetchWechatArticle(url, { fetchFn });
+      if (!article) continue;
+
+      handledOriginalUrls.add(url);
+      sections.push(formatWechatArticleContext(article));
+      sources.push({
+        uri: url,
+        title: article.title
+          ? `${article.accountName ? `${article.accountName}：` : ""}${article.title}`
+          : "微信公众号文章",
+      });
+
+      // 省 Token 策略：常规长文只喂纯文本；仅当正文很短（如纯长图推文）时拉取前 1~2 张图
+      const textLen = article.content?.length ?? 0;
+      if (
+        downloadImages &&
+        !article.blockedByVerify &&
+        textLen < 300 &&
+        article.imageUrls.length > 0 &&
+        attachments.length < TWITTER_MAX_IMAGES_PER_REQUEST
+      ) {
+        const slots = Math.min(
+          WECHAT_MAX_IMAGES_FOR_SHORT_POST,
+          TWITTER_MAX_IMAGES_PER_REQUEST - attachments.length
+        );
+        for (const imgUrl of article.imageUrls.slice(0, slots)) {
+          const img = await downloadSafeImage(imgUrl, fetchFn, {
+            Referer: "https://mp.weixin.qq.com/",
+          });
+          if (img) attachments.push(img);
         }
       }
+      continue;
+    }
 
+    // 3. B站视频（长链 & b23.tv 短链）
+    const biliRef = parseBilibiliVideoUrl(url);
+    if (biliRef && seenBili.size < 2) {
+      const video = await fetchBilibiliVideo(biliRef, {
+        fetchFn,
+        sessdata: options?.bilibiliSessdata,
+      });
+      if (!video) continue;
+
+      handledOriginalUrls.add(url);
+      const dedupKey = video.bvid ?? video.aid ?? url;
+      if (seenBili.has(dedupKey)) continue;
+      seenBili.add(dedupKey);
+
+      sections.push(formatBilibiliVideoContext(video));
+      sources.push({
+        uri: video.canonicalUrl,
+        title: `B站：${video.title}`,
+      });
+    }
+  }
+
+  return {
+    contextText: sections.length > 0 ? sections.join("\n\n---\n\n") : null,
+    attachments,
+    sources,
+    handledOriginalUrls,
+  };
+}
+
+export async function fetchFallbackWebContext(webUrls: string[]): Promise<string | null> {
+  if (webUrls.length === 0) return null;
+  const prefetched = await prefetchSupportedWebUrls(webUrls, { downloadImages: false });
+  const sections: string[] = prefetched.contextText ? [prefetched.contextText] : [];
+
+  for (const url of webUrls.slice(0, 3)) {
+    if (prefetched.handledOriginalUrls.has(url)) continue;
+    try {
       const parsed = new URL(url);
       if (isPrivateOrUnsafeHost(parsed.hostname)) continue;
 

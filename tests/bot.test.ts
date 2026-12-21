@@ -69,10 +69,14 @@ import {
   formatFetchedTweetContext,
   isBareUrlText,
   isPrivateOrUnsafeHost,
+  isWechatArticleUrl,
   isYouTubeUrl,
+  parseBilibiliVideoUrl,
   parseFxTwitterPayload,
   parseTwitterStatusUrl,
   parseVxTwitterPayload,
+  parseWechatArticleHtml,
+  prefetchSupportedWebUrls,
   prefetchTwitterUrls,
 } from "../src/urls.js";
 import {
@@ -2856,5 +2860,149 @@ describe("StickerCatalog & intent utilities", () => {
     expect(buildLinkSummaryPrompt(extractUrls("https://x.com/a/status/12345678"))).toContain(
       "https://x.com/a/status/12345678"
     );
+  });
+
+  it("parses WeChat articles (nested divs, verify-page detection, token-saving image strategy) and Bilibili videos (short URL, hot comments, optional subtitles)", async () => {
+    expect(isWechatArticleUrl("https://mp.weixin.qq.com/s/AbCdEf123")).toBe(true);
+    expect(isWechatArticleUrl("https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc")).toBe(true);
+    expect(isWechatArticleUrl("https://weixin.qq.com/s/AbCdEf")).toBe(false);
+
+    expect(parseBilibiliVideoUrl("https://www.bilibili.com/video/BV1xx411c7mD/?p=2")).toMatchObject({
+      bvid: "BV1xx411c7mD",
+    });
+    expect(parseBilibiliVideoUrl("https://m.bilibili.com/video/av170001")).toMatchObject({
+      aid: "170001",
+    });
+    expect(parseBilibiliVideoUrl("https://b23.tv/abc1234")).toMatchObject({
+      isShortUrl: true,
+    });
+    expect(parseBilibiliVideoUrl("https://www.bilibili.com/")).toBeNull();
+
+    // 1. 公众号嵌套 div 提取 + 微信验证页识别
+    const wechatHtml = [
+      "<html><head><title>x</title></head><body>",
+      '<h1 id="activity-name">深度解析 2026 AI 架构</h1>',
+      '<a id="js_name">极客前线</a>',
+      "<script>var createTime = '2026-12-21 15:00';</script>",
+      '<div class="rich_media_content" id="js_content">',
+      '<div><p>第一段：嵌套 div 里的核心正文内容。</p></div>',
+      '<section><p>第二段：完整的结论与数据，不会被第一个闭合 div 截断。' + "补充详尽正文内容".repeat(45) + "</p></section>",
+      '<img data-src="https://mmbiz.qpic.cn/mmbiz_png/demo1/640" />',
+      "</div></body></html>",
+    ].join("\n");
+    const parsedWechat = parseWechatArticleHtml(wechatHtml, "https://mp.weixin.qq.com/s/test1");
+    expect(parsedWechat.blockedByVerify).toBe(false);
+    expect(parsedWechat.title).toBe("深度解析 2026 AI 架构");
+    expect(parsedWechat.accountName).toBe("极客前线");
+    expect(parsedWechat.publishTime).toBe("2026-12-21 15:00");
+    expect(parsedWechat.content).toContain("不会被第一个闭合 div 截断");
+    expect(parsedWechat.imageUrls).toEqual(["https://mmbiz.qpic.cn/mmbiz_png/demo1/640"]);
+
+    const verifyHtml = '<html><body><div class="weui-msg__title">当前环境异常，请完成验证</div></body></html>';
+    const parsedVerify = parseWechatArticleHtml(verifyHtml, "https://mp.weixin.qq.com/s/verify1");
+    expect(parsedVerify.blockedByVerify).toBe(true);
+
+    // 2. 端到端 prefetchSupportedWebUrls：长文公众号（省Token不拉图） + B站 b23.tv 短链（详情+分P+热评+字幕）
+    let receivedSessdataCookie = "";
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url === "https://mp.weixin.qq.com/s/test1") {
+        return new Response(wechatHtml, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url === "https://b23.tv/shortBV") {
+        const res = new Response("", { status: 200 });
+        Object.defineProperty(res, "url", {
+          value: "https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333",
+        });
+        return res;
+      }
+      if (url.includes("api.bilibili.com/x/web-interface/view?bvid=BV1xx411c7mD")) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              bvid: "BV1xx411c7mD",
+              aid: 170001,
+              cid: 998877,
+              title: "十分钟讲透分布式缓存",
+              tname: "科技",
+              duration: 615,
+              pubdate: 1797821137,
+              desc: "本期视频详细讲解 Redis 与本地缓存的常见坑点。",
+              owner: { name: "硬核UP主" },
+              stat: { view: 123456, like: 8800, coin: 3200, favorite: 5100, reply: 420, danmaku: 900 },
+              pages: [
+                { part: "为什么需要缓存" },
+                { part: "缓存穿透与击穿" },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.includes("api.bilibili.com/x/v2/reply")) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              hots: [
+                {
+                  member: { uname: "课代表" },
+                  like: 520,
+                  content: { message: "省流总结：布隆过滤器防穿透，互斥锁防击穿。" },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.includes("api.bilibili.com/x/player/wbi/v2")) {
+        receivedSessdataCookie = headers.Cookie ?? "";
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              subtitle: {
+                subtitles: [
+                  { lan: "ai-zh", subtitle_url: "//aisubtitle.hdslb.com/bfs/ai_subtitle/demo.json" },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "https://aisubtitle.hdslb.com/bfs/ai_subtitle/demo.json") {
+        return new Response(
+          JSON.stringify({
+            body: [{ content: "大家好，今天聊聊缓存穿透。" }, { content: "核心方案是空值缓存和布隆过滤器。" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const res = await prefetchSupportedWebUrls(
+      ["https://mp.weixin.qq.com/s/test1", "https://b23.tv/shortBV"],
+      { fetchFn: mockFetch, bilibiliSessdata: "mock_sess_123" }
+    );
+    expect(res.handledOriginalUrls.size).toBe(2);
+    expect(res.attachments).toHaveLength(0); // 长文本公众号 & B站默认不拉图，省 Token
+    expect(res.contextText).toContain("深度解析 2026 AI 架构");
+    expect(res.contextText).toContain("十分钟讲透分布式缓存");
+    expect(res.contextText).toContain("P2: 缓存穿透与击穿");
+    expect(res.contextText).toContain("省流总结：布隆过滤器防穿透");
+    expect(res.contextText).toContain("核心方案是空值缓存和布隆过滤器");
+    expect(receivedSessdataCookie).toBe("SESSDATA=mock_sess_123");
+    expect(res.sources).toEqual([
+      { uri: "https://mp.weixin.qq.com/s/test1", title: "极客前线：深度解析 2026 AI 架构" },
+      { uri: "https://www.bilibili.com/video/BV1xx411c7mD", title: "B站：十分钟讲透分布式缓存" },
+    ]);
   });
 });
