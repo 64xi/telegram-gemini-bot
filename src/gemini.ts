@@ -13,7 +13,7 @@ import type {
   MediaAttachment,
   ThinkingLevelSetting,
 } from "./types.js";
-import { extractUrls, fetchFallbackWebContext } from "./urls.js";
+import { extractUrls, fetchFallbackWebContext, prefetchTwitterUrls } from "./urls.js";
 
 export const NON_ADMIN_MAX_MODEL = "gemini-helium";
 
@@ -63,6 +63,7 @@ export interface StreamReplyInput {
   userText: string;
   attachment?: MediaAttachment;
   youtubeUrls?: string[];
+  webUrls?: string[];
   urlContextEnabled?: boolean;
   systemPrompt: string;
   searchEnabled: boolean;
@@ -140,12 +141,32 @@ export class GeminiService implements GeminiClientLike {
       parts: [{ text: item.text }],
     }));
 
+    const candidateWebUrls =
+      input.webUrls ?? (input.urlContextEnabled ? extractUrls(input.userText).webUrls : []);
+    const twitterPrefetch =
+      candidateWebUrls.length > 0
+        ? await prefetchTwitterUrls(candidateWebUrls)
+        : {
+            contextText: null,
+            attachments: [],
+            sources: [],
+            handledOriginalUrls: new Set<string>(),
+          };
+
     const currentParts: Part[] = [];
     if (input.attachment) {
       currentParts.push({
         inlineData: {
           mimeType: input.attachment.mimeType,
           data: input.attachment.data.toString("base64"),
+        },
+      });
+    }
+    for (const tweetImage of twitterPrefetch.attachments) {
+      currentParts.push({
+        inlineData: {
+          mimeType: tweetImage.mimeType,
+          data: tweetImage.data.toString("base64"),
         },
       });
     }
@@ -157,7 +178,10 @@ export class GeminiService implements GeminiClientLike {
         },
       });
     }
-    currentParts.push({ text: input.userText });
+    const effectiveUserText = twitterPrefetch.contextText
+      ? `${input.userText}\n\n以下是服务端已直接抓取到的 X/Twitter 推文原始内容（请直接基于以下内容回答，不要再说推文链接无法访问）：\n${twitterPrefetch.contextText}`
+      : input.userText;
+    currentParts.push({ text: effectiveUserText });
     contents.push({ role: "user", parts: currentParts });
 
     const maxAttempts = 3;
@@ -165,9 +189,17 @@ export class GeminiService implements GeminiClientLike {
     let inputTokens = 0;
     let outputTokens = 0;
     const sourcesMap = new Map<string, GroundingSource>();
+    for (const src of twitterPrefetch.sources) {
+      sourcesMap.set(src.uri, src);
+    }
 
+    const remainingWebUrls = candidateWebUrls.filter(
+      (u) => !twitterPrefetch.handledOriginalUrls.has(u)
+    );
     const thinkingConfig = buildThinkingConfig(input.model, input.thinkingLevel);
-    let useUrlContextTool = Boolean(input.urlContextEnabled);
+    let useUrlContextTool =
+      Boolean(input.urlContextEnabled) &&
+      (twitterPrefetch.handledOriginalUrls.size === 0 || remainingWebUrls.length > 0);
     let usedFallbackWebFetch = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -250,8 +282,9 @@ export class GeminiService implements GeminiClientLike {
         if (isUrlContextUnsupported) {
           useUrlContextTool = false;
           usedFallbackWebFetch = true;
-          const extracted = extractUrls(input.userText);
-          const fallbackContent = await fetchFallbackWebContext(extracted.webUrls);
+          const fallbackTargets =
+            remainingWebUrls.length > 0 ? remainingWebUrls : extractUrls(input.userText).webUrls;
+          const fallbackContent = await fetchFallbackWebContext(fallbackTargets);
           if (fallbackContent) {
             const lastContent = contents[contents.length - 1];
             const lastTextPart = lastContent?.parts?.[lastContent.parts.length - 1];

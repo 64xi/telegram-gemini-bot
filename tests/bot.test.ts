@@ -63,7 +63,18 @@ import {
   parseDistilledStyleResponse,
   sanitizeStyleSample,
 } from "../src/styles.js";
-import { extractUrls, isBareUrlText, isPrivateOrUnsafeHost, isYouTubeUrl } from "../src/urls.js";
+import {
+  buildLinkSummaryPrompt,
+  extractUrls,
+  formatFetchedTweetContext,
+  isBareUrlText,
+  isPrivateOrUnsafeHost,
+  isYouTubeUrl,
+  parseFxTwitterPayload,
+  parseTwitterStatusUrl,
+  parseVxTwitterPayload,
+  prefetchTwitterUrls,
+} from "../src/urls.js";
 import {
   StickerCatalog,
   extractReplyDirectives,
@@ -2724,5 +2735,126 @@ describe("StickerCatalog & intent utilities", () => {
     for (const chunk of [...recentChunks, ...usersChunks]) {
       expect(chunk.length).toBeLessThanOrEqual(3800);
     }
+  });
+
+  it("parses X/Twitter status URLs, extracts fxtwitter articles/quotes, and falls back to vxtwitter with safe image fetching", async () => {
+    expect(parseTwitterStatusUrl("https://x.com/khen11758192/status/2134585488627654863")).toMatchObject({
+      screenName: "khen11758192",
+      tweetId: "2134585488627654863",
+      canonicalUrl: "https://x.com/khen11758192/status/2134585488627654863",
+    });
+    expect(
+      parseTwitterStatusUrl("https://api.fxtwitter.com/khen11758192/status/2134585488627654863/zh")
+    ).toMatchObject({
+      screenName: "khen11758192",
+      tweetId: "2134585488627654863",
+      canonicalUrl: "https://x.com/khen11758192/status/2134585488627654863",
+    });
+    expect(parseTwitterStatusUrl("https://fixupx.com/i/status/1234567890/photo/1")).toMatchObject({
+      screenName: "i",
+      tweetId: "1234567890",
+    });
+    expect(parseTwitterStatusUrl("https://x.com/home")).toBeNull();
+    expect(parseTwitterStatusUrl("https://example.com/status/1234567890")).toBeNull();
+
+    const ref = parseTwitterStatusUrl("https://x.com/dev/status/1234567890123")!;
+    const fxTweet = parseFxTwitterPayload(
+      {
+        code: 200,
+        tweet: {
+          author: { name: "Dev Author", screen_name: "dev" },
+          created_at: "Mon Dec 21 06:00:00 +0000 2026",
+          text: "分享一篇长文",
+          article: {
+            title: "2026 AI 工程实践",
+            content: {
+              blocks: [{ text: "第一段核心内容" }, { text: "第二段关键数据" }],
+            },
+          },
+          quote: {
+            author: { name: "Quoted", screen_name: "quoted_user" },
+            text: "这是被引用的原推文",
+          },
+          media: {
+            photos: [{ url: "https://pbs.twimg.com/media/test.jpg", altText: "架构图" }],
+          },
+          likes: 120,
+          views: 5000,
+        },
+      },
+      ref
+    );
+    expect(fxTweet).not.toBeNull();
+    const formatted = formatFetchedTweetContext(fxTweet!);
+    expect(formatted).toContain("Dev Author (@dev)");
+    expect(formatted).toContain("2026 AI 工程实践");
+    expect(formatted).toContain("第一段核心内容");
+    expect(formatted).toContain("这是被引用的原推文");
+    expect(formatted).toContain("架构图");
+
+    const vxTweet = parseVxTwitterPayload(
+      {
+        user_name: "Fallback User",
+        user_screen_name: "fb_user",
+        date: "2026-12-21",
+        text: "来自 vxtwitter 的正文",
+        media_extended: [{ type: "image", url: "https://pbs.twimg.com/media/vx.png" }],
+      },
+      ref
+    );
+    expect(vxTweet?.sourceApi).toBe("vxtwitter");
+    expect(vxTweet?.text).toBe("来自 vxtwitter 的正文");
+
+    // 模拟 fxtwitter 403 -> 自动回退 vxtwitter，并安全下载公开配图（跳过私网图片）
+    const fakePng = Uint8Array.from([137, 80, 78, 71]);
+    const mockFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("api.fxtwitter.com")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (url.includes("api.vxtwitter.com")) {
+        return new Response(
+          JSON.stringify({
+            user_name: "Khen",
+            user_screen_name: "khen11758192",
+            date: "2026-12-21",
+            text: "这是一条回退抓取成功的推文正文",
+            media_extended: [
+              { type: "image", url: "http://127.0.0.1/secret.png" },
+              { type: "image", url: "https://pbs.twimg.com/media/ok.png" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url === "https://pbs.twimg.com/media/ok.png") {
+        return new Response(fakePng, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const prefetched = await prefetchTwitterUrls(
+      [
+        "https://api.fxtwitter.com/khen11758192/status/2134585488627654863/zh",
+        "https://x.com/khen11758192/status/2134585488627654863",
+      ],
+      { fetchFn: mockFetch }
+    );
+    expect(prefetched.contextText).toContain("这是一条回退抓取成功的推文正文");
+    expect(prefetched.handledOriginalUrls.size).toBe(2);
+    expect(prefetched.sources).toEqual([
+      {
+        uri: "https://x.com/khen11758192/status/2134585488627654863",
+        title: "X (@khen11758192)",
+      },
+    ]);
+    expect(prefetched.attachments).toHaveLength(1);
+    expect(prefetched.attachments[0].mimeType).toBe("image/png");
+    expect(buildLinkSummaryPrompt(extractUrls("https://x.com/a/status/12345678"))).toContain(
+      "https://x.com/a/status/12345678"
+    );
   });
 });
