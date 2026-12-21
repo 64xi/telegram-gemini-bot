@@ -3111,11 +3111,14 @@ describe("StickerCatalog & intent utilities", () => {
         "<html><body>",
         '<h1 id="activity-name">测试标题</h1>',
         '<a id="js_name">测试公众号</a>',
+        "<script>var createTime = '2026-12-19 07:32';</script>",
         '<div id="js_content">',
+        '<p style="text-align: center;"><span style="color: rgb(0, 122, 170); font-weight: bold;">国服韩服差异明显</span></p>',
+        '<p style="text-align: center;"><span style="color: rgb(0, 122, 170); font-weight: bold;">以下内容国服不一定照搬</span></p>',
+        '<p><span style="color: rgb(0, 122, 170); font-weight: bold;">120版本上线时间</span></p>',
+        "<p><strong>韩服：</strong>预约120版本送一套时装。</p>",
         "<h2>一、背景</h2>",
         "<blockquote>重要引言内容</blockquote>",
-        "<p><strong>小标题加粗</strong></p>",
-        "<p>正文内容段落。</p>",
         '<img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/abc/640" />',
         "</div></body></html>",
       ].join("\n"),
@@ -3124,8 +3127,10 @@ describe("StickerCatalog & intent utilities", () => {
     const nodes = wechatArticleToTelegraphNodes(article);
     const json = JSON.stringify(nodes);
     expect(json).toContain('"tag":"h3"');
+    expect(json).toContain('{"tag":"h4","children":["120版本上线时间"]}');
     expect(json).toContain('"tag":"blockquote"');
-    expect(json).toContain('"tag":"strong"');
+    expect(json).toContain('"tag":"br"');
+    expect(json).toContain('{"tag":"strong","children":["韩服："]}');
     expect(json).toContain("https://wsrv.nl/?url=");
     expect(json).toContain("https://mp.weixin.qq.com/s/node_test");
   });

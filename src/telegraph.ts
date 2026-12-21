@@ -57,6 +57,103 @@ function stripTagsToText(html: string): string {
     .trim();
 }
 
+function isAccentRgb(r: number, g: number, b: number): boolean {
+  const spread = Math.max(r, g, b) - Math.min(r, g, b);
+  return spread >= 35;
+}
+
+function hasAccentColorStyle(html: string): boolean {
+  for (const m of html.matchAll(/(?:^|[;\s"'])color\s*:\s*([^;"'<>]+)/gi)) {
+    const val = m[1].trim().toLowerCase();
+    const rgbMatch = val.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+    if (rgbMatch) {
+      if (isAccentRgb(Number(rgbMatch[1]), Number(rgbMatch[2]), Number(rgbMatch[3]))) {
+        return true;
+      }
+      continue;
+    }
+    const hex6 = val.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})\b/);
+    if (hex6) {
+      if (
+        isAccentRgb(
+          Number.parseInt(hex6[1], 16),
+          Number.parseInt(hex6[2], 16),
+          Number.parseInt(hex6[3], 16)
+        )
+      ) {
+        return true;
+      }
+      continue;
+    }
+    const hex3 = val.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])\b/);
+    if (hex3) {
+      if (
+        isAccentRgb(
+          Number.parseInt(hex3[1] + hex3[1], 16),
+          Number.parseInt(hex3[2] + hex3[2], 16),
+          Number.parseInt(hex3[3] + hex3[3], 16)
+        )
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (/^(?:blue|navy|royalblue|dodgerblue|steelblue|red|crimson|orange|darkorange|green|teal|purple)\b/.test(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasBoldStyle(html: string): boolean {
+  return (
+    /<(?:strong|b)\b/i.test(html) ||
+    /font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b/i.test(html)
+  );
+}
+
+function hasCenterAlign(attrs: string, innerHtml: string): boolean {
+  return /text-align\s*:\s*center\b/i.test(attrs) || /text-align\s*:\s*center\b/i.test(innerHtml);
+}
+
+/**
+ * 保留普通段落中的局部加粗（<strong>/<b> 或 font-weight: bold），让要点更有层次。
+ */
+function parseParagraphInlineNodes(innerHtml: string): TelegraphNode[] {
+  // 去掉内嵌图片标签（图片已单独生成 figure）
+  const withoutImgs = innerHtml.replace(/<img\b[^>]*>/gi, "");
+  const boldRegex =
+    /<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>|<span\b[^>]*style=["'][^"']*font-weight\s*:\s*(?:bold|bolder|[6-9]00)[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi;
+
+  const children: TelegraphNode[] = [];
+  let cursor = 0;
+
+  for (const match of withoutImgs.matchAll(boldRegex)) {
+    const idx = match.index ?? 0;
+    if (idx > cursor) {
+      const before = stripTagsToText(withoutImgs.slice(cursor, idx));
+      if (before) children.push(before);
+    }
+    const boldInner = match[1] ?? match[2] ?? "";
+    const boldText = stripTagsToText(boldInner);
+    if (boldText) {
+      children.push({ tag: "strong", children: [boldText] });
+    }
+    cursor = idx + match[0].length;
+  }
+
+  if (cursor < withoutImgs.length) {
+    const tail = stripTagsToText(withoutImgs.slice(cursor));
+    if (tail) children.push(tail);
+  }
+
+  if (children.length === 0) {
+    const fallback = stripTagsToText(withoutImgs);
+    return fallback ? [fallback] : [];
+  }
+  return children;
+}
+
 export function buildWechatImageProxyUrl(rawImageUrl: string): string {
   try {
     const parsed = new URL(rawImageUrl);
@@ -84,14 +181,10 @@ export function buildWechatImageProxyUrl(rawImageUrl: string): string {
 export function wechatArticleToTelegraphNodes(article: WechatArticleResult): TelegraphNode[] {
   const nodes: TelegraphNode[] = [];
 
-  const metaParts = [
-    article.accountName ? `公众号：${article.accountName}` : "",
-    article.publishTime ? `发布时间：${article.publishTime}` : "",
-  ].filter(Boolean);
-  if (metaParts.length > 0) {
+  if (article.publishTime) {
     nodes.push({
       tag: "aside",
-      children: [metaParts.join(" · ")],
+      children: [`原文发布时间：${article.publishTime}`],
     });
   }
 
@@ -104,18 +197,21 @@ export function wechatArticleToTelegraphNodes(article: WechatArticleResult): Tel
       .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
 
     const tokenRegex =
-      /<(h[1-6]|blockquote|pre|p|li)\b[^>]*>([\s\S]*?)<\/\1>|<img\b[^>]*\b(?:data-src|src)=["'](https?:\/\/[^"']+)["'][^>]*>/gi;
+      /<(h[1-6]|blockquote|pre|p|li)\b([^>]*)>([\s\S]*?)<\/\1>|<img\b[^>]*\b(?:data-src|src)=["'](https?:\/\/[^"']+)["'][^>]*>/gi;
 
     let imageCount = 0;
     const seenImgs = new Set<string>();
     let lastText = "";
+    let lastWasCenteredCallout = false;
 
     for (const match of cleaned.matchAll(tokenRegex)) {
       const tag = match[1]?.toLowerCase();
-      const innerHtml = match[2];
-      const standaloneImg = match[3];
+      const attrs = match[2] ?? "";
+      const innerHtml = match[3];
+      const standaloneImg = match[4];
 
       if (standaloneImg) {
+        lastWasCenteredCallout = false;
         const imgUrl = decodeHtmlEntities(standaloneImg);
         if (!seenImgs.has(imgUrl) && imageCount < MAX_IMAGES_PER_PAGE) {
           seenImgs.add(imgUrl);
@@ -139,26 +235,63 @@ export function wechatArticleToTelegraphNodes(article: WechatArticleResult): Tel
       if (text && text !== lastText) {
         lastText = text;
         if (tag === "h1" || tag === "h2" || tag === "h3") {
+          lastWasCenteredCallout = false;
           nodes.push({ tag: "h3", children: [text] });
         } else if (tag === "h4" || tag === "h5" || tag === "h6") {
+          lastWasCenteredCallout = false;
           nodes.push({ tag: "h4", children: [text] });
         } else if (tag === "blockquote") {
+          lastWasCenteredCallout = false;
           nodes.push({ tag: "blockquote", children: [text] });
         } else if (tag === "pre") {
+          lastWasCenteredCallout = false;
           nodes.push({ tag: "pre", children: [text] });
         } else if (tag === "li") {
-          nodes.push({ tag: "p", children: [`• ${text}`] });
+          lastWasCenteredCallout = false;
+          nodes.push({ tag: "p", children: ["• ", ...parseParagraphInlineNodes(innerHtml)] });
         } else {
-          // 保留纯加粗短小标题的视觉层次
-          const isAllStrong = /^\s*<(?:strong|b)\b[^>]*>[\s\S]*<\/(?:strong|b)>\s*$/i.test(innerHtml);
-          nodes.push({
-            tag: "p",
-            children: isAllStrong ? [{ tag: "strong", children: [text] }] : [text],
-          });
+          const isCentered = hasCenterAlign(attrs, innerHtml);
+          const isAccent = hasAccentColorStyle(attrs) || hasAccentColorStyle(innerHtml);
+          const isBold = hasBoldStyle(attrs) || hasBoldStyle(innerHtml);
+          const endsLikeSentence = /[。！？!?；;：:]$/.test(text);
+
+          // 1. 居中的彩色/加粗短提示语（如文章开头的免责声明/导语）-> 合并为清爽的 blockquote 提示框
+          if (isCentered && text.length <= 45 && (isAccent || isBold)) {
+            const prevNode = nodes[nodes.length - 1];
+            if (
+              lastWasCenteredCallout &&
+              prevNode &&
+              typeof prevNode === "object" &&
+              prevNode.tag === "blockquote" &&
+              Array.isArray(prevNode.children)
+            ) {
+              prevNode.children.push({ tag: "br" }, { tag: "strong", children: [text] });
+            } else {
+              nodes.push({
+                tag: "blockquote",
+                children: [{ tag: "strong", children: [text] }],
+              });
+            }
+            lastWasCenteredCallout = true;
+          }
+          // 2. 彩色高亮或整段加粗的短小标题（如「120版本上线时间」）-> 升级为大号粗体 h4 小标题
+          else if (!endsLikeSentence && text.length <= 32 && (isAccent || isBold)) {
+            lastWasCenteredCallout = false;
+            nodes.push({ tag: "h4", children: [text] });
+          }
+          // 3. 普通正文段落 -> 保留局部加粗
+          else {
+            lastWasCenteredCallout = false;
+            const inlineChildren = parseParagraphInlineNodes(innerHtml);
+            if (inlineChildren.length > 0) {
+              nodes.push({ tag: "p", children: inlineChildren });
+            }
+          }
         }
       }
 
       for (const imgMatch of nestedImgs) {
+        lastWasCenteredCallout = false;
         const imgUrl = decodeHtmlEntities(imgMatch[1]);
         if (!seenImgs.has(imgUrl) && imageCount < MAX_IMAGES_PER_PAGE) {
           seenImgs.add(imgUrl);
