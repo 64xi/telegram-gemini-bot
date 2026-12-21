@@ -81,6 +81,7 @@ async function main(): Promise<void> {
     { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
     { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
     { command: "vps", description: "VPS 探针监控（CPU/内存/磁盘/API延迟与告警，仅管理员）" },
+    { command: "nonamelog", description: "查看无名杀小程序访问登录日志（仅管理员）" },
     { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
     { command: "id", description: "查看我的 Telegram User ID" },
   ]);

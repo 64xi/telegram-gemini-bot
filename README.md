@@ -123,6 +123,7 @@ sudo systemctl enable --now telegram-gemini-bot
 | `/system` | **仅管理员**：管理全局及指定用户/群聊系统提示词（支持 `global`、`user <ID>`、`list`、`reset`、`resetall`） |
 | `/style` | **仅管理员 / Business 主人**：学习并模仿指定用户的说话方式（`watch` / `add` / `learn` / `on` / `off` / `mode light\|full` / `reset`） |
 | `/vps` | **仅管理员**：查看 VPS CPU/内存/磁盘/数据目录与 API 延迟探针，支持 `/vps alert disk\|mem\|on\|off` 自动告警 |
+| `/nonamelog` | **仅管理员**：查看无名杀 Telegram 小程序访问登录日志（支持 `/nonamelog [1-50]` 与 `/nonamelog users` 去重汇总） |
 | `/usage` | 查看累计 Token、分模型美元估算与记忆轮数；**管理员**可用 `/usage all` 查看全局用户账单 |
 | `/id` | 查看自己的 Telegram User ID 与授权/管理员状态 |
 

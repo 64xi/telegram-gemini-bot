@@ -179,4 +179,5 @@ export interface AppConfig {
   maxRemindersPerUser: number;
   styleLearnBatchSize: number;
   dataDir: string;
+  nonameTgLogPath: string;
 }

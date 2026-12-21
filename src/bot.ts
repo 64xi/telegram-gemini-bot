@@ -23,6 +23,13 @@ import {
   type GeminiClientLike,
 } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
+import {
+  DEFAULT_NONAME_LOG_LIMIT,
+  clampNonameLogLimit,
+  formatNonameRecentChunks,
+  formatNonameUsersChunks,
+  readNonameLogSummary,
+} from "./nonameLog.js";
 import { PersonaStore, buildSpeakerIdentityAddendum } from "./personas.js";
 import { estimateUsageCost, formatUsd } from "./pricing.js";
 import {
@@ -1042,6 +1049,7 @@ export function createBot({
             "• /system — 管理全局及指定用户的系统提示词（仅管理员）",
             "• /style — 学习并模仿指定用户的说话方式（仅管理员）",
             "• /vps — 查看 VPS CPU/内存/磁盘/延迟探针与自动告警设置（仅管理员）",
+            "• /nonamelog — 查看无名杀小程序访问登录日志（支持 <code>/nonamelog 30</code> / <code>users</code>，仅管理员）",
           ]
         : []),
       isAdmin
@@ -2961,6 +2969,118 @@ export function createBot({
         .catch(() => undefined);
     } catch {
       // ignore
+    }
+  });
+
+  const buildNonameLogKeyboard = (mode: "recent" | "users", limit: number): InlineKeyboard => {
+    const safeLimit = clampNonameLogLimit(limit);
+    if (mode === "users") {
+      return new InlineKeyboard()
+        .text("🔄 刷新用户榜", "nonamelog:users")
+        .text(`📋 最近${DEFAULT_NONAME_LOG_LIMIT}条`, `nonamelog:recent:${DEFAULT_NONAME_LOG_LIMIT}`);
+    }
+    return new InlineKeyboard()
+      .text(`🔄 刷新最近${safeLimit}条`, `nonamelog:recent:${safeLimit}`)
+      .text("👥 去重用户榜", "nonamelog:users");
+  };
+
+  bot.command("nonamelog", async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.reply("⛔ 仅管理员可查看无名杀小程序访问日志。");
+      return;
+    }
+
+    const arg = ctx.match?.trim() ?? "";
+    const lower = arg.toLowerCase();
+
+    let mode: "recent" | "users" = "recent";
+    let limit = DEFAULT_NONAME_LOG_LIMIT;
+
+    if (!arg) {
+      mode = "recent";
+      limit = DEFAULT_NONAME_LOG_LIMIT;
+    } else if (["users", "user", "u", "用户", "用户榜"].includes(lower)) {
+      mode = "users";
+    } else if (/^\d+$/.test(arg)) {
+      mode = "recent";
+      limit = clampNonameLogLimit(Number.parseInt(arg, 10));
+    } else {
+      await ctx.reply(
+        [
+          "⚠️ 无效参数。用法示例：",
+          "• <code>/nonamelog</code> — 查看最近 15 条访问日志与统计汇总",
+          "• <code>/nonamelog 30</code> — 查看最近 N 条访问日志（范围 1–50）",
+          "• <code>/nonamelog users</code> — 按 UID 查看去重用户访问汇总",
+        ].join("\n"),
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    const summary = readNonameLogSummary(config.nonameTgLogPath, {
+      timeZone: config.timeZone,
+    });
+    const chunks =
+      mode === "users"
+        ? formatNonameUsersChunks(summary, { timeZone: config.timeZone })
+        : formatNonameRecentChunks(summary, { limit, timeZone: config.timeZone });
+    const keyboard = buildNonameLogKeyboard(mode, limit);
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      await ctx.reply(chunks[i], {
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        reply_markup: i === chunks.length - 1 ? keyboard : undefined,
+      });
+    }
+  });
+
+  bot.callbackQuery(/^nonamelog:(recent|users)(?::(\d+))?$/, async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔ 仅管理员可操作", show_alert: true }).catch(() => undefined);
+      return;
+    }
+
+    const mode = ctx.match[1] === "users" ? "users" : "recent";
+    const limit = clampNonameLogLimit(
+      ctx.match[2] ? Number.parseInt(ctx.match[2], 10) : DEFAULT_NONAME_LOG_LIMIT
+    );
+    await ctx
+      .answerCallbackQuery({ text: mode === "users" ? "👥 正在刷新用户汇总..." : "🔄 正在刷新访问日志..." })
+      .catch(() => undefined);
+
+    const summary = readNonameLogSummary(config.nonameTgLogPath, {
+      timeZone: config.timeZone,
+    });
+    const chunks =
+      mode === "users"
+        ? formatNonameUsersChunks(summary, { timeZone: config.timeZone })
+        : formatNonameRecentChunks(summary, { limit, timeZone: config.timeZone });
+    const keyboard = buildNonameLogKeyboard(mode, limit);
+
+    await ctx
+      .editMessageText(chunks[0], {
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        reply_markup: chunks.length === 1 ? keyboard : undefined,
+      })
+      .catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("message is not modified")) {
+          await ctx.reply(chunks[0], {
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+            reply_markup: chunks.length === 1 ? keyboard : undefined,
+          });
+        }
+      });
+
+    for (let i = 1; i < chunks.length; i += 1) {
+      await ctx.reply(chunks[i], {
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        reply_markup: i === chunks.length - 1 ? keyboard : undefined,
+      });
     }
   });
 

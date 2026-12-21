@@ -169,5 +169,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRemindersPerUser: parsePositiveInt(env.MAX_REMINDERS_PER_USER, 30),
     styleLearnBatchSize: parsePositiveInt(env.STYLE_LEARN_BATCH_SIZE, 30),
     dataDir: path.resolve(env.DATA_DIR?.trim() || "./data"),
+    nonameTgLogPath: env.NONAME_TG_LOG_PATH?.trim() || "/app/noname-logs/tg-visits.log",
   };
 }

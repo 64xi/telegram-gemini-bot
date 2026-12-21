@@ -9,6 +9,7 @@ services:
       - DATA_DIR=/app/data
     volumes:
       - ./data:/app/data
+      - /opt/noname-server/logs:/app/noname-logs:ro
     logging:
       driver: json-file
       options:

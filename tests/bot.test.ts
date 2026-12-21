@@ -38,6 +38,14 @@ import {
   type StreamReplyInput,
 } from "../src/gemini.js";
 import { CnHolidayCalendar } from "../src/holidays.js";
+import {
+  analyzeNonameLogContent,
+  clampNonameLogLimit,
+  formatNonameRecentChunks,
+  formatNonameUsersChunks,
+  parseNonameVisitLine,
+  readNonameLogSummary,
+} from "../src/nonameLog.js";
 import { PersonaStore, buildSpeakerIdentityAddendum } from "../src/personas.js";
 import { estimateModelCostUsd, estimateUsageCost, formatUsd } from "../src/pricing.js";
 import {
@@ -293,6 +301,7 @@ describe("Telegram bot integration", () => {
       stickers?: StickerCatalog;
       dnfGold?: DnfGoldService;
       vps?: VpsMonitor;
+      nonameTgLogPath?: string;
       businessMaxRecentMessages?: number;
       businessSummarizeBatchSize?: number;
       onApiCall?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -326,6 +335,7 @@ describe("Telegram bot integration", () => {
       maxRemindersPerUser: 30,
       styleLearnBatchSize: 30,
       dataDir,
+      nonameTgLogPath: options?.nonameTgLogPath ?? path.join(dataDir, "noname-tg-visits.log"),
     };
 
     const store = new ChatStore({
@@ -2034,6 +2044,119 @@ describe("Telegram bot integration", () => {
     expect(firedAgain).toBe(0);
     expect(apiCalls).toHaveLength(0);
   });
+
+  it("handles admin-only /nonamelog command with missing/empty fallback, recent/N/users views, malformed lines, and callbacks", async () => {
+    const logDir = createTempDir();
+    const logPath = path.join(logDir, "tg-visits.log");
+    const { bot, streamCalls, apiCalls } = setupTestBot([111, 222], {
+      adminUserIds: [111],
+      nonameTgLogPath: logPath,
+    });
+
+    // 1. 非管理员无权调用 /nonamelog 及按钮
+    await bot.handleUpdate(makeTextUpdate(1, 222, "/nonamelog"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("仅管理员");
+
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 2,
+      callback_query: {
+        id: "cb_noname_deny",
+        from: { id: 222, is_bot: false, first_name: "Bob" },
+        chat_instance: "inst_nn",
+        data: "nonamelog:users",
+        message: {
+          message_id: 100,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 222, type: "private" as const, first_name: "Bob" },
+          text: "old",
+        },
+      },
+    });
+    expect(
+      apiCalls.some(
+        (c) =>
+          c.method === "answerCallbackQuery" && String(c.payload.text).includes("仅管理员")
+      )
+    ).toBe(true);
+
+    // 2. 日志文件不存在或为空时友好提示，不抛异常
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(3, 111, "/nonamelog"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("暂无无名杀小程序访问记录");
+
+    fs.writeFileSync(logPath, "   \n\n", "utf8");
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(4, 111, "/nonamelog users"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("暂无无名杀小程序访问记录");
+
+    // 3. 写入真实格式日志（含 user=- / user=@alice / 可选字段 / 异常损坏行）
+    const logLines = [
+      '[2026-12-20 09:12:00 +08:00] uid=10001 user=@alice name="Alice Wang" platform=android ver=10.1 lang=zh-hans tier=free chat=private ip=1.2.3.4 verified=ok',
+      "CORRUPTED GARBAGE LINE WITHOUT TIMESTAMP",
+      '[2026-12-21 08:30:05 +08:00] uid=1238618934 user=- name="FFDBFFB47B9B0534" platform=ios ver=9.6 lang=zh-hans tier=premium chat=private ip=188.253.116.77 verified=unconfigured start=room42 auth_date=1797821137',
+      '[2026-12-21 10:45:39 +08:00] uid=10001 user=@alice name="Alice New" platform=tdesktop ver=5.8 lang=zh-hans tier=premium chat=group ip=5.6.7.8 verified=ok auth_date=1797829999',
+    ];
+    fs.writeFileSync(logPath, logLines.join("\n"), "utf8");
+
+    // 4. 默认 /nonamelog -> 展示最近记录（最新在前）及汇总
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(5, 111, "/nonamelog"));
+    const recentText = String(apiCalls.at(-1)?.payload.text);
+    expect(recentText).toContain("无名杀小程序访问日志");
+    expect(recentText).toContain("总访问：<b>3</b> 次");
+    expect(recentText).toContain("去重用户：<b>2</b> 人");
+    expect(recentText).toContain("已安全跳过 1 行异常格式");
+    expect(recentText.indexOf("Alice New")).toBeLessThan(recentText.indexOf("FFDBFFB47B9B0534"));
+    expect(recentText).toContain("start=room42");
+    expect(streamCalls).toHaveLength(0);
+
+    // 5. /nonamelog 1 -> 仅展示最新 1 条
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(6, 111, "/nonamelog 1"));
+    const oneText = String(apiCalls.at(-1)?.payload.text);
+    expect(oneText).toContain("展示最近 1 条");
+    expect(oneText).toContain("Alice New");
+    expect(oneText).not.toContain("FFDBFFB47B9B0534");
+
+    // 6. /nonamelog users -> 按 UID 去重汇总
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(7, 111, "/nonamelog users"));
+    const usersText = String(apiCalls.at(-1)?.payload.text);
+    expect(usersText).toContain("无名杀小程序访问用户汇总（共 2 人）");
+    expect(usersText).toContain("Alice New");
+    expect(usersText).toContain("@alice");
+    expect(usersText).toContain("访问 <b>2</b> 次");
+    expect(usersText).toContain("FFDBFFB47B9B0534");
+    expect(usersText).toContain("无用户名");
+    expect(usersText).toContain("1238618934");
+
+    // 7. 非法参数 -> 给出用法提示
+    apiCalls.length = 0;
+    await bot.handleUpdate(makeTextUpdate(8, 111, "/nonamelog invalid_arg"));
+    expect(String(apiCalls.at(-1)?.payload.text)).toContain("无效参数");
+
+    // 8. 管理员点击按钮切换去重用户榜
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 9,
+      callback_query: {
+        id: "cb_noname_users",
+        from: { id: 111, is_bot: false, first_name: "Admin" },
+        chat_instance: "inst_nn",
+        data: "nonamelog:users",
+        message: {
+          message_id: 105,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 111, type: "private" as const, first_name: "Admin" },
+          text: "old",
+        },
+      },
+    });
+    const cbEdit = apiCalls.find((c) => c.method === "editMessageText");
+    expect(String(cbEdit?.payload.text)).toContain("无名杀小程序访问用户汇总");
+    expect(streamCalls).toHaveLength(0);
+  });
 });
 
 describe("StickerCatalog & intent utilities", () => {
@@ -2485,5 +2608,77 @@ describe("StickerCatalog & intent utilities", () => {
     expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe("2.00 GB");
     expect(formatDurationZh(90061)).toBe("1天1小时1分");
     expect(renderProgressBar(50, 10)).toBe("█████░░░░░ 50.0%");
+  });
+
+  it("parses noname TG miniapp visit logs, computes Asia/Shanghai daily stats, handles malformed lines, and chunks safely", () => {
+    const cfgDefault = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      GEMINI_API_KEY: "AQ.test",
+    });
+    expect(cfgDefault.nonameTgLogPath).toBe("/app/noname-logs/tg-visits.log");
+
+    const cfgCustom = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      GEMINI_API_KEY: "AQ.test",
+      NONAME_TG_LOG_PATH: "/custom/tg-visits.log",
+    });
+    expect(cfgCustom.nonameTgLogPath).toBe("/custom/tg-visits.log");
+
+    const sampleLine =
+      '[2026-12-21 10:45:39 +08:00] uid=1238618934 user=- name="FFDBFFB47B9B0534" platform=ios ver=9.6 lang=zh-hans tier=premium chat=private ip=188.253.116.77 verified=unconfigured auth_date=1797821137';
+    const parsed = parseNonameVisitLine(sampleLine);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.uid).toBe("1238618934");
+    expect(parsed?.username).toBeNull();
+    expect(parsed?.name).toBe("FFDBFFB47B9B0534");
+    expect(parsed?.platform).toBe("ios");
+    expect(parsed?.ver).toBe("9.6");
+    expect(parsed?.tier).toBe("premium");
+    expect(parsed?.ip).toBe("188.253.116.77");
+    expect(parsed?.authDate).toBe("1797821137");
+    expect(parseNonameVisitLine("totally broken line")).toBeNull();
+
+    // 2026-12-21 12:00:00+08:00 == 2026-12-21T04:00:00Z
+    const nowMs = Date.parse("2026-12-21T04:00:00Z");
+    const content = [
+      '[2026-12-20 23:59:59 +08:00] uid=1001 user=@u1 name="User 1" platform=android ver=10.0 lang=zh-hans tier=free chat=private ip=1.1.1.1 verified=ok',
+      '[2026-12-21 00:00:05 +08:00] uid=1001 user=@u1 name="User 1" platform=ios ver=9.6 lang=zh-hans tier=premium chat=private ip=1.1.1.2 verified=ok',
+      sampleLine,
+      "bad line",
+    ].join("\n");
+
+    const summary = analyzeNonameLogContent(content, { timeZone: "Asia/Shanghai", nowMs });
+    expect(summary.totalVisits).toBe(3);
+    expect(summary.uniqueUsers).toBe(2);
+    expect(summary.todayVisits).toBe(2);
+    expect(summary.malformedLines).toBe(1);
+    expect(summary.users[0].uid).toBe("1238618934");
+    expect(summary.users[1].uid).toBe("1001");
+    expect(summary.users[1].visitCount).toBe(2);
+
+    // 限制范围 1-50
+    expect(clampNonameLogLimit(0)).toBe(1);
+    expect(clampNonameLogLimit(100)).toBe(50);
+    expect(clampNonameLogLimit(20)).toBe(20);
+
+    // 缺失文件安全兜底
+    const missing = readNonameLogSummary(path.join(createTempDir(), "does-not-exist.log"));
+    expect(missing.fileExists).toBe(false);
+    expect(formatNonameRecentChunks(missing, { limit: 15, timeZone: "Asia/Shanghai" })[0]).toContain(
+      "暂无无名杀小程序访问记录"
+    );
+
+    // 50 条长日志分片不超 Telegram 4096 限制
+    const manyLines = Array.from({ length: 50 }, (_, idx) =>
+      `[2026-12-21 10:${String(idx % 60).padStart(2, "0")}:00 +08:00] uid=${20000 + idx} user=@user_${idx} name="超长测试玩家昵称_${idx}_ABCDE" platform=ios ver=9.6 lang=zh-hans tier=premium chat=private ip=188.253.116.${idx} start=invite_${idx}`
+    ).join("\n");
+    const bigSummary = analyzeNonameLogContent(manyLines, { timeZone: "Asia/Shanghai", nowMs });
+    const recentChunks = formatNonameRecentChunks(bigSummary, { limit: 50, timeZone: "Asia/Shanghai" });
+    const usersChunks = formatNonameUsersChunks(bigSummary, { timeZone: "Asia/Shanghai" });
+    expect(recentChunks.length).toBeGreaterThanOrEqual(2);
+    expect(usersChunks.length).toBeGreaterThanOrEqual(2);
+    for (const chunk of [...recentChunks, ...usersChunks]) {
+      expect(chunk.length).toBeLessThanOrEqual(3800);
+    }
   });
 });
