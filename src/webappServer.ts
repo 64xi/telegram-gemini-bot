@@ -279,7 +279,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
   const PROFILE_HIT_TTL_MS = 10 * 60 * 1000;
   const PROFILE_MISS_TTL_MS = 2 * 60 * 1000;
   const AVATAR_BIN_TTL_MS = 30 * 60 * 1000;
-  const AVATAR_URL_TTL_SEC = 2 * 60 * 60;
+  const AVATAR_BUCKET_SEC = 60 * 60;
   const MAX_AVATAR_CACHE_ENTRIES = 120;
   const avatarSignKey = crypto
     .createHmac("sha256", "WebAppAvatar")
@@ -305,7 +305,8 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
     profile: TelegramChatProfile | undefined
   ): string | null => {
     if (!fetchTelegramAvatar || !profile?.avatarFileId) return null;
-    const expSec = Math.floor(Date.now() / 1000) + AVATAR_URL_TTL_SEC;
+    // 按整小时桶对齐（始终保证剩余有效期 1~2 小时），同一小时内 URL 完全稳定，完美命中浏览器本地缓存
+    const expSec = (Math.floor(Date.now() / 1000 / AVATAR_BUCKET_SEC) + 2) * AVATAR_BUCKET_SEC;
     const sig = computeAvatarSig(chatId, expSec);
     return `./api/avatar/${chatId}?exp=${expSec}&sig=${sig}`;
   };
