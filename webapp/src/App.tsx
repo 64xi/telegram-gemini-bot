@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LiquidButton, LiquidNav } from "./components/LiquidUI";
+import { LiquidButton, LiquidNav, LiquidToast } from "./components/LiquidUI";
 import {
   apiRequest,
   applyTelegramTheme,
@@ -340,13 +340,7 @@ export function App() {
         />
       </div>
 
-      {toastMsg && (
-        <div className="toast-wrap" role="status" aria-live="polite">
-          <div className="toast-pill">
-            <span className="toast-text">{toastMsg}</span>
-          </div>
-        </div>
-      )}
+      <LiquidToast message={toastMsg} />
     </div>
   );
 }

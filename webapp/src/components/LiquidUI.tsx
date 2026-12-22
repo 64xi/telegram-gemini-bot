@@ -7,6 +7,43 @@ import React, { useEffect, useRef, useState } from "react";
    linear() damped spring curves.
    ========================================================================== */
 
+/**
+ * Interruptible mount/unmount presence controller so CSS 120Hz critically-damped
+ * enter AND exit transitions always run smoothly without abrupt DOM unmounting.
+ */
+function usePresence(open: boolean, exitMs: number): { mounted: boolean; visible: boolean } {
+  const [mounted, setMounted] = useState(open);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    let raf1 = 0;
+    let raf2 = 0;
+    let timer = 0;
+
+    if (open) {
+      setMounted(true);
+      raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setVisible(true);
+        });
+      });
+    } else {
+      setVisible(false);
+      timer = window.setTimeout(() => {
+        setMounted(false);
+      }, exitMs);
+    }
+
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [open, exitMs]);
+
+  return { mounted, visible };
+}
+
 interface LiquidButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: "glass" | "filled";
   destructive?: boolean;
@@ -202,6 +239,7 @@ export function LiquidMenu({
   width = 240,
 }: LiquidMenuProps) {
   const [open, setOpen] = useState(false);
+  const { mounted, visible } = usePresence(open, 420);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -223,7 +261,7 @@ export function LiquidMenu({
   }, [open]);
 
   return (
-    <div className="lq-menu-wrap" ref={wrapRef}>
+    <div className={`lq-menu-wrap${open ? " is-open" : ""}`} ref={wrapRef}>
       <LiquidButton
         size="sm"
         variant="glass"
@@ -233,9 +271,9 @@ export function LiquidMenu({
         aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}
       />
-      {open && (
+      {mounted && (
         <div
-          className="lq-menu lq-glass"
+          className={`lq-menu lq-glass${visible ? " is-visible" : ""}`}
           role="menu"
           style={{ width: `min(${width}px, calc(100vw - 44px))` }}
         >
@@ -278,6 +316,8 @@ export function LiquidSheet({
   "aria-label": ariaLabel,
   children,
 }: LiquidSheetProps) {
+  const { mounted, visible } = usePresence(open, 520);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -287,14 +327,43 @@ export function LiquidSheet({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   return (
-    <div className="lq-sheet-overlay" role="dialog" aria-modal="true" aria-label={ariaLabel}>
+    <div
+      className={`lq-sheet-overlay${visible ? " is-visible" : ""}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label={ariaLabel}
+    >
       <div className="lq-sheet-scrim" onClick={onClose} />
       <div className="lq-sheet lq-glass">
         <div className="lq-sheet-grabber" aria-hidden="true" />
         <div className="lq-sheet-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+interface LiquidToastProps {
+  message: string | null;
+}
+
+export function LiquidToast({ message }: LiquidToastProps) {
+  const [cachedText, setCachedText] = useState("");
+  const open = Boolean(message);
+  const { mounted, visible } = usePresence(open, 420);
+
+  useEffect(() => {
+    if (message) setCachedText(message);
+  }, [message]);
+
+  if (!mounted || !cachedText) return null;
+
+  return (
+    <div className="toast-wrap" role="status" aria-live="polite">
+      <div className={`toast-pill${visible ? " is-visible" : ""}`}>
+        <span className="toast-text">{cachedText}</span>
       </div>
     </div>
   );
