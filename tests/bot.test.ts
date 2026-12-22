@@ -3404,6 +3404,32 @@ describe("StickerCatalog & intent utilities", () => {
       expect(switchBiz.status).toBe(200);
       expect(store.getBusinessState(111, 555).activePersonaId).toBe(pid);
 
+      // 3.5. 切换会话模型、思考深度、联网搜索与表情包开关
+      const settingsRes = await fetch(`${baseUrl}/api/chat/settings`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          chatId: 111,
+          model: "gemini-4-neon",
+          thinkingLevel: "minimal",
+          searchEnabled: true,
+          stickerEnabled: false,
+        }),
+      });
+      expect(settingsRes.status).toBe(200);
+      const updatedChat = store.get(111);
+      expect(updatedChat.model).toBe("gemini-4-neon");
+      expect(updatedChat.thinkingLevel).toBe("minimal");
+      expect(updatedChat.searchEnabled).toBe(true);
+      expect(updatedChat.stickerEnabled).toBe(false);
+
+      const badThinkRes = await fetch(`${baseUrl}/api/chat/settings`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ chatId: 111, thinkingLevel: "ultra_invalid" }),
+      });
+      expect(badThinkRes.status).toBe(400);
+
       // 4. DNF 采样与历史接口
       const sampleRes = await fetch(`${baseUrl}/api/dnf/sample`, {
         method: "POST",

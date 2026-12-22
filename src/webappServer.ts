@@ -4,6 +4,8 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from "no
 import path from "node:path";
 import type { DnfGoldService } from "./dnf.js";
 import type { DnfHistoryStore } from "./dnfHistory.js";
+import { parseThinkingLevel } from "./config.js";
+import { FALLBACK_MODELS, VERTEX_EXPRESS_MODELS } from "./gemini.js";
 import { aggregateNonameDailyTrends, readNonameLogSummary } from "./nonameLog.js";
 import type { PersonaStore } from "./personas.js";
 import { estimateUsageCost } from "./pricing.js";
@@ -256,17 +258,23 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
           return;
         }
 
-        // ---------- Tab 1: 人格库 & 好友后台盲切 ----------
+        // ---------- Tab 1: 人格库、好友后台盲切与会话参数（模型/思考深度/开关） ----------
         if (method === "GET" && pathname === "/api/personas") {
           const items = personas.list();
           const rules = personas.listRules();
           const globalActivePersonaId = store.getGlobalPersonaId();
-          const chats = store
-            .listAllChatStates()
+          const rawChats = store.listAllChatStates();
+          if (!rawChats.some((c) => c.chatId === auth.user.id)) {
+            rawChats.push(store.get(auth.user.id));
+          }
+          const chats = rawChats
             .sort((a, b) => b.updatedAt - a.updatedAt)
             .map((c) => ({
               chatId: c.chatId,
               model: c.model,
+              thinkingLevel: c.thinkingLevel,
+              searchEnabled: c.searchEnabled,
+              stickerEnabled: c.stickerEnabled,
               activePersonaId: c.activePersonaId ?? null,
               hasCustomPrompt: Boolean(c.systemPrompt),
               messageCount: c.history.length,
@@ -281,14 +289,74 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
             recentCount: b.recentMessages.length,
             updatedAt: b.updatedAt,
           }));
+          const baseModels = config.useVertexAi ? VERTEX_EXPRESS_MODELS : FALLBACK_MODELS;
+          const availableModels = Array.from(
+            new Set([config.defaultModel, ...baseModels, ...chats.map((c) => c.model)])
+          );
           sendJson(res, 200, {
             ok: true,
             adminUser: auth.user,
+            availableModels,
             items,
             rules,
             globalActivePersonaId,
             chats,
             businessChats,
+          });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/chat/settings") {
+          const body = await readJsonBody(req);
+          const chatId =
+            body.chatId === undefined || body.chatId === null || body.chatId === ""
+              ? auth.user.id
+              : typeof body.chatId === "number"
+                ? body.chatId
+                : Number.parseInt(String(body.chatId), 10);
+          if (!Number.isSafeInteger(chatId) || chatId === 0) {
+            sendJson(res, 400, { ok: false, error: "请提供有效的 chatId。" });
+            return;
+          }
+
+          if (typeof body.model === "string") {
+            const cleanModel = body.model.trim();
+            if (!cleanModel || cleanModel.length > 80 || /\s/.test(cleanModel)) {
+              sendJson(res, 400, { ok: false, error: "无效的模型名称。" });
+              return;
+            }
+            store.setModel(chatId, cleanModel);
+          }
+
+          if (typeof body.thinkingLevel === "string") {
+            const rawLevel = body.thinkingLevel.trim().toLowerCase();
+            const validLevels = new Set(["default", "minimal", "low", "medium", "high", "xhigh"]);
+            if (!validLevels.has(rawLevel)) {
+              sendJson(res, 400, { ok: false, error: "无效的思考等级。" });
+              return;
+            }
+            store.setThinkingLevel(chatId, parseThinkingLevel(rawLevel, "default"));
+          }
+
+          if (typeof body.searchEnabled === "boolean") {
+            store.setSearchEnabled(chatId, body.searchEnabled);
+          }
+
+          if (typeof body.stickerEnabled === "boolean") {
+            store.setStickerEnabled(chatId, body.stickerEnabled);
+          }
+
+          const updated = store.get(chatId);
+          sendJson(res, 200, {
+            ok: true,
+            chat: {
+              chatId: updated.chatId,
+              model: updated.model,
+              thinkingLevel: updated.thinkingLevel,
+              searchEnabled: updated.searchEnabled,
+              stickerEnabled: updated.stickerEnabled,
+              activePersonaId: updated.activePersonaId ?? null,
+            },
           });
           return;
         }

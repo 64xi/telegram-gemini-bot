@@ -173,7 +173,115 @@
     }
   }
 
-  // ===================== Tab 1: Personas =====================
+  const THINKING_LEVELS = [
+    { id: "default", label: "🔄 默认" },
+    { id: "minimal", label: "🪶 Minimal" },
+    { id: "low", label: "⚡ Low" },
+    { id: "medium", label: "⚖️ Medium" },
+    { id: "high", label: "🧠 High" },
+    { id: "xhigh", label: "🚀 XHigh" },
+  ];
+
+  // ===================== Tab 1: Personas & Chat Settings =====================
+  function resolveSettingsChatState() {
+    const d = state.personasData;
+    if (!d) return null;
+    const t = state.selectedTarget;
+    let targetChatId = d.adminUser ? d.adminUser.id : null;
+    let scopeLabel = "主账号会话（含 Business）";
+
+    if (t.scope === "chat") {
+      targetChatId = Number(t.targetId);
+      scopeLabel = targetChatId < 0 ? `群聊 ${targetChatId}` : `私聊 ${targetChatId}`;
+    } else if (t.scope === "business") {
+      const biz = d.businessChats.find((x) => x.key === t.targetId);
+      if (biz && biz.ownerUserId) {
+        targetChatId = biz.ownerUserId;
+        scopeLabel = `主人会话（影响 ${biz.peerLabel}）`;
+      }
+    }
+
+    const found = d.chats.find((c) => Number(c.chatId) === Number(targetChatId));
+    return {
+      chatId: targetChatId,
+      scopeLabel,
+      model: found ? found.model : (d.availableModels && d.availableModels[0]) || "gemini-helium",
+      thinkingLevel: found ? found.thinkingLevel || "default" : "default",
+      searchEnabled: found ? Boolean(found.searchEnabled) : false,
+      stickerEnabled: found ? found.stickerEnabled !== false : true,
+    };
+  }
+
+  async function updateChatSettings(patch, toastMsg) {
+    const target = resolveSettingsChatState();
+    if (!target || !target.chatId) return;
+    try {
+      await apiRequest("/chat/settings", {
+        method: "POST",
+        body: { chatId: target.chatId, ...patch },
+      });
+      haptic("success");
+      showToast(toastMsg);
+      await loadPersonas();
+    } catch (err) {
+      haptic("error");
+      showToast(err.message);
+    }
+  }
+
+  function renderChatSettingsCard() {
+    const d = state.personasData;
+    const target = resolveSettingsChatState();
+    if (!d || !target) return;
+
+    $("settings-target-badge").textContent = target.scopeLabel;
+
+    const models = Array.from(new Set([target.model, ...(d.availableModels || [])]));
+    const selectEl = $("chat-model-select");
+    selectEl.innerHTML = models
+      .map((m) => `<option value="${escapeHtml(m)}" ${m === target.model ? "selected" : ""}>${escapeHtml(m)}</option>`)
+      .join("");
+
+    const quickModels = models.slice(0, 6);
+    const pillsEl = $("quick-model-pills");
+    pillsEl.innerHTML = quickModels
+      .map(
+        (m) =>
+          `<button type="button" class="region-pill ${m === target.model ? "active" : ""}" data-model="${escapeHtml(m)}">${escapeHtml(m.replace(/^gemini-/, ""))}</button>`
+      )
+      .join("");
+    pillsEl.querySelectorAll(".region-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextModel = btn.dataset.model;
+        if (nextModel && nextModel !== target.model) {
+          void updateChatSettings({ model: nextModel }, `模型已切换：${nextModel}`);
+        }
+      });
+    });
+
+    const thinkEl = $("thinking-pills");
+    thinkEl.innerHTML = THINKING_LEVELS.map(
+      (lv) =>
+        `<button type="button" class="think-pill ${target.thinkingLevel === lv.id ? "active" : ""}" data-level="${lv.id}">${lv.label}</button>`
+    ).join("");
+    thinkEl.querySelectorAll(".think-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const lv = btn.dataset.level;
+        if (lv && lv !== target.thinkingLevel) {
+          void updateChatSettings({ thinkingLevel: lv }, `思考深度已设为 ${lv}`);
+        }
+      });
+    });
+
+    const searchBtn = $("toggle-search-btn");
+    searchBtn.classList.toggle("on", target.searchEnabled);
+    searchBtn.textContent = target.searchEnabled ? "🔎 联网搜索：🟢 开启" : "🔎 联网搜索：⚪ 关闭";
+
+    const stickerBtn = $("toggle-sticker-btn");
+    stickerBtn.classList.toggle("on", target.stickerEnabled);
+    stickerBtn.textContent = target.stickerEnabled ? "🎭 表情贴纸：🟢 开启" : "🎭 表情贴纸：⚪ 关闭";
+  }
+
   function getTargetActivePersonaId() {
     const d = state.personasData;
     if (!d) return null;
@@ -258,6 +366,8 @@
         renderPersonasTab();
       });
     });
+
+    renderChatSettingsCard();
 
     const activePersonaId = getTargetActivePersonaId();
     const gridEl = $("persona-grid");
@@ -1001,6 +1111,26 @@
     $("header-refresh-btn").addEventListener("click", () => {
       haptic("light");
       void activateTab(state.activeTab);
+    });
+
+    // Chat model / toggles
+    $("chat-model-select").addEventListener("change", (ev) => {
+      const nextModel = ev.target.value;
+      if (nextModel) {
+        void updateChatSettings({ model: nextModel }, `模型已切换：${nextModel}`);
+      }
+    });
+    $("toggle-search-btn").addEventListener("click", () => {
+      const target = resolveSettingsChatState();
+      if (!target) return;
+      const next = !target.searchEnabled;
+      void updateChatSettings({ searchEnabled: next }, next ? "已开启 Google 联网搜索" : "已关闭联网搜索");
+    });
+    $("toggle-sticker-btn").addEventListener("click", () => {
+      const target = resolveSettingsChatState();
+      if (!target) return;
+      const next = !target.stickerEnabled;
+      void updateChatSettings({ stickerEnabled: next }, next ? "已开启表情包功能" : "已关闭表情包功能");
     });
 
     // Persona Modal
