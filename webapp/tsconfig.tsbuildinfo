@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/avatar.tsx","./src/components/chartcanvas.tsx","./src/components/icons.tsx","./src/tabs/billingtab.tsx","./src/tabs/dnftab.tsx","./src/tabs/monitortab.tsx","./src/tabs/personastab.tsx"],"version":"5.9.3"}

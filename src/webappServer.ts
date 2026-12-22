@@ -148,6 +148,10 @@ const MIME_MAP: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
   ".ico": "image/x-icon",
 };
 
@@ -243,10 +247,13 @@ function serveStaticFile(
       .replace(/(href|src)="\.\/(styles\.css|app\.js)(?:\?[^"]*)?"/g, `$1="./$2?v=${assetVersion}"`);
   }
 
+  const isHashedAsset = normalized.startsWith("assets/") && ext !== ".html";
   res.writeHead(200, {
     "Content-Type": contentType,
-    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-    Pragma: "no-cache",
+    "Cache-Control": isHashedAsset
+      ? "public, max-age=31536000, immutable"
+      : "no-store, no-cache, must-revalidate, max-age=0",
+    ...(isHashedAsset ? {} : { Pragma: "no-cache" }),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   });
