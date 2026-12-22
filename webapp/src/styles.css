@@ -784,6 +784,29 @@ body::before {
   height: 215px;
 }
 
+.donut-stage {
+  will-change: transform;
+  transform: scale(1);
+}
+
+.donut-stage.pulse-a {
+  animation: donutPulseA 620ms var(--spring-glide);
+}
+
+.donut-stage.pulse-b {
+  animation: donutPulseB 620ms var(--spring-glide);
+}
+
+@keyframes donutPulseA {
+  0% { transform: scale(0.965); }
+  100% { transform: scale(1); }
+}
+
+@keyframes donutPulseB {
+  0% { transform: scale(0.965); }
+  100% { transform: scale(1); }
+}
+
 .chart-fallback {
   font-size: 12px;
   color: var(--label-2);

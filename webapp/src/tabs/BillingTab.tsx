@@ -57,6 +57,7 @@ export function BillingTab({
   onToast,
 }: BillingTabProps) {
   const [metric, setMetric] = useState<"usd" | "tokens">("usd");
+  const [pulsePhase, setPulsePhase] = useState<0 | 1 | 2>(0);
   const now = new Date();
   const [calYear, setCalYear] = useState(now.getFullYear());
   const [calMonth, setCalMonth] = useState(now.getMonth());
@@ -149,7 +150,11 @@ export function BillingTab({
             value={metric === "usd" ? 0 : 1}
             onChange={(idx) => {
               triggerHaptic("light");
-              setMetric(idx === 0 ? "usd" : "tokens");
+              const next = idx === 0 ? "usd" : "tokens";
+              if (next !== metric) {
+                setMetric(next);
+                setPulsePhase((p) => (p === 1 ? 2 : 1));
+              }
             }}
           />
         </div>
@@ -170,7 +175,13 @@ export function BillingTab({
         </div>
 
         {models.length > 0 ? (
-          <ChartCanvas config={donutConfig} className="donut-box" />
+          <div
+            className={`donut-stage${
+              pulsePhase === 1 ? " pulse-a" : pulsePhase === 2 ? " pulse-b" : ""
+            }`}
+          >
+            <ChartCanvas config={donutConfig} className="donut-box" animateKey={metric} />
+          </div>
         ) : (
           <div className="chart-fallback">暂无模型用量记录</div>
         )}
