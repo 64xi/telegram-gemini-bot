@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +26,7 @@ import {
   resolveDnfRegion,
   yuanPer100m,
 } from "../src/dnf.js";
+import { DnfHistoryStore } from "../src/dnfHistory.js";
 import {
   formatSourcesMarkdown,
   markdownToTelegramHtml,
@@ -42,6 +45,7 @@ import {
 } from "../src/gemini.js";
 import { CnHolidayCalendar } from "../src/holidays.js";
 import {
+  aggregateNonameDailyTrends,
   analyzeNonameLogContent,
   clampNonameLogLimit,
   formatNonameRecentChunks,
@@ -100,6 +104,7 @@ import {
   parseLinuxMeminfo,
   renderProgressBar,
 } from "../src/vps.js";
+import { createWebappServer, verifyTelegramInitData } from "../src/webappServer.js";
 
 const tempDirs: string[] = [];
 
@@ -2187,6 +2192,7 @@ describe("Telegram bot integration", () => {
     const { bot, config, apiCalls } = setupTestBot([111, 222], {
       adminUserIds: [111],
     });
+    config.webappUrl = "https://panel.xitv.win";
 
     await syncBotCommands(bot, config);
 
@@ -2222,6 +2228,21 @@ describe("Telegram bot integration", () => {
         (c.payload.scope as { type?: string; chat_id?: number } | undefined)?.chat_id === 222
     );
     expect(regularDelete).toBeDefined();
+
+    const adminMenuBtn = apiCalls.find(
+      (c) => c.method === "setChatMenuButton" && c.payload.chat_id === 111
+    );
+    expect(adminMenuBtn?.payload.menu_button).toMatchObject({
+      type: "web_app",
+      web_app: { url: "https://panel.xitv.win" },
+    });
+
+    const regularMenuBtn = apiCalls.find(
+      (c) => c.method === "setChatMenuButton" && c.payload.chat_id === 222
+    );
+    expect(regularMenuBtn?.payload.menu_button).toMatchObject({
+      type: "commands",
+    });
   });
 
   it("converts WeChat articles into Telegram Instant View links via /iv (direct & Business reply) with link preview enabled and zero Gemini calls", async () => {
@@ -3133,5 +3154,305 @@ describe("StickerCatalog & intent utilities", () => {
     expect(json).toContain('{"tag":"strong","children":["韩服："]}');
     expect(json).toContain("https://wsrv.nl/?url=");
     expect(json).toContain("https://mp.weixin.qq.com/s/node_test");
+  });
+
+  it("verifies Telegram WebApp initData HMAC-SHA256 signatures (valid, expired, tampered, non-admin)", () => {
+    const botToken = "123456:TEST_WEBAPP_TOKEN";
+    const admins = new Set([111]);
+    const nowSec = 1_800_000_000;
+
+    const signInitData = (fields: Record<string, string>) => {
+      const pairs = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b));
+      const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+      const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+      const hash = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
+      const params = new URLSearchParams({ ...fields, hash });
+      return params.toString();
+    };
+
+    // 1. 合法管理员
+    const validAdmin = signInitData({
+      auth_date: String(nowSec - 120),
+      query_id: "AAE123",
+      user: JSON.stringify({ id: 111, first_name: "Admin", username: "admin_u" }),
+    });
+    const okRes = verifyTelegramInitData(validAdmin, botToken, admins, { nowSec });
+    expect(okRes).toMatchObject({
+      ok: true,
+      user: { id: 111, firstName: "Admin", username: "admin_u" },
+    });
+
+    // 2. 过期 (>24h)
+    const expired = signInitData({
+      auth_date: String(nowSec - 25 * 3600),
+      user: JSON.stringify({ id: 111, first_name: "Admin" }),
+    });
+    expect(verifyTelegramInitData(expired, botToken, admins, { nowSec })).toMatchObject({
+      ok: false,
+      status: 401,
+    });
+
+    // 3. 篡改 user 内容导致签名不匹配
+    const tampered = validAdmin.replace("Admin", "Hacker");
+    expect(verifyTelegramInitData(tampered, botToken, admins, { nowSec })).toMatchObject({
+      ok: false,
+      status: 401,
+    });
+
+    // 4. 合法签名但非管理员 -> 403
+    const nonAdmin = signInitData({
+      auth_date: String(nowSec - 60),
+      user: JSON.stringify({ id: 222, first_name: "Guest" }),
+    });
+    expect(verifyTelegramInitData(nonAdmin, botToken, admins, { nowSec })).toMatchObject({
+      ok: false,
+      status: 403,
+    });
+
+    // 5. 缺失 initData -> 401
+    expect(verifyTelegramInitData("", botToken, admins, { nowSec })).toMatchObject({
+      ok: false,
+      status: 401,
+    });
+  });
+
+  it("persists DNF gold history with 60-day pruning and aggregates noname daily PV/UV trends", () => {
+    const dataDir = createTempDir();
+    const history = new DnfHistoryStore({
+      dataDir,
+      timeZone: "Asia/Shanghai",
+      retentionDays: 60,
+    });
+    const kua6 = resolveDnfRegion("跨6")!;
+    const dayOld = Date.parse("2026-09-01T04:00:00Z"); // >60 days before Dec 22
+    const dayRecent1 = Date.parse("2026-12-20T04:00:00Z");
+    const dayRecent2 = Date.parse("2026-12-22T04:00:00Z");
+
+    const makeQuote = (scale: number, fetchedAt: number) => ({
+      region: kua6.region,
+      buyScales: [scale],
+      sellScales: [scale + 2],
+      bestBuyScale: scale,
+      medianBuyScale: scale,
+      bestSellScale: scale + 2,
+      sourceUrl: "https://www.uu898.com/test",
+      fetchedAt,
+    });
+
+    history.recordQuotes([makeQuote(80, dayOld)], dayOld);
+    history.recordQuotes([makeQuote(90, dayRecent1)], dayRecent1);
+    history.recordQuotes([makeQuote(100, dayRecent2)], dayRecent2);
+
+    // 重新实例化验证持久化与 60 天自动裁剪
+    const reloaded = new DnfHistoryStore({ dataDir, timeZone: "Asia/Shanghai", retentionDays: 60 });
+    const report = reloaded.getReport(30, dayRecent2);
+    const kua6Report = report.regions.find((r) => r.id === "kua6")!;
+    expect(kua6Report.points.map((p) => p.date)).toEqual(["2026-12-20", "2026-12-22"]);
+    expect(kua6Report.minYuanPer100m).toBeCloseTo(100, 1);
+    expect(kua6Report.maxYuanPer100m).toBeCloseTo(111.11, 1);
+
+    // 无名杀每日 PV/UV 趋势聚合
+    const logContent = [
+      '[2026-12-20 10:00:00 +08:00] uid=101 user=@a name="A" platform=ios ver=9.6 lang=zh-hans tier=free chat=private ip=1.1.1.1 verified=ok',
+      '[2026-12-20 11:00:00 +08:00] uid=101 user=@a name="A" platform=ios ver=9.6 lang=zh-hans tier=free chat=private ip=1.1.1.1 verified=ok',
+      '[2026-12-22 09:30:00 +08:00] uid=101 user=@a name="A" platform=ios ver=9.6 lang=zh-hans tier=free chat=private ip=1.1.1.1 verified=ok',
+      '[2026-12-22 10:30:00 +08:00] uid=202 user=- name="B" platform=android ver=10.0 lang=zh-hans tier=premium chat=private ip=2.2.2.2 verified=ok',
+    ].join("\n");
+    const summary = analyzeNonameLogContent(logContent, {
+      timeZone: "Asia/Shanghai",
+      nowMs: dayRecent2,
+    });
+    const trends = aggregateNonameDailyTrends(summary, {
+      days: 3,
+      timeZone: "Asia/Shanghai",
+      nowMs: dayRecent2,
+    });
+    expect(trends.daily).toEqual([
+      { date: "2026-12-20", pv: 2, uv: 1 },
+      { date: "2026-12-21", pv: 0, uv: 0 },
+      { date: "2026-12-22", pv: 2, uv: 2 },
+    ]);
+    expect(trends.recentVisits[0].uid).toBe("202");
+  });
+
+  it("serves admin Mini App HTTP API with strict initData auth across personas, dnf, vps, noname, billing, and reminders", async () => {
+    const dataDir = createTempDir();
+    const logPath = path.join(dataDir, "tg-visits.log");
+    fs.writeFileSync(
+      logPath,
+      '[2026-12-22 10:00:00 +08:00] uid=999 user=@player name="Player1" platform=ios ver=9.6 lang=zh-hans tier=premium chat=private ip=1.2.3.4 verified=ok\n',
+      "utf8"
+    );
+
+    const config = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123456:WEBAPP_TEST_TOKEN",
+      GEMINI_API_KEY: "AQ.test",
+      ALLOWED_USER_IDS: "111,222",
+      ADMIN_USER_IDS: "111",
+      DATA_DIR: dataDir,
+      NONAME_TG_LOG_PATH: logPath,
+      WEBAPP_ENABLED: "true",
+      WEBAPP_PORT: "8090",
+    });
+    expect(config.webappEnabled).toBe(true);
+    expect(config.webappPort).toBe(8090);
+
+    const store = new ChatStore({
+      dataDir,
+      defaultModel: "gemini-helium",
+      defaultSearchEnabled: false,
+      maxHistoryTurns: 10,
+      maxHistoryChars: 10000,
+    });
+    store.appendTurn(111, "hi", "hello", 1000, 500, "gemini-helium");
+    store.appendBusinessMessage(
+      111,
+      555,
+      { senderId: 555, senderName: "小美", isBot: false, text: "在吗", timestamp: Date.now() },
+      "小美"
+    );
+
+    const personas = new PersonaStore({ dataDir });
+    const reminders = new ReminderStore({ dataDir, timeZone: "Asia/Shanghai" });
+    const createdRem = reminders.add({
+      chatId: 111,
+      userId: 111,
+      kind: "plain",
+      repeat: "monthly",
+      daysOfMonth: [1],
+      dailyTime: "09:00",
+      text: "交房租",
+      nextRunAt: Date.now() + 3600_000,
+    });
+    const vps = new VpsMonitor({ dataDir, cpuSampleMs: 5 });
+    const dnfGold = new DnfGoldService({
+      fetcher: async () =>
+        '<h6 title="每一元人民币对应的物品数量。"><span>1元=88.00万金</span></h6><label>收货比例：</label><span>1元=90.00万金</span>',
+    });
+    const dnfHistory = new DnfHistoryStore({ dataDir, timeZone: "Asia/Shanghai" });
+
+    const server = createWebappServer({
+      config,
+      store,
+      personas,
+      reminders,
+      vps,
+      dnfGold,
+      dnfHistory,
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const signHeader = (userId: number) => {
+      const fields = {
+        auth_date: String(Math.floor(Date.now() / 1000)),
+        user: JSON.stringify({ id: userId, first_name: userId === 111 ? "Admin" : "User" }),
+      };
+      const pairs = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b));
+      const dcs = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+      const secret = crypto.createHmac("sha256", "WebAppData").update(config.telegramBotToken).digest();
+      const hash = crypto.createHmac("sha256", secret).update(dcs).digest("hex");
+      return new URLSearchParams({ ...fields, hash }).toString();
+    };
+
+    const adminHeaders = {
+      "Content-Type": "application/json",
+      "X-Telegram-Init-Data": signHeader(111),
+    };
+    const userHeaders = {
+      "Content-Type": "application/json",
+      "X-Telegram-Init-Data": signHeader(222),
+    };
+
+    try {
+      // 1. /api/health 无需鉴权
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+
+      // 2. 静态首页可加载；未携带凭证 401；非管理员 403
+      const htmlRes = await fetch(`${baseUrl}/`);
+      expect(htmlRes.status).toBe(200);
+      expect(await htmlRes.text()).toContain("Gemini Bot 管理员控制台");
+
+      expect((await fetch(`${baseUrl}/api/personas`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}/api/personas`, { headers: userHeaders })).status).toBe(403);
+
+      // 3. 管理员 CRUD 人格并静默切换 Business 好友人格
+      const createP = await fetch(`${baseUrl}/api/personas`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ name: "猫娘", prompt: "说话带喵" }),
+      });
+      expect(createP.status).toBe(201);
+      const createdJson = (await createP.json()) as { item: { id: string } };
+      const pid = createdJson.item.id;
+
+      const updateP = await fetch(`${baseUrl}/api/personas/${pid}`, {
+        method: "PUT",
+        headers: adminHeaders,
+        body: JSON.stringify({ name: "傲娇猫娘", prompt: "傲娇且带喵" }),
+      });
+      expect(updateP.status).toBe(200);
+
+      const switchBiz = await fetch(`${baseUrl}/api/personas/switch`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ scope: "business", businessKey: "111_555", personaId: pid }),
+      });
+      expect(switchBiz.status).toBe(200);
+      expect(store.getBusinessState(111, 555).activePersonaId).toBe(pid);
+
+      // 4. DNF 采样与历史接口
+      const sampleRes = await fetch(`${baseUrl}/api/dnf/sample`, {
+        method: "POST",
+        headers: adminHeaders,
+      });
+      expect(sampleRes.status).toBe(200);
+      const dnfJson = (await sampleRes.json()) as { regions: Array<{ latest: { scaleWanPerYuan: number } | null }> };
+      expect(dnfJson.regions.every((r) => r.latest?.scaleWanPerYuan === 88)).toBe(true);
+
+      // 5. VPS & 无名杀趋势
+      const vpsRes = await fetch(`${baseUrl}/api/vps/metrics`, { headers: adminHeaders });
+      expect(vpsRes.status).toBe(200);
+      const vpsJson = (await vpsRes.json()) as { snapshot: { cpuCores: number }; history: unknown[] };
+      expect(vpsJson.snapshot.cpuCores).toBeGreaterThanOrEqual(1);
+      expect(vpsJson.history.length).toBeGreaterThanOrEqual(1);
+
+      const nnRes = await fetch(`${baseUrl}/api/noname/trends?days=14`, { headers: adminHeaders });
+      expect(nnRes.status).toBe(200);
+      const nnJson = (await nnRes.json()) as { totalVisits: number; daily: unknown[] };
+      expect(nnJson.totalVisits).toBe(1);
+      expect(nnJson.daily).toHaveLength(14);
+
+      // 6. 账单汇总 & 提醒查询/删除
+      const billRes = await fetch(`${baseUrl}/api/billing/summary`, { headers: adminHeaders });
+      expect(billRes.status).toBe(200);
+      const billJson = (await billRes.json()) as { totals: { totalTokens: number }; models: Array<{ model: string }> };
+      expect(billJson.totals.totalTokens).toBe(1500);
+      expect(billJson.models[0].model).toBe("gemini-helium");
+
+      const remListRes = await fetch(`${baseUrl}/api/reminders`, { headers: adminHeaders });
+      const remListJson = (await remListRes.json()) as { items: Array<{ id: number }> };
+      expect(remListJson.items).toHaveLength(1);
+
+      const remDelRes = await fetch(`${baseUrl}/api/reminders/${createdRem.id}`, {
+        method: "DELETE",
+        headers: adminHeaders,
+      });
+      expect(remDelRes.status).toBe(200);
+      expect(reminders.listAll()).toHaveLength(0);
+
+      // 7. 删除人格
+      const delP = await fetch(`${baseUrl}/api/personas/${pid}`, {
+        method: "DELETE",
+        headers: adminHeaders,
+      });
+      expect(delP.status).toBe(200);
+      expect(personas.list()).toHaveLength(0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -1,0 +1,622 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import path from "node:path";
+import type { DnfGoldService } from "./dnf.js";
+import type { DnfHistoryStore } from "./dnfHistory.js";
+import { aggregateNonameDailyTrends, readNonameLogSummary } from "./nonameLog.js";
+import type { PersonaStore } from "./personas.js";
+import { estimateUsageCost } from "./pricing.js";
+import { formatRepeatBadge, formatZonedDateTime, type ReminderStore } from "./reminders.js";
+import type { ChatStore } from "./storage.js";
+import type { AppConfig } from "./types.js";
+import type { VpsMonitor } from "./vps.js";
+
+const DEFAULT_AUTH_MAX_AGE_SEC = 24 * 60 * 60;
+const MAX_CLOCK_SKEW_SEC = 300;
+const MAX_JSON_BODY_BYTES = 64 * 1024;
+
+export interface VerifiedTelegramUser {
+  id: number;
+  firstName?: string;
+  lastName?: string;
+  username?: string;
+}
+
+export type InitDataVerifyResult =
+  | { ok: true; user: VerifiedTelegramUser; authDate: number }
+  | { ok: false; status: 401 | 403; error: string };
+
+/**
+ * 按 Telegram Mini App 官方规范校验 initData：
+ * secret_key = HMAC_SHA256("WebAppData", botToken)
+ * hash = HMAC_SHA256(secret_key, sorted key=value lines)
+ */
+export function verifyTelegramInitData(
+  rawInitData: string | undefined,
+  botToken: string,
+  adminUserIds: Set<number>,
+  options?: { nowSec?: number; maxAgeSec?: number }
+): InitDataVerifyResult {
+  const initData = (rawInitData ?? "").trim();
+  if (!initData) {
+    return { ok: false, status: 401, error: "缺少 Telegram 身份凭证，仅限管理员在 Telegram 内打开。" };
+  }
+
+  const params = new URLSearchParams(initData);
+  const hashHex = (params.get("hash") ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hashHex)) {
+    return { ok: false, status: 401, error: "无效的 Telegram 签名格式。" };
+  }
+
+  const pairs: Array<[string, string]> = [];
+  for (const [key, value] of params.entries()) {
+    if (key === "hash") continue;
+    pairs.push([key, value]);
+  }
+  pairs.sort(([a], [b]) => a.localeCompare(b));
+  const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join("\n");
+
+  const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+  const expectedBuf = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest();
+  const providedBuf = Buffer.from(hashHex, "hex");
+
+  if (
+    expectedBuf.length !== providedBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, providedBuf)
+  ) {
+    return { ok: false, status: 401, error: "Telegram 签名校验失败。" };
+  }
+
+  const authDateRaw = params.get("auth_date") ?? "";
+  const authDate = Number.parseInt(authDateRaw, 10);
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+  const maxAgeSec = options?.maxAgeSec ?? DEFAULT_AUTH_MAX_AGE_SEC;
+
+  if (!Number.isSafeInteger(authDate) || authDate <= 0) {
+    return { ok: false, status: 401, error: "缺少有效的 auth_date。" };
+  }
+  if (nowSec - authDate > maxAgeSec || authDate - nowSec > MAX_CLOCK_SKEW_SEC) {
+    return { ok: false, status: 401, error: "会话凭证已过期，请关闭后在 Telegram 内重新打开面板。" };
+  }
+
+  const userRaw = params.get("user");
+  if (!userRaw) {
+    return { ok: false, status: 401, error: "缺少 Telegram 用户信息。" };
+  }
+
+  let parsedUser: { id?: unknown; first_name?: unknown; last_name?: unknown; username?: unknown };
+  try {
+    parsedUser = JSON.parse(userRaw) as typeof parsedUser;
+  } catch {
+    return { ok: false, status: 401, error: "无法解析 Telegram 用户信息。" };
+  }
+
+  const userId = typeof parsedUser.id === "number" ? parsedUser.id : Number.NaN;
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return { ok: false, status: 401, error: "无效的 Telegram User ID。" };
+  }
+
+  if (!adminUserIds.has(userId)) {
+    return { ok: false, status: 403, error: "⛔ 仅限管理员访问此控制台。" };
+  }
+
+  return {
+    ok: true,
+    authDate,
+    user: {
+      id: userId,
+      firstName: typeof parsedUser.first_name === "string" ? parsedUser.first_name : undefined,
+      lastName: typeof parsedUser.last_name === "string" ? parsedUser.last_name : undefined,
+      username: typeof parsedUser.username === "string" ? parsedUser.username : undefined,
+    },
+  };
+}
+
+export interface WebappServerDependencies {
+  config: AppConfig;
+  store: ChatStore;
+  personas: PersonaStore;
+  reminders: ReminderStore;
+  vps: VpsMonitor;
+  dnfGold: DnfGoldService;
+  dnfHistory: DnfHistoryStore;
+  publicDir?: string;
+}
+
+const MIME_MAP: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+  const payload = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    req.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        reject(new Error("请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          reject(new Error("JSON 请求体必须为对象"));
+          return;
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new Error("JSON 解析失败"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function resolveDefaultPublicDir(): string {
+  const cwdCandidate = path.resolve(process.cwd(), "public", "webapp");
+  if (fs.existsSync(cwdCandidate)) {
+    return cwdCandidate;
+  }
+  return path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "public", "webapp");
+}
+
+function serveStaticFile(res: ServerResponse, publicDir: string, reqPath: string): void {
+  const cleanPath = reqPath === "/" || reqPath === "" ? "/index.html" : reqPath;
+  if (cleanPath.includes("\0")) {
+    sendJson(res, 400, { ok: false, error: "Invalid path" });
+    return;
+  }
+
+  const normalized = path.posix.normalize(cleanPath).replace(/^\/+/, "");
+  const fullPath = path.resolve(publicDir, normalized);
+  const rootWithSep = publicDir.endsWith(path.sep) ? publicDir : `${publicDir}${path.sep}`;
+
+  if (fullPath !== publicDir && !fullPath.startsWith(rootWithSep)) {
+    sendJson(res, 403, { ok: false, error: "Forbidden" });
+    return;
+  }
+
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not Found");
+    return;
+  }
+
+  const ext = path.extname(fullPath).toLowerCase();
+  const contentType = MIME_MAP[ext] ?? "application/octet-stream";
+  const content = fs.readFileSync(fullPath);
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(content);
+}
+
+export function createWebappServer(deps: WebappServerDependencies): Server {
+  const { config, store, personas, reminders, vps, dnfGold, dnfHistory } = deps;
+  const publicDir = path.resolve(deps.publicDir ?? resolveDefaultPublicDir());
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const method = (req.method ?? "GET").toUpperCase();
+      const parsedUrl = new URL(req.url ?? "/", "http://localhost");
+      const pathname = parsedUrl.pathname;
+
+      // 健康检查无需鉴权
+      if (method === "GET" && pathname === "/api/health") {
+        sendJson(res, 200, {
+          ok: true,
+          uptimeSec: Math.floor(process.uptime()),
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      // 所有其余 /api/* 路由强制 Telegram Mini App 管理员验签
+      if (pathname.startsWith("/api/")) {
+        const initDataHeader = req.headers["x-telegram-init-data"];
+        const rawInitData = Array.isArray(initDataHeader) ? initDataHeader[0] : initDataHeader;
+        const auth = verifyTelegramInitData(
+          rawInitData,
+          config.telegramBotToken,
+          config.adminUserIds
+        );
+        if (!auth.ok) {
+          sendJson(res, auth.status, { ok: false, error: auth.error });
+          return;
+        }
+
+        // ---------- Tab 1: 人格库 & 好友后台盲切 ----------
+        if (method === "GET" && pathname === "/api/personas") {
+          const items = personas.list();
+          const rules = personas.listRules();
+          const globalActivePersonaId = store.getGlobalPersonaId();
+          const chats = store
+            .listAllChatStates()
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .map((c) => ({
+              chatId: c.chatId,
+              model: c.model,
+              activePersonaId: c.activePersonaId ?? null,
+              hasCustomPrompt: Boolean(c.systemPrompt),
+              messageCount: c.history.length,
+              updatedAt: c.updatedAt,
+            }));
+          const businessChats = store.listAllBusinessStates().map((b) => ({
+            key: b.key,
+            ownerUserId: b.ownerUserId,
+            peerChatId: b.peerChatId,
+            peerLabel: b.peerLabel ?? `好友 ${b.peerChatId}`,
+            activePersonaId: b.activePersonaId ?? null,
+            recentCount: b.recentMessages.length,
+            updatedAt: b.updatedAt,
+          }));
+          sendJson(res, 200, {
+            ok: true,
+            adminUser: auth.user,
+            items,
+            rules,
+            globalActivePersonaId,
+            chats,
+            businessChats,
+          });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/personas/switch") {
+          const body = await readJsonBody(req);
+          const scope = typeof body.scope === "string" ? body.scope.trim() : "";
+          const personaId =
+            body.personaId === null || body.personaId === "" || body.personaId === undefined
+              ? null
+              : typeof body.personaId === "string"
+                ? body.personaId.trim()
+                : null;
+
+          if (personaId !== null && !personas.getById(personaId)) {
+            sendJson(res, 404, { ok: false, error: "目标人格不存在。" });
+            return;
+          }
+
+          if (scope === "global") {
+            store.setGlobalPersona(personaId);
+            sendJson(res, 200, { ok: true, scope, personaId });
+            return;
+          }
+
+          if (scope === "chat") {
+            const chatId =
+              typeof body.chatId === "number"
+                ? body.chatId
+                : typeof body.targetId === "number"
+                  ? body.targetId
+                  : Number.parseInt(String(body.chatId ?? body.targetId ?? ""), 10);
+            if (!Number.isSafeInteger(chatId) || chatId === 0) {
+              sendJson(res, 400, { ok: false, error: "请提供有效的 chatId。" });
+              return;
+            }
+            store.setActivePersona(chatId, personaId);
+            sendJson(res, 200, { ok: true, scope, chatId, personaId });
+            return;
+          }
+
+          if (scope === "business") {
+            const businessKey = String(body.businessKey ?? body.targetId ?? "").trim();
+            const updated = store.setBusinessPersonaByKey(businessKey, personaId);
+            if (!updated) {
+              sendJson(res, 400, { ok: false, error: "请提供有效的 businessKey。" });
+              return;
+            }
+            sendJson(res, 200, { ok: true, scope, businessKey: updated.key, personaId });
+            return;
+          }
+
+          sendJson(res, 400, { ok: false, error: "无效的 scope，支持 global / chat / business。" });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/personas") {
+          const body = await readJsonBody(req);
+          const name = typeof body.name === "string" ? body.name : "";
+          const prompt = typeof body.prompt === "string" ? body.prompt : "";
+          try {
+            const result = personas.upsert(name, prompt, auth.user.id);
+            sendJson(res, result.updated ? 200 : 201, { ok: true, ...result });
+          } catch (error) {
+            sendJson(res, 400, {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return;
+        }
+
+        const personaIdMatch = pathname.match(/^\/api\/personas\/([a-zA-Z0-9_-]+)$/);
+        if (personaIdMatch && method === "PUT") {
+          const id = personaIdMatch[1];
+          const body = await readJsonBody(req);
+          const name = typeof body.name === "string" ? body.name : "";
+          const prompt = typeof body.prompt === "string" ? body.prompt : "";
+          try {
+            const updated = personas.updateById(id, name, prompt);
+            if (!updated) {
+              sendJson(res, 404, { ok: false, error: "未找到指定人格。" });
+              return;
+            }
+            sendJson(res, 200, { ok: true, item: updated });
+          } catch (error) {
+            sendJson(res, 400, {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return;
+        }
+
+        if (personaIdMatch && method === "DELETE") {
+          const id = personaIdMatch[1];
+          const removed = personas.removeById(id);
+          if (!removed) {
+            sendJson(res, 404, { ok: false, error: "未找到指定人格。" });
+            return;
+          }
+          if (store.getGlobalPersonaId() === removed.id) {
+            store.setGlobalPersona(null);
+          }
+          sendJson(res, 200, { ok: true, removed });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/personas/rules") {
+          const body = await readJsonBody(req);
+          const userId = Number.parseInt(String(body.userId ?? ""), 10);
+          const rule = typeof body.rule === "string" ? body.rule : "";
+          const label = typeof body.label === "string" ? body.label : undefined;
+          try {
+            const saved = personas.upsertRule(userId, rule, label);
+            sendJson(res, 200, { ok: true, ...saved });
+          } catch (error) {
+            sendJson(res, 400, {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return;
+        }
+
+        const ruleDeleteMatch = pathname.match(/^\/api\/personas\/rules\/(\d+)$/);
+        if (ruleDeleteMatch && method === "DELETE") {
+          const uid = Number.parseInt(ruleDeleteMatch[1], 10);
+          const removed = personas.removeRule(uid);
+          if (!removed) {
+            sendJson(res, 404, { ok: false, error: "未找到该用户的态度规则。" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, removed });
+          return;
+        }
+
+        // ---------- Tab 2: DNF 30 天金价折线图 ----------
+        if (method === "GET" && pathname === "/api/dnf/history") {
+          const daysRaw = Number.parseInt(parsedUrl.searchParams.get("days") ?? "30", 10);
+          const days = Number.isFinite(daysRaw) ? daysRaw : 30;
+          const report = dnfHistory.getReport(days);
+          sendJson(res, 200, { ok: true, ...report });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/dnf/sample") {
+          const report = await dnfHistory.sampleAllRegions(dnfGold, {
+            forceRefresh: true,
+            days: 30,
+          });
+          sendJson(res, 200, { ok: true, ...report });
+          return;
+        }
+
+        // ---------- Tab 3: VPS 实时监控 & 无名杀访客趋势 ----------
+        if (method === "GET" && pathname === "/api/vps/metrics") {
+          const includeNetwork = parsedUrl.searchParams.get("network") === "1";
+          const snapshot = await vps.collectSnapshot({ includeNetwork });
+          const history = vps.getHistory();
+          if (history.length === 0) {
+            vps.recordHistoryPoint(snapshot);
+          }
+          sendJson(res, 200, {
+            ok: true,
+            snapshot,
+            history: vps.getHistory(),
+            alertConfig: vps.getAlertConfig(),
+          });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/noname/trends") {
+          const daysRaw = Number.parseInt(parsedUrl.searchParams.get("days") ?? "30", 10);
+          const days = Number.isFinite(daysRaw) ? daysRaw : 30;
+          const summary = readNonameLogSummary(config.nonameTgLogPath, {
+            timeZone: config.timeZone,
+          });
+          const report = aggregateNonameDailyTrends(summary, {
+            days,
+            timeZone: config.timeZone,
+          });
+          sendJson(res, 200, { ok: true, ...report });
+          return;
+        }
+
+        // ---------- Tab 4: 分模型 Token 账单 & 提醒日历 ----------
+        if (method === "GET" && pathname === "/api/billing/summary") {
+          const allChats = store.listAllChatStates();
+          const modelAgg = new Map<
+            string,
+            {
+              model: string;
+              inputTokens: number;
+              outputTokens: number;
+              totalTokens: number;
+              requestCount: number;
+              estimatedUsd: number;
+            }
+          >();
+
+          let totalInputTokens = 0;
+          let totalOutputTokens = 0;
+          let totalRequests = 0;
+          let totalEstimatedUsd = 0;
+
+          const chatRows = allChats
+            .map((chat) => {
+              const breakdown = estimateUsageCost(chat.usage, chat.model);
+              totalInputTokens += chat.usage.totalInputTokens;
+              totalOutputTokens += chat.usage.totalOutputTokens;
+              totalRequests += chat.usage.requestCount;
+              totalEstimatedUsd += breakdown.totalCostUsd;
+
+              for (const entry of breakdown.byModel) {
+                const cur = modelAgg.get(entry.model) ?? {
+                  model: entry.model,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  totalTokens: 0,
+                  requestCount: 0,
+                  estimatedUsd: 0,
+                };
+                cur.inputTokens += entry.stats.inputTokens;
+                cur.outputTokens += entry.stats.outputTokens;
+                cur.totalTokens += entry.stats.inputTokens + entry.stats.outputTokens;
+                cur.requestCount += entry.stats.requestCount;
+                cur.estimatedUsd += entry.costUsd;
+                modelAgg.set(entry.model, cur);
+              }
+
+              if (breakdown.unattributedCostUsd > 0) {
+                const trackedIn = breakdown.byModel.reduce((s, e) => s + e.stats.inputTokens, 0);
+                const trackedOut = breakdown.byModel.reduce((s, e) => s + e.stats.outputTokens, 0);
+                const remIn = Math.max(0, chat.usage.totalInputTokens - trackedIn);
+                const remOut = Math.max(0, chat.usage.totalOutputTokens - trackedOut);
+                const cur = modelAgg.get(chat.model) ?? {
+                  model: chat.model,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  totalTokens: 0,
+                  requestCount: 0,
+                  estimatedUsd: 0,
+                };
+                cur.inputTokens += remIn;
+                cur.outputTokens += remOut;
+                cur.totalTokens += remIn + remOut;
+                cur.estimatedUsd += breakdown.unattributedCostUsd;
+                modelAgg.set(chat.model, cur);
+              }
+
+              return {
+                chatId: chat.chatId,
+                model: chat.model,
+                inputTokens: chat.usage.totalInputTokens,
+                outputTokens: chat.usage.totalOutputTokens,
+                totalTokens: chat.usage.totalInputTokens + chat.usage.totalOutputTokens,
+                requestCount: chat.usage.requestCount,
+                estimatedUsd: Number(breakdown.totalCostUsd.toFixed(6)),
+                updatedAt: chat.updatedAt,
+              };
+            })
+            .filter((row) => row.totalTokens > 0 || row.requestCount > 0)
+            .sort((a, b) => b.estimatedUsd - a.estimatedUsd || b.totalTokens - a.totalTokens);
+
+          const models = Array.from(modelAgg.values())
+            .map((m) => ({ ...m, estimatedUsd: Number(m.estimatedUsd.toFixed(6)) }))
+            .sort((a, b) => b.estimatedUsd - a.estimatedUsd || b.totalTokens - a.totalTokens);
+
+          sendJson(res, 200, {
+            ok: true,
+            totals: {
+              inputTokens: totalInputTokens,
+              outputTokens: totalOutputTokens,
+              totalTokens: totalInputTokens + totalOutputTokens,
+              requestCount: totalRequests,
+              estimatedUsd: Number(totalEstimatedUsd.toFixed(6)),
+            },
+            models,
+            chats: chatRows,
+          });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/reminders") {
+          const items = reminders.listAll().map((item) => ({
+            ...item,
+            repeatBadge: formatRepeatBadge(item),
+            nextRunText: formatZonedDateTime(item.nextRunAt, config.timeZone),
+          }));
+          sendJson(res, 200, {
+            ok: true,
+            timeZone: config.timeZone,
+            items,
+          });
+          return;
+        }
+
+        const reminderDeleteMatch = pathname.match(/^\/api\/reminders\/(\d+)$/);
+        if (reminderDeleteMatch && method === "DELETE") {
+          const id = Number.parseInt(reminderDeleteMatch[1], 10);
+          const removed = reminders.removeById(id);
+          if (!removed) {
+            sendJson(res, 404, { ok: false, error: "未找到该提醒。" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, removed });
+          return;
+        }
+
+        sendJson(res, 404, { ok: false, error: "API 路由不存在。" });
+        return;
+      }
+
+      // 静态前端托管（GET / HEAD）
+      if (method === "GET" || method === "HEAD") {
+        serveStaticFile(res, publicDir, pathname);
+        return;
+      }
+
+      sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: msg });
+      }
+    }
+  });
+
+  return server;
+}

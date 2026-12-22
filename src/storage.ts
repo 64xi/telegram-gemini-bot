@@ -727,6 +727,33 @@ export class ChatStore {
     return states;
   }
 
+  listAllBusinessStates(): BusinessChatState[] {
+    if (!fs.existsSync(this.businessDir)) {
+      return [];
+    }
+    const states: BusinessChatState[] = [];
+    for (const fileName of fs.readdirSync(this.businessDir)) {
+      if (!fileName.endsWith(".json")) continue;
+      const m = fileName.slice(0, -5).match(/^(-?\d+)_(-?\d+)$/);
+      if (!m) continue;
+      const ownerUserId = Number.parseInt(m[1], 10);
+      const peerChatId = Number.parseInt(m[2], 10);
+      if (!Number.isSafeInteger(ownerUserId) || !Number.isSafeInteger(peerChatId)) continue;
+      states.push(this.getBusinessState(ownerUserId, peerChatId));
+    }
+    states.sort((a, b) => b.updatedAt - a.updatedAt);
+    return states;
+  }
+
+  setBusinessPersonaByKey(businessKey: string, personaId: string | null): BusinessChatState | null {
+    const m = businessKey.trim().match(/^(-?\d+)_(-?\d+)$/);
+    if (!m) return null;
+    const ownerUserId = Number.parseInt(m[1], 10);
+    const peerChatId = Number.parseInt(m[2], 10);
+    if (!Number.isSafeInteger(ownerUserId) || !Number.isSafeInteger(peerChatId)) return null;
+    return this.setBusinessPersona(ownerUserId, peerChatId, personaId);
+  }
+
   findBusinessChatsByRef(ownerUserId: number, ref: string): BusinessChatState[] {
     const clean = ref.trim();
     if (!clean) return [];

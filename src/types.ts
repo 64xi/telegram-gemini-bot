@@ -181,4 +181,7 @@ export interface AppConfig {
   dataDir: string;
   nonameTgLogPath: string;
   bilibiliSessdata?: string | null;
+  webappEnabled?: boolean;
+  webappPort?: number;
+  webappUrl?: string | null;
 }

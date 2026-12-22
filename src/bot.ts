@@ -1054,6 +1054,7 @@ export function createBot({
             "• /style — 学习并模仿指定用户的说话方式（仅管理员）",
             "• /vps — 查看 VPS CPU/内存/磁盘/延迟探针与自动告警设置（仅管理员）",
             "• /nonamelog — 查看无名杀小程序访问登录日志（支持 <code>/nonamelog 30</code> / <code>users</code>，仅管理员）",
+            "• /panel — 打开管理员专属图形控制台 Mini App（仅管理员）",
           ]
         : []),
       isAdmin
@@ -3165,6 +3166,24 @@ export function createBot({
       });
   });
 
+  bot.command(["panel", "console"], async (ctx) => {
+    if (!isUserAdmin(config, ctx.from?.id)) {
+      await ctx.reply("⛔ 仅管理员可打开图形控制台。");
+      return;
+    }
+    if (!config.webappUrl) {
+      await ctx.reply(
+        "⚠️ 尚未配置控制台公网地址。\n请在 <code>.env</code> 中设置 <code>WEBAPP_ENABLED=true</code> 与 <code>WEBAPP_URL=https://你的域名</code> 后重启容器。",
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+    const kb = new InlineKeyboard().webApp("🎛️ 打开管理员图形控制台", config.webappUrl);
+    await ctx.reply("🎛️ 点击下方按钮滑出管理员专属控制台：", {
+      reply_markup: kb,
+    });
+  });
+
   bot.command(["sum", "summary"], async (ctx) => {
     const chatId = ctx.chat.id;
     const arg = ctx.match?.trim() ?? "";
@@ -5153,6 +5172,7 @@ export const ADMIN_BOT_COMMANDS: Array<{ command: string; description: string }>
   { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
   { command: "vps", description: "VPS 探针监控（CPU/内存/磁盘/API延迟与告警，仅管理员）" },
   { command: "nonamelog", description: "查看无名杀小程序访问登录日志（仅管理员）" },
+  { command: "panel", description: "打开管理员图形控制台 Mini App（仅管理员）" },
   { command: "usage", description: "查看 Token 用量与美元估算（管理员支持 /usage all）" },
   { command: "id", description: "查看我的 Telegram User ID" },
 ];
@@ -5170,6 +5190,21 @@ export async function syncBotCommands(bot: Bot, config: AppConfig): Promise<void
       .catch((err) => {
         console.warn(`⚠️ 为管理员 ${adminId} 设置专属菜单失败（可能尚未私聊过机器人）：`, err);
       });
+
+    if (config.webappUrl) {
+      await bot.api
+        .setChatMenuButton({
+          chat_id: adminId,
+          menu_button: {
+            type: "web_app",
+            text: "控制台",
+            web_app: { url: config.webappUrl },
+          },
+        })
+        .catch((err) => {
+          console.warn(`⚠️ 为管理员 ${adminId} 设置 WebApp 菜单按钮失败：`, err);
+        });
+    }
   }
 
   // 3. 清理非管理员白名单用户可能残留的旧私聊专属菜单（例如曾经是管理员后降权）
@@ -5180,5 +5215,14 @@ export async function syncBotCommands(bot: Bot, config: AppConfig): Promise<void
         scope: { type: "chat", chat_id: userId },
       })
       .catch(() => undefined);
+
+    if (config.webappUrl) {
+      await bot.api
+        .setChatMenuButton({
+          chat_id: userId,
+          menu_button: { type: "commands" },
+        })
+        .catch(() => undefined);
+    }
   }
 }

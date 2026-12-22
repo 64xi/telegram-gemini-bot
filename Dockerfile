@@ -16,6 +16,7 @@ COPY package*.json ./
 RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
+COPY public ./public
 RUN mkdir -p /app/data
 
 CMD ["node", "dist/index.js"]

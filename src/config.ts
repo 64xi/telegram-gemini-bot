@@ -171,5 +171,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dataDir: path.resolve(env.DATA_DIR?.trim() || "./data"),
     nonameTgLogPath: env.NONAME_TG_LOG_PATH?.trim() || "/app/noname-logs/tg-visits.log",
     bilibiliSessdata: env.BILIBILI_SESSDATA?.trim() || null,
+    webappEnabled: env.WEBAPP_ENABLED?.trim()
+      ? parseBoolean(env.WEBAPP_ENABLED, false)
+      : Boolean(env.WEBAPP_PORT?.trim()),
+    webappPort: parsePositiveInt(env.WEBAPP_PORT, 8090),
+    webappUrl: env.WEBAPP_URL?.trim() || null,
   };
 }

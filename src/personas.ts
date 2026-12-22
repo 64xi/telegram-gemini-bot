@@ -225,6 +225,43 @@ export class PersonaStore {
     return removed;
   }
 
+  updateById(id: string, rawName: string, rawPrompt: string): PersonaItem | null {
+    const cleanId = id.trim();
+    const name = normalizePersonaName(rawName);
+    const prompt = rawPrompt.trim().slice(0, MAX_PERSONA_PROMPT_CHARS);
+    if (!cleanId) return null;
+    if (!name) throw new Error("人格名称不能为空。");
+    if (!prompt) throw new Error("人格设定内容不能为空。");
+
+    const data = this.load();
+    const target = data.items.find((item) => item.id === cleanId);
+    if (!target) return null;
+
+    const dup = data.items.find(
+      (item) => item.id !== cleanId && item.name.toLowerCase() === name.toLowerCase()
+    );
+    if (dup) {
+      throw new Error(`已存在同名人格「${dup.name}」，请换一个名称。`);
+    }
+
+    target.name = name;
+    target.prompt = prompt;
+    target.updatedAt = Date.now();
+    this.save(data);
+    return target;
+  }
+
+  removeById(id: string): PersonaItem | null {
+    const cleanId = id.trim();
+    if (!cleanId) return null;
+    const data = this.load();
+    const idx = data.items.findIndex((item) => item.id === cleanId);
+    if (idx === -1) return null;
+    const [removed] = data.items.splice(idx, 1);
+    this.save(data);
+    return removed;
+  }
+
   listRules(): UserAttitudeRule[] {
     return this.load().rules;
   }

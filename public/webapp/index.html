@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>Gemini Bot 管理员控制台</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!-- 未授权 / 非 Telegram 环境遮罩 -->
+    <div id="auth-gate" class="auth-gate hidden">
+      <div class="auth-card">
+        <div class="auth-icon">🔒</div>
+        <h2>仅限管理员在 Telegram 内打开</h2>
+        <p id="auth-gate-msg">请通过 @hachimi_ai 聊天框左下角的控制台按钮打开本页面。</p>
+      </div>
+    </div>
+
+    <!-- 主内容区域 -->
+    <div id="app-shell" class="app-shell hidden">
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <span class="top-title" id="header-title">🎭 人格与后台盲切</span>
+          <span class="top-sub" id="header-admin">管理员控制台</span>
+        </div>
+        <button id="header-refresh-btn" class="icon-btn" title="刷新当前页">🔄</button>
+      </header>
+
+      <main class="main-content">
+        <!-- Tab 1: 人格库 & 好友后台盲切 -->
+        <section id="tab-personas" class="tab-panel active">
+          <div class="section-head">
+            <span class="section-title">选择控制目标（静默生效，对方零感知）</span>
+          </div>
+          <div id="target-strip" class="target-strip"></div>
+
+          <div class="section-head between">
+            <span class="section-title">人格库（点击卡片立即切换）</span>
+            <button id="btn-new-persona" class="pill-btn primary">+ 新建人格</button>
+          </div>
+          <div id="persona-grid" class="persona-grid"></div>
+
+          <div class="card compact-card">
+            <div class="section-head between" style="margin-top: 0">
+              <span class="section-title">🎯 按 User ID 态度规则（独立叠加）</span>
+              <button id="btn-new-rule" class="pill-btn">+ 添加规则</button>
+            </div>
+            <div id="rules-list" class="list-stack"></div>
+          </div>
+        </section>
+
+        <!-- Tab 2: DNF 30天金价折线图 -->
+        <section id="tab-dnf" class="tab-panel">
+          <div class="card">
+            <div class="section-head between" style="margin-top: 0">
+              <span class="section-title">🪙 跨一～跨七 30 天金价走势</span>
+              <button id="btn-dnf-sample" class="pill-btn primary">⚡ 立即采样</button>
+            </div>
+            <div class="toolbar-row">
+              <div class="seg-group" id="dnf-metric-toggle">
+                <button class="seg-btn active" data-metric="yuan">元 / 1亿</button>
+                <button class="seg-btn" data-metric="scale">万 / 元</button>
+              </div>
+              <span id="dnf-updated-at" class="muted-text"></span>
+            </div>
+            <div id="dnf-region-pills" class="pill-wrap"></div>
+            <div class="chart-box">
+              <canvas id="dnf-chart"></canvas>
+              <div id="dnf-chart-fallback" class="chart-fallback hidden"></div>
+            </div>
+          </div>
+
+          <div class="section-head">
+            <span class="section-title">各大区最新报价与 30 日区间</span>
+          </div>
+          <div id="dnf-cards" class="dnf-cards"></div>
+        </section>
+
+        <!-- Tab 3: VPS 实时监控 & 无名杀访客趋势 -->
+        <section id="tab-monitor" class="tab-panel">
+          <div class="card">
+            <div class="section-head between" style="margin-top: 0">
+              <span class="section-title">🖥️ VPS 实时状态</span>
+              <span id="vps-uptime-badge" class="badge">采集更新中</span>
+            </div>
+            <div id="vps-bars" class="metric-bars"></div>
+            <div id="vps-meta" class="meta-grid"></div>
+            <div class="chart-box short-chart">
+              <canvas id="vps-chart"></canvas>
+              <div id="vps-chart-fallback" class="chart-fallback hidden"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="section-head between" style="margin-top: 0">
+              <span class="section-title">🃏 无名杀小程序访客趋势</span>
+              <div class="seg-group" id="noname-days-toggle">
+                <button class="seg-btn active" data-days="14">14天</button>
+                <button class="seg-btn" data-days="30">30天</button>
+              </div>
+            </div>
+            <div id="noname-kpis" class="kpi-row"></div>
+            <div class="chart-box short-chart">
+              <canvas id="noname-chart"></canvas>
+              <div id="noname-chart-fallback" class="chart-fallback hidden"></div>
+            </div>
+            <div class="section-head" style="margin-top: 12px">
+              <span class="section-title">最近访客明细</span>
+            </div>
+            <div id="noname-recent-list" class="list-stack"></div>
+          </div>
+        </section>
+
+        <!-- Tab 4: 分模型 Token 账单 & 提醒日历 -->
+        <section id="tab-billing" class="tab-panel">
+          <div class="card">
+            <div class="section-head between" style="margin-top: 0">
+              <span class="section-title">💰 分模型 Token 账单</span>
+              <div class="seg-group" id="billing-metric-toggle">
+                <button class="seg-btn active" data-metric="usd">费用 USD</button>
+                <button class="seg-btn" data-metric="tokens">总 Token</button>
+              </div>
+            </div>
+            <div id="billing-kpis" class="kpi-row"></div>
+            <div class="chart-box donut-box">
+              <canvas id="billing-chart"></canvas>
+              <div id="billing-chart-fallback" class="chart-fallback hidden"></div>
+            </div>
+            <div id="billing-models-list" class="list-stack" style="margin-top: 10px"></div>
+            <details class="details-box">
+              <summary>查看分会话用量明细</summary>
+              <div id="billing-chats-list" class="list-stack" style="margin-top: 8px"></div>
+            </details>
+          </div>
+
+          <div class="card">
+            <div class="section-head between" style="margin-top: 0">
+              <span class="section-title">⏰ 提醒日历</span>
+              <div class="cal-nav">
+                <button id="cal-prev" class="mini-btn">◀</button>
+                <span id="cal-month-label" class="cal-month-label"></span>
+                <button id="cal-next" class="mini-btn">▶</button>
+              </div>
+            </div>
+            <div class="cal-weekdays">
+              <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+            </div>
+            <div id="cal-grid" class="cal-grid"></div>
+            <div class="section-head between" style="margin-top: 12px">
+              <span id="reminders-list-title" class="section-title">全部提醒</span>
+              <button id="cal-clear-filter" class="pill-btn hidden">显示全部</button>
+            </div>
+            <div id="reminders-list" class="list-stack"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- 底部 4-Tab 导航栏 -->
+      <nav class="bottom-nav">
+        <button class="nav-btn active" data-tab="personas">
+          <span class="nav-icon">🎭</span>
+          <span class="nav-label">人格</span>
+        </button>
+        <button class="nav-btn" data-tab="dnf">
+          <span class="nav-icon">🪙</span>
+          <span class="nav-label">金价</span>
+        </button>
+        <button class="nav-btn" data-tab="monitor">
+          <span class="nav-icon">🖥️</span>
+          <span class="nav-label">监控</span>
+        </button>
+        <button class="nav-btn" data-tab="billing">
+          <span class="nav-icon">💰</span>
+          <span class="nav-label">账单</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- 新建 / 编辑人格弹窗 -->
+    <div id="persona-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-sheet">
+        <div class="section-head between" style="margin-top: 0">
+          <h3 id="persona-modal-title">新建人格</h3>
+          <button id="persona-modal-close" class="icon-btn">✕</button>
+        </div>
+        <form id="persona-form" class="form-stack">
+          <input type="hidden" id="persona-edit-id" />
+          <label class="field-label">
+            <span>人格名称</span>
+            <input id="persona-name-input" type="text" maxlength="24" placeholder="例如：毒舌闺蜜、猫娘" required />
+          </label>
+          <label class="field-label">
+            <span>人格 Prompt 设定</span>
+            <textarea
+              id="persona-prompt-input"
+              rows="6"
+              maxlength="6000"
+              placeholder="描述角色身份、语气与互动习惯..."
+              required
+            ></textarea>
+          </label>
+          <div class="modal-actions">
+            <button type="button" id="persona-delete-btn" class="pill-btn danger hidden">删除人格</button>
+            <button type="submit" class="pill-btn primary">保存</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 新增按人态度规则弹窗 -->
+    <div id="rule-modal" class="modal hidden">
+      <div class="modal-backdrop"></div>
+      <div class="modal-sheet">
+        <div class="section-head between" style="margin-top: 0">
+          <h3>新增 / 更新按人态度规则</h3>
+          <button id="rule-modal-close" class="icon-btn">✕</button>
+        </div>
+        <form id="rule-form" class="form-stack">
+          <label class="field-label">
+            <span>目标 User ID</span>
+            <input id="rule-uid-input" type="number" placeholder="例如：123456789" required />
+          </label>
+          <label class="field-label">
+            <span>备注昵称（可选）</span>
+            <input id="rule-label-input" type="text" maxlength="40" placeholder="例如：小美 / 主人" />
+          </label>
+          <label class="field-label">
+            <span>态度规则内容</span>
+            <textarea
+              id="rule-text-input"
+              rows="4"
+              maxlength="800"
+              placeholder="描述对该用户发言时的语气、立场与 Emoji 习惯..."
+              required
+            ></textarea>
+          </label>
+          <div class="modal-actions">
+            <button type="submit" class="pill-btn primary">保存规则</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

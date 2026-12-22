@@ -7,6 +7,8 @@ services:
       - .env
     environment:
       - DATA_DIR=/app/data
+    ports:
+      - "127.0.0.1:${WEBAPP_PORT:-8090}:${WEBAPP_PORT:-8090}"
     volumes:
       - ./data:/app/data
       - /opt/noname-server/logs:/app/noname-logs:ro

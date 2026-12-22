@@ -6,6 +6,7 @@ import {
 } from "./bot.js";
 import { loadConfig } from "./config.js";
 import { DnfGoldService } from "./dnf.js";
+import { DnfHistoryStore, startDnfHistoryScheduler } from "./dnfHistory.js";
 import { GeminiService } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
 import { PersonaStore } from "./personas.js";
@@ -15,6 +16,7 @@ import { ChatStore } from "./storage.js";
 import { StyleStore } from "./styles.js";
 import { TelegraphService } from "./telegraph.js";
 import { VpsMonitor } from "./vps.js";
+import { createWebappServer } from "./webappServer.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -46,6 +48,10 @@ async function main(): Promise<void> {
   });
   const personas = new PersonaStore({ dataDir: config.dataDir });
   const dnfGold = new DnfGoldService();
+  const dnfHistory = new DnfHistoryStore({
+    dataDir: config.dataDir,
+    timeZone: config.timeZone,
+  });
   const vps = new VpsMonitor({ dataDir: config.dataDir });
   const telegraph = new TelegraphService({ dataDir: config.dataDir });
   const bot = createBot({
@@ -91,11 +97,38 @@ async function main(): Promise<void> {
     config,
     vps,
   });
+  const stopVpsHistorySampler = vps.startHistorySampler(60_000);
+  const stopDnfHistorySampler = startDnfHistoryScheduler(dnfHistory, dnfGold, config.timeZone);
+
+  let webappServer: ReturnType<typeof createWebappServer> | null = null;
+  if (config.webappEnabled) {
+    const port = config.webappPort ?? 8090;
+    webappServer = createWebappServer({
+      config,
+      store,
+      personas,
+      reminders,
+      vps,
+      dnfGold,
+      dnfHistory,
+    });
+    webappServer.listen(port, "0.0.0.0", () => {
+      console.log(
+        `🎛️ 管理员 Mini App 控制台已监听 http://0.0.0.0:${port}${config.webappUrl ? `（公网入口：${config.webappUrl}）` : ""}`
+      );
+    });
+  }
 
   const stop = (signal: string) => {
     console.log(`\n收到 ${signal}，正在优雅停止机器人...`);
     stopReminders();
     stopVpsMonitor();
+    stopVpsHistorySampler();
+    stopDnfHistorySampler();
+    if (webappServer) {
+      webappServer.close();
+      webappServer = null;
+    }
     bot.stop();
   };
 

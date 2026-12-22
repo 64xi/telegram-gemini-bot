@@ -48,6 +48,32 @@ export interface NonameLogSummary {
   users: NonameUserSummary[];
 }
 
+export interface NonameDailyTrendPoint {
+  date: string;
+  pv: number;
+  uv: number;
+}
+
+export interface NonameTrendReport {
+  fileExists: boolean;
+  days: number;
+  totalVisits: number;
+  uniqueUsers: number;
+  todayVisits: number;
+  daily: NonameDailyTrendPoint[];
+  recentVisits: Array<{
+    time: string;
+    uid: string | null;
+    name: string | null;
+    username: string | null;
+    platform: string | null;
+    ver: string | null;
+    tier: string | null;
+    ip: string | null;
+  }>;
+  topUsers: NonameUserSummary[];
+}
+
 function cleanOptionalField(value: string | undefined): string | null {
   if (value === undefined) return null;
   const trimmed = value.trim();
@@ -355,4 +381,72 @@ export function formatNonameUsersChunks(
   });
 
   return packHtmlBlocks(headerLines, blocks);
+}
+
+export function aggregateNonameDailyTrends(
+  summary: NonameLogSummary,
+  options?: { days?: number; timeZone?: string; nowMs?: number; recentLimit?: number }
+): NonameTrendReport {
+  const days = Math.max(1, Math.min(90, Math.floor(options?.days ?? 30)));
+  const timeZone = options?.timeZone || "Asia/Shanghai";
+  const nowMs = options?.nowMs ?? Date.now();
+  const recentLimit = Math.max(1, Math.min(100, Math.floor(options?.recentLimit ?? 25)));
+
+  const nowParts = getZonedParts(nowMs, timeZone);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const dateKeys: string[] = [];
+  const bucketMap = new Map<string, { pv: number; uids: Set<string> }>();
+
+  for (let offset = days - 1; offset >= 0; offset -= 1) {
+    const d = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day - offset));
+    const key = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+    dateKeys.push(key);
+    bucketMap.set(key, { pv: 0, uids: new Set<string>() });
+  }
+
+  for (const entry of summary.entries) {
+    const dateKey =
+      entry.timestampMs !== null
+        ? formatZonedFullDateTime(entry.timestampMs, timeZone).dateKey
+        : entry.rawDate;
+    const bucket = bucketMap.get(dateKey);
+    if (!bucket) continue;
+    bucket.pv += 1;
+    if (entry.uid) {
+      bucket.uids.add(entry.uid);
+    }
+  }
+
+  const daily: NonameDailyTrendPoint[] = dateKeys.map((date) => {
+    const b = bucketMap.get(date)!;
+    return { date, pv: b.pv, uv: b.uids.size };
+  });
+
+  const recentVisits = summary.entries
+    .slice(-recentLimit)
+    .reverse()
+    .map((entry) => ({
+      time:
+        entry.timestampMs !== null
+          ? formatZonedFullDateTime(entry.timestampMs, timeZone).fullText
+          : entry.displayTime,
+      uid: entry.uid,
+      name: entry.name,
+      username: entry.username,
+      platform: entry.platform,
+      ver: entry.ver,
+      tier: entry.tier,
+      ip: entry.ip,
+    }));
+
+  return {
+    fileExists: summary.fileExists,
+    days,
+    totalVisits: summary.totalVisits,
+    uniqueUsers: summary.uniqueUsers,
+    todayVisits: summary.todayVisits,
+    daily,
+    recentVisits,
+    topUsers: summary.users.slice(0, 30),
+  };
 }

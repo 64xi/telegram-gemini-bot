@@ -633,10 +633,23 @@ export class ReminderStore {
     return created;
   }
 
+  listAll(): ReminderItem[] {
+    return this.loadAll().sort((a, b) => a.nextRunAt - b.nextRunAt);
+  }
+
   listByUser(userId: number): ReminderItem[] {
     return this.loadAll()
       .filter((item) => item.userId === userId)
       .sort((a, b) => a.nextRunAt - b.nextRunAt);
+  }
+
+  removeById(id: number): ReminderItem | null {
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const all = this.loadAll();
+    const target = all.find((item) => item.id === id);
+    if (!target) return null;
+    this.saveAll(all.filter((item) => item.id !== id));
+    return target;
   }
 
   listByChat(chatId: number, userId: number): ReminderItem[] {

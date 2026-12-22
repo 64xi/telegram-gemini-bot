@@ -70,6 +70,14 @@ export interface VpsAlertEvent {
   summary: string;
 }
 
+export interface VpsHistoryPoint {
+  timestamp: number;
+  cpuPercent: number;
+  memPercent: number;
+  memUsedBytes: number;
+  load1m: number;
+}
+
 const DEFAULT_ALERT_CONFIG: VpsAlertConfig = {
   enabled: true,
   diskThresholdPct: 85,
@@ -295,6 +303,7 @@ export interface VpsMonitorOptions {
   probeFn?: NetworkProbeFn;
   alertCooldownMs?: number;
   cpuSampleMs?: number;
+  maxHistoryPoints?: number;
 }
 
 export class VpsMonitor {
@@ -303,7 +312,9 @@ export class VpsMonitor {
   private readonly probeFn: NetworkProbeFn;
   private readonly alertCooldownMs: number;
   private readonly cpuSampleMs: number;
+  private readonly maxHistoryPoints: number;
   private readonly lastAlertAt = new Map<"disk" | "memory", number>();
+  private readonly history: VpsHistoryPoint[] = [];
 
   constructor(options: VpsMonitorOptions) {
     this.dataDir = options.dataDir;
@@ -312,6 +323,51 @@ export class VpsMonitor {
     this.probeFn = options.probeFn ?? defaultNetworkProbe;
     this.alertCooldownMs = options.alertCooldownMs ?? 6 * 60 * 60 * 1000;
     this.cpuSampleMs = options.cpuSampleMs ?? 220;
+    this.maxHistoryPoints = Math.max(10, options.maxHistoryPoints ?? 180);
+  }
+
+  recordHistoryPoint(snapshot: VpsSnapshot): VpsHistoryPoint {
+    const point: VpsHistoryPoint = {
+      timestamp: snapshot.collectedAt,
+      cpuPercent: Number(snapshot.cpuUsagePercent.toFixed(1)),
+      memPercent: Number(snapshot.memory.usedPercent.toFixed(1)),
+      memUsedBytes: snapshot.memory.usedBytes,
+      load1m: Number((snapshot.loadAvg[0] ?? 0).toFixed(2)),
+    };
+    this.history.push(point);
+    if (this.history.length > this.maxHistoryPoints) {
+      this.history.splice(0, this.history.length - this.maxHistoryPoints);
+    }
+    return point;
+  }
+
+  getHistory(): VpsHistoryPoint[] {
+    return [...this.history];
+  }
+
+  startHistorySampler(intervalMs: number = 60_000): () => void {
+    let sampling = false;
+    const tick = async () => {
+      if (sampling) return;
+      sampling = true;
+      try {
+        const snapshot = await this.collectSnapshot({ includeNetwork: false });
+        this.recordHistoryPoint(snapshot);
+      } catch {
+        // 静默忽略单次采样异常
+      } finally {
+        sampling = false;
+      }
+    };
+
+    void tick();
+    const timer = setInterval(() => {
+      void tick();
+    }, intervalMs);
+
+    return () => {
+      clearInterval(timer);
+    };
   }
 
   getAlertConfig(): VpsAlertConfig {
