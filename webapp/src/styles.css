@@ -319,6 +319,13 @@ body::before {
   margin-bottom: 14px;
 }
 
+.user-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .card-title {
   font-size: 15px;
   font-weight: 600;
@@ -1128,6 +1135,10 @@ body::before {
 .floating-glass-nav {
   pointer-events: auto;
   width: min(100%, 380px);
+}
+
+.floating-glass-nav.compact-nav {
+  width: min(100%, 248px);
 }
 
 /* Sheet Form */

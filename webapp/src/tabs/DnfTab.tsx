@@ -8,11 +8,12 @@ import type { DnfHistoryPayload } from "../types";
 interface DnfTabProps {
   data: DnfHistoryPayload;
   theme: "light" | "dark";
+  canSample?: boolean;
   onUpdate: (next: DnfHistoryPayload) => void;
   onToast: (msg: string) => void;
 }
 
-export function DnfTab({ data, theme, onUpdate, onToast }: DnfTabProps) {
+export function DnfTab({ data, theme, canSample = true, onUpdate, onToast }: DnfTabProps) {
   const [metric, setMetric] = useState<"yuan" | "scale">("yuan");
   const [selectedRegions, setSelectedRegions] = useState<string[]>(["all"]);
   const [sampling, setSampling] = useState(false);
@@ -115,9 +116,11 @@ export function DnfTab({ data, theme, onUpdate, onToast }: DnfTabProps) {
       <div className="card">
         <div className="card-head">
           <span className="card-title">30 天金价走势</span>
-          <LiquidButton size="sm" variant="filled" disabled={sampling} onClick={() => void handleSample()}>
-            {sampling ? "采集中..." : "立即采样"}
-          </LiquidButton>
+          {canSample && (
+            <LiquidButton size="sm" variant="filled" disabled={sampling} onClick={() => void handleSample()}>
+              {sampling ? "采集中..." : "立即采样"}
+            </LiquidButton>
+          )}
         </div>
 
         <div className="toolbar-row">
@@ -165,7 +168,9 @@ export function DnfTab({ data, theme, onUpdate, onToast }: DnfTabProps) {
           <ChartCanvas config={chartConfig} />
         ) : (
           <div className="chart-fallback">
-            暂无近 30 天采样数据，点击右上角「立即采样」即可获取全跨区实时金价。
+            {canSample
+              ? "暂无近 30 天采样数据，点击右上角「立即采样」即可获取全跨区实时金价。"
+              : "暂无近 30 天采样数据，请稍后再查看。"}
           </div>
         )}
       </div>

@@ -2241,7 +2241,8 @@ describe("Telegram bot integration", () => {
       (c) => c.method === "setChatMenuButton" && c.payload.chat_id === 222
     );
     expect(regularMenuBtn?.payload.menu_button).toMatchObject({
-      type: "commands",
+      type: "web_app",
+      web_app: { url: "https://panel.xitv.win" },
     });
   });
 
@@ -3389,6 +3390,10 @@ describe("StickerCatalog & intent utilities", () => {
       "Content-Type": "application/json",
       "X-Telegram-Init-Data": signHeader(222),
     };
+    const strangerHeaders = {
+      "Content-Type": "application/json",
+      "X-Telegram-Init-Data": signHeader(999),
+    };
 
     try {
       // 1. /api/health 无需鉴权
@@ -3411,6 +3416,61 @@ describe("StickerCatalog & intent utilities", () => {
 
       expect((await fetch(`${baseUrl}/api/personas`)).status).toBe(401);
       expect((await fetch(`${baseUrl}/api/personas`, { headers: userHeaders })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/me`, { headers: strangerHeaders })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/dnf/history?days=30`, { headers: strangerHeaders })).status).toBe(403);
+
+      // 2.5. 白名单普通用户权限校验：可查 /api/me、可改自己受限模型与思考深度、可查 DNF 金价，不可选 argon/neon/carbon、不可改他人、不可进管理接口
+      const userMeRes = await fetch(`${baseUrl}/api/me`, { headers: userHeaders });
+      expect(userMeRes.status).toBe(200);
+      const userMeJson = (await userMeRes.json()) as {
+        role: string;
+        availableModels: string[];
+        selfSettings: { chatId: number; model: string };
+      };
+      expect(userMeJson.role).toBe("user");
+      expect(userMeJson.selfSettings.chatId).toBe(222);
+      expect(userMeJson.availableModels.some((m) => /argon|neon|carbon|pro/i.test(m))).toBe(false);
+      expect(userMeJson.availableModels).toContain("gemini-helium");
+      expect(userMeJson.availableModels).toContain("gemini-4-hydrogen");
+
+      // 允许白名单用户修改自己的普通模型与思考深度
+      const userOkSettings = await fetch(`${baseUrl}/api/chat/settings`, {
+        method: "POST",
+        headers: userHeaders,
+        body: JSON.stringify({
+          chatId: 222,
+          model: "gemini-4-hydrogen",
+          thinkingLevel: "low",
+          searchEnabled: true,
+        }),
+      });
+      expect(userOkSettings.status).toBe(200);
+      expect(store.get(222).model).toBe("gemini-4-hydrogen");
+      expect(store.get(222).thinkingLevel).toBe("low");
+      expect(store.get(222).searchEnabled).toBe(true);
+
+      // 拒绝白名单用户选择 argon / neon / carbon 高阶模型，或越权改他人会话
+      for (const blockedModel of ["gemini-4-argon", "gemini-4-neon", "gemini-4-carbon"]) {
+        const resBlocked = await fetch(`${baseUrl}/api/chat/settings`, {
+          method: "POST",
+          headers: userHeaders,
+          body: JSON.stringify({ chatId: 222, model: blockedModel }),
+        });
+        expect(resBlocked.status).toBe(403);
+      }
+      const resCrossUser = await fetch(`${baseUrl}/api/chat/settings`, {
+        method: "POST",
+        headers: userHeaders,
+        body: JSON.stringify({ chatId: 111, thinkingLevel: "high" }),
+      });
+      expect(resCrossUser.status).toBe(403);
+
+      // 白名单用户可查看 DNF 金价，但不可手动触发采样或查看 VPS / 账单 / 提醒
+      expect((await fetch(`${baseUrl}/api/dnf/history?days=30`, { headers: userHeaders })).status).toBe(200);
+      expect((await fetch(`${baseUrl}/api/dnf/sample`, { method: "POST", headers: userHeaders })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/vps/metrics`, { headers: userHeaders })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/billing/summary`, { headers: userHeaders })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/reminders`, { headers: userHeaders })).status).toBe(403);
 
       // 3. 管理员 CRUD 人格并静默切换 Business 好友人格
       const createP = await fetch(`${baseUrl}/api/personas`, {

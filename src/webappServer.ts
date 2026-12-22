@@ -5,7 +5,12 @@ import path from "node:path";
 import type { DnfGoldService } from "./dnf.js";
 import type { DnfHistoryStore } from "./dnfHistory.js";
 import { parseThinkingLevel } from "./config.js";
-import { FALLBACK_MODELS, VERTEX_EXPRESS_MODELS } from "./gemini.js";
+import {
+  FALLBACK_MODELS,
+  VERTEX_EXPRESS_MODELS,
+  isModelAllowedForNonAdmin,
+  resolveModelForRole,
+} from "./gemini.js";
 import { aggregateNonameDailyTrends, readNonameLogSummary } from "./nonameLog.js";
 import type { PersonaStore } from "./personas.js";
 import { estimateUsageCost } from "./pricing.js";
@@ -25,8 +30,10 @@ export interface VerifiedTelegramUser {
   username?: string;
 }
 
+export type WebappUserRole = "admin" | "user";
+
 export type InitDataVerifyResult =
-  | { ok: true; user: VerifiedTelegramUser; authDate: number }
+  | { ok: true; user: VerifiedTelegramUser; authDate: number; role: WebappUserRole }
   | { ok: false; status: 401 | 403; error: string };
 
 /**
@@ -38,11 +45,11 @@ export function verifyTelegramInitData(
   rawInitData: string | undefined,
   botToken: string,
   adminUserIds: Set<number>,
-  options?: { nowSec?: number; maxAgeSec?: number }
+  options?: { nowSec?: number; maxAgeSec?: number; allowedUserIds?: Set<number> }
 ): InitDataVerifyResult {
   const initData = (rawInitData ?? "").trim();
   if (!initData) {
-    return { ok: false, status: 401, error: "缺少 Telegram 身份凭证，仅限管理员在 Telegram 内打开。" };
+    return { ok: false, status: 401, error: "缺少 Telegram 身份凭证，仅限授权用户在 Telegram 内打开。" };
   }
 
   const params = new URLSearchParams(initData);
@@ -99,13 +106,22 @@ export function verifyTelegramInitData(
     return { ok: false, status: 401, error: "无效的 Telegram User ID。" };
   }
 
-  if (!adminUserIds.has(userId)) {
-    return { ok: false, status: 403, error: "⛔ 仅限管理员访问此控制台。" };
+  const isAdmin = adminUserIds.has(userId);
+  const isWhitelisted = Boolean(options?.allowedUserIds?.has(userId));
+  if (!isAdmin && !isWhitelisted) {
+    return {
+      ok: false,
+      status: 403,
+      error: options?.allowedUserIds
+        ? "⛔ 仅限授权白名单用户访问此面板。"
+        : "⛔ 仅限管理员访问此控制台。",
+    };
   }
 
   return {
     ok: true,
     authDate,
+    role: isAdmin ? "admin" : "user",
     user: {
       id: userId,
       firstName: typeof parsedUser.first_name === "string" ? parsedUser.first_name : undefined,
@@ -502,21 +518,147 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
         return;
       }
 
-      // 所有其余 /api/* 路由强制 Telegram Mini App 管理员验签
+      // 所有其余 /api/* 路由强制 Telegram Mini App 验签（区分 admin 与白名单普通用户）
       if (pathname.startsWith("/api/")) {
         const initDataHeader = req.headers["x-telegram-init-data"];
         const rawInitData = Array.isArray(initDataHeader) ? initDataHeader[0] : initDataHeader;
         const auth = verifyTelegramInitData(
           rawInitData,
           config.telegramBotToken,
-          config.adminUserIds
+          config.adminUserIds,
+          { allowedUserIds: config.allowedUserIds }
         );
         if (!auth.ok) {
           sendJson(res, auth.status, { ok: false, error: auth.error });
           return;
         }
 
-        // ---------- Tab 1: 人格库、好友后台盲切与会话参数（模型/思考深度/开关） ----------
+        const isAdmin = auth.role === "admin";
+
+        // ---------- 公共路由（管理员 + 白名单普通用户均可访问） ----------
+        if (method === "GET" && pathname === "/api/me") {
+          const forceRefresh = parsedUrl.searchParams.get("refresh") === "1";
+          const selfState = store.get(auth.user.id);
+          const effectiveModel = resolveModelForRole(selfState.model, isAdmin);
+          const profiles = await resolveProfilesBatch([auth.user.id], auth.user, forceRefresh);
+          const selfProfile = profiles.get(auth.user.id);
+          const baseModels = config.useVertexAi ? VERTEX_EXPRESS_MODELS : FALLBACK_MODELS;
+          const rawModels = Array.from(
+            new Set([effectiveModel, config.defaultModel, ...baseModels])
+          );
+          const availableModels = isAdmin
+            ? rawModels
+            : rawModels.filter((m) => isModelAllowedForNonAdmin(m));
+
+          sendJson(res, 200, {
+            ok: true,
+            role: auth.role,
+            user: {
+              ...auth.user,
+              displayName:
+                selfProfile?.displayName ||
+                [auth.user.firstName, auth.user.lastName].filter(Boolean).join(" ").trim() ||
+                auth.user.username ||
+                "用户",
+              username:
+                selfProfile?.username ||
+                (auth.user.username ? `@${auth.user.username.replace(/^@+/, "")}` : null),
+              avatarUrl: buildSignedAvatarUrl(auth.user.id, selfProfile),
+            },
+            availableModels,
+            selfSettings: {
+              chatId: selfState.chatId,
+              model: effectiveModel,
+              thinkingLevel: selfState.thinkingLevel,
+              searchEnabled: selfState.searchEnabled,
+              stickerEnabled: selfState.stickerEnabled,
+            },
+          });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/chat/settings") {
+          const body = await readJsonBody(req);
+          const chatId =
+            body.chatId === undefined || body.chatId === null || body.chatId === ""
+              ? auth.user.id
+              : typeof body.chatId === "number"
+                ? body.chatId
+                : Number.parseInt(String(body.chatId), 10);
+          if (!Number.isSafeInteger(chatId) || chatId === 0) {
+            sendJson(res, 400, { ok: false, error: "请提供有效的 chatId。" });
+            return;
+          }
+          if (!isAdmin && chatId !== auth.user.id) {
+            sendJson(res, 403, { ok: false, error: "⛔ 普通用户仅可调整自己的模型与设置。" });
+            return;
+          }
+
+          if (typeof body.model === "string") {
+            const cleanModel = body.model.trim();
+            if (!cleanModel || cleanModel.length > 80 || /\s/.test(cleanModel)) {
+              sendJson(res, 400, { ok: false, error: "无效的模型名称。" });
+              return;
+            }
+            if (!isAdmin && !isModelAllowedForNonAdmin(cleanModel)) {
+              sendJson(res, 403, {
+                ok: false,
+                error: "⛔ 当前账号无权切换到 Argon / Neon / Carbon / Pro 等高阶模型。",
+              });
+              return;
+            }
+            store.setModel(chatId, cleanModel);
+          }
+
+          if (typeof body.thinkingLevel === "string") {
+            const rawLevel = body.thinkingLevel.trim().toLowerCase();
+            const validLevels = new Set(["default", "minimal", "low", "medium", "high", "xhigh"]);
+            if (!validLevels.has(rawLevel)) {
+              sendJson(res, 400, { ok: false, error: "无效的思考等级。" });
+              return;
+            }
+            store.setThinkingLevel(chatId, parseThinkingLevel(rawLevel, "default"));
+          }
+
+          if (typeof body.searchEnabled === "boolean") {
+            store.setSearchEnabled(chatId, body.searchEnabled);
+          }
+
+          if (typeof body.stickerEnabled === "boolean") {
+            store.setStickerEnabled(chatId, body.stickerEnabled);
+          }
+
+          const updated = store.get(chatId);
+          sendJson(res, 200, {
+            ok: true,
+            chat: {
+              chatId: updated.chatId,
+              model: resolveModelForRole(updated.model, isAdmin),
+              thinkingLevel: updated.thinkingLevel,
+              searchEnabled: updated.searchEnabled,
+              stickerEnabled: updated.stickerEnabled,
+              activePersonaId: isAdmin ? (updated.activePersonaId ?? null) : null,
+            },
+          });
+          return;
+        }
+
+        // ---------- Tab 2 (只读部分): DNF 30 天金价折线图（管理员 + 白名单普通用户） ----------
+        if (method === "GET" && pathname === "/api/dnf/history") {
+          const daysRaw = Number.parseInt(parsedUrl.searchParams.get("days") ?? "30", 10);
+          const days = Number.isFinite(daysRaw) ? daysRaw : 30;
+          const report = dnfHistory.getReport(days);
+          sendJson(res, 200, { ok: true, ...report });
+          return;
+        }
+
+        // ---------- 以下所有路由均严格限制仅管理员访问 ----------
+        if (!isAdmin) {
+          sendJson(res, 403, { ok: false, error: "⛔ 仅限管理员访问此功能。" });
+          return;
+        }
+
+        // ---------- Tab 1: 人格库、好友后台盲切与会话参数（仅管理员） ----------
         if (method === "GET" && pathname === "/api/personas") {
           const forceRefresh = parsedUrl.searchParams.get("refresh") === "1";
           const items = personas.list();
@@ -621,61 +763,6 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
             globalActivePersonaId,
             chats,
             businessChats,
-          });
-          return;
-        }
-
-        if (method === "POST" && pathname === "/api/chat/settings") {
-          const body = await readJsonBody(req);
-          const chatId =
-            body.chatId === undefined || body.chatId === null || body.chatId === ""
-              ? auth.user.id
-              : typeof body.chatId === "number"
-                ? body.chatId
-                : Number.parseInt(String(body.chatId), 10);
-          if (!Number.isSafeInteger(chatId) || chatId === 0) {
-            sendJson(res, 400, { ok: false, error: "请提供有效的 chatId。" });
-            return;
-          }
-
-          if (typeof body.model === "string") {
-            const cleanModel = body.model.trim();
-            if (!cleanModel || cleanModel.length > 80 || /\s/.test(cleanModel)) {
-              sendJson(res, 400, { ok: false, error: "无效的模型名称。" });
-              return;
-            }
-            store.setModel(chatId, cleanModel);
-          }
-
-          if (typeof body.thinkingLevel === "string") {
-            const rawLevel = body.thinkingLevel.trim().toLowerCase();
-            const validLevels = new Set(["default", "minimal", "low", "medium", "high", "xhigh"]);
-            if (!validLevels.has(rawLevel)) {
-              sendJson(res, 400, { ok: false, error: "无效的思考等级。" });
-              return;
-            }
-            store.setThinkingLevel(chatId, parseThinkingLevel(rawLevel, "default"));
-          }
-
-          if (typeof body.searchEnabled === "boolean") {
-            store.setSearchEnabled(chatId, body.searchEnabled);
-          }
-
-          if (typeof body.stickerEnabled === "boolean") {
-            store.setStickerEnabled(chatId, body.stickerEnabled);
-          }
-
-          const updated = store.get(chatId);
-          sendJson(res, 200, {
-            ok: true,
-            chat: {
-              chatId: updated.chatId,
-              model: updated.model,
-              thinkingLevel: updated.thinkingLevel,
-              searchEnabled: updated.searchEnabled,
-              stickerEnabled: updated.stickerEnabled,
-              activePersonaId: updated.activePersonaId ?? null,
-            },
           });
           return;
         }
@@ -813,15 +900,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
           return;
         }
 
-        // ---------- Tab 2: DNF 30 天金价折线图 ----------
-        if (method === "GET" && pathname === "/api/dnf/history") {
-          const daysRaw = Number.parseInt(parsedUrl.searchParams.get("days") ?? "30", 10);
-          const days = Number.isFinite(daysRaw) ? daysRaw : 30;
-          const report = dnfHistory.getReport(days);
-          sendJson(res, 200, { ok: true, ...report });
-          return;
-        }
-
+        // ---------- Tab 2 (管理员写操作): 手动触发 DNF 全跨区即时采样 ----------
         if (method === "POST" && pathname === "/api/dnf/sample") {
           const report = await dnfHistory.sampleAllRegions(dnfGold, {
             forceRefresh: true,

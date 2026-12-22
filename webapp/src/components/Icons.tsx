@@ -133,3 +133,24 @@ export function LockIcon({ size = 28, className }: IconProps) {
     </svg>
   );
 }
+
+export function SlidersIcon({ size = 21, filled = false, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={filled ? 2.35 : 1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
+      <circle cx="16" cy="7" r="2.2" fill={filled ? "currentColor" : "none"} />
+      <circle cx="10" cy="17" r="2.2" fill={filled ? "currentColor" : "none"} />
+    </svg>
+  );
+}

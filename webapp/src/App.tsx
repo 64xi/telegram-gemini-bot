@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LiquidButton, LiquidNav, LiquidToast } from "./components/LiquidUI";
 import {
   apiRequest,
   applyTelegramTheme,
@@ -13,28 +12,37 @@ import {
   ActivityIcon,
   LockIcon,
   RefreshIcon,
+  SlidersIcon,
   SparklesIcon,
   TrendIcon,
   WalletIcon,
 } from "./components/Icons";
+import { LiquidButton, LiquidNav, LiquidToast, type LiquidNavItem } from "./components/LiquidUI";
 import { BillingTab } from "./tabs/BillingTab";
 import { DnfTab } from "./tabs/DnfTab";
+import { ModelTab } from "./tabs/ModelTab";
 import { MonitorTab } from "./tabs/MonitorTab";
 import { PersonasTab } from "./tabs/PersonasTab";
 import type {
   BillingSummaryPayload,
   DnfHistoryPayload,
+  MePayload,
   NonameTrendsPayload,
   PersonasPayload,
   RemindersPayload,
   VpsMetricsPayload,
 } from "./types";
 
-const TAB_KEYS = ["personas", "dnf", "monitor", "billing"] as const;
-type TabKey = (typeof TAB_KEYS)[number];
+type AdminTabKey = "personas" | "dnf" | "monitor" | "billing";
+type UserTabKey = "model" | "dnf";
+type TabKey = AdminTabKey | UserTabKey;
+
+const ADMIN_TAB_KEYS: AdminTabKey[] = ["personas", "dnf", "monitor", "billing"];
+const USER_TAB_KEYS: UserTabKey[] = ["model", "dnf"];
 
 const TAB_TITLES: Record<TabKey, string> = {
   personas: "人格管理",
+  model: "模型设置",
   dnf: "DNF 金价",
   monitor: "系统监控",
   billing: "账单与提醒",
@@ -44,6 +52,7 @@ export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => detectTheme());
   const [authError, setAuthError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [meData, setMeData] = useState<MePayload | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("personas");
   const [refreshing, setRefreshing] = useState(false);
 
@@ -57,6 +66,9 @@ export function App() {
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const isAdmin = meData?.role === "admin";
+  const tabKeys: TabKey[] = isAdmin ? ADMIN_TAB_KEYS : USER_TAB_KEYS;
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -102,15 +114,18 @@ export function App() {
     };
   }, []);
 
-  const loadPersonas = useCallback(
-    async (forceRefresh = false) => {
-      const data = await apiRequest<PersonasPayload>(
-        forceRefresh ? "/personas?refresh=1" : "/personas"
-      );
-      setPersonasData(data);
-    },
-    []
-  );
+  const loadMe = useCallback(async (forceRefresh = false) => {
+    const data = await apiRequest<MePayload>(forceRefresh ? "/me?refresh=1" : "/me");
+    setMeData(data);
+    return data;
+  }, []);
+
+  const loadPersonas = useCallback(async (forceRefresh = false) => {
+    const data = await apiRequest<PersonasPayload>(
+      forceRefresh ? "/personas?refresh=1" : "/personas"
+    );
+    setPersonasData(data);
+  }, []);
 
   const loadDnf = useCallback(async () => {
     const data = await apiRequest<DnfHistoryPayload>("/dnf/history?days=30");
@@ -135,28 +150,36 @@ export function App() {
     setRemindersData(remRes);
   }, []);
 
-  // 启动鉴权 + 首次加载 Tab 1
+  // 启动鉴权 + 根据角色初始化默认 Tab
   useEffect(() => {
     const initData = getInitData();
     if (!initData) {
-      setAuthError("未检测到 Telegram 客户端环境，仅限管理员在 Telegram 内打开本控制台。");
+      setAuthError("未检测到 Telegram 客户端环境，仅限授权用户在 Telegram 内打开本面板。");
       return;
     }
     void (async () => {
       try {
-        await loadPersonas();
+        const me = await loadMe();
+        if (me.role === "admin") {
+          setActiveTab("personas");
+          await loadPersonas();
+        } else {
+          setActiveTab("model");
+        }
         setReady(true);
       } catch (err) {
         handleRequestError(err);
       }
     })();
-  }, [loadPersonas, handleRequestError]);
+  }, [loadMe, loadPersonas, handleRequestError]);
 
   const loadActiveTab = useCallback(
     async (tab: TabKey, forceRefresh = false) => {
       try {
         if (tab === "personas") {
           await loadPersonas(forceRefresh);
+        } else if (tab === "model") {
+          await loadMe(forceRefresh);
         } else if (tab === "dnf") {
           await loadDnf();
         } else if (tab === "monitor") {
@@ -168,22 +191,22 @@ export function App() {
         handleRequestError(err);
       }
     },
-    [loadPersonas, loadDnf, loadMonitor, loadBilling, nonameDays, handleRequestError]
+    [loadPersonas, loadMe, loadDnf, loadMonitor, loadBilling, nonameDays, handleRequestError]
   );
 
-  // 切换到监控 Tab 时开启 15 秒轮询
+  // 仅管理员在监控 Tab 开启 15 秒轮询
   useEffect(() => {
-    if (!ready || activeTab !== "monitor") return;
+    if (!ready || !isAdmin || activeTab !== "monitor") return;
     const timer = window.setInterval(() => {
       void apiRequest<VpsMetricsPayload>("/vps/metrics")
         .then(setVpsData)
         .catch(() => undefined);
     }, 15_000);
     return () => window.clearInterval(timer);
-  }, [ready, activeTab]);
+  }, [ready, isAdmin, activeTab]);
 
   const handleSelectTab = (index: number) => {
-    const next = TAB_KEYS[index] ?? "personas";
+    const next = tabKeys[index] ?? tabKeys[0];
     triggerHaptic("light");
     setActiveTab(next);
     void loadActiveTab(next, false);
@@ -209,39 +232,53 @@ export function App() {
     }
   };
 
-  const navItems = useMemo(
-    () => [
+  const navItems = useMemo<LiquidNavItem[]>(() => {
+    if (isAdmin) {
+      return [
+        {
+          label: "人格",
+          icon: <SparklesIcon size={21} />,
+          activeIcon: <SparklesIcon size={21} filled />,
+        },
+        {
+          label: "金价",
+          icon: <TrendIcon size={21} />,
+          activeIcon: <TrendIcon size={21} filled />,
+        },
+        {
+          label: "监控",
+          icon: <ActivityIcon size={21} />,
+          activeIcon: <ActivityIcon size={21} filled />,
+        },
+        {
+          label: "账单",
+          icon: <WalletIcon size={21} />,
+          activeIcon: <WalletIcon size={21} filled />,
+        },
+      ];
+    }
+    return [
       {
-        label: "人格",
-        icon: <SparklesIcon size={21} />,
-        activeIcon: <SparklesIcon size={21} filled />,
+        label: "模型",
+        icon: <SlidersIcon size={21} />,
+        activeIcon: <SlidersIcon size={21} filled />,
       },
       {
         label: "金价",
         icon: <TrendIcon size={21} />,
         activeIcon: <TrendIcon size={21} filled />,
       },
-      {
-        label: "监控",
-        icon: <ActivityIcon size={21} />,
-        activeIcon: <ActivityIcon size={21} filled />,
-      },
-      {
-        label: "账单",
-        icon: <WalletIcon size={21} />,
-        activeIcon: <WalletIcon size={21} filled />,
-      },
-    ],
-    []
-  );
+    ];
+  }, [isAdmin]);
 
-  const adminSubtitle = useMemo(() => {
-    const u = personasData?.adminUser;
-    if (!u) return "管理员控制台";
-    const name = u.firstName || u.username || "管理员";
-    const handle = u.username ? ` · @${u.username.replace(/^@+/, "")}` : "";
+  const headerSubtitle = useMemo(() => {
+    const u = meData?.user;
+    if (!u) return isAdmin ? "管理员控制台" : "个人面板";
+    const name = u.displayName || u.firstName || u.username || (isAdmin ? "管理员" : "用户");
+    const cleanHandle = u.username ? `@${u.username.replace(/^@+/, "")}` : "";
+    const handle = cleanHandle && cleanHandle !== name ? ` · ${cleanHandle}` : "";
     return `${name}${handle}`;
-  }, [personasData]);
+  }, [meData, isAdmin]);
 
   if (authError) {
     return (
@@ -250,27 +287,29 @@ export function App() {
           <div className="auth-icon-wrap">
             <LockIcon size={28} />
           </div>
-          <h2>仅限管理员在 Telegram 内打开</h2>
+          <h2>仅限授权用户在 Telegram 内打开</h2>
           <p>{authError}</p>
         </div>
       </div>
     );
   }
 
-  if (!ready || !personasData) {
+  if (!ready || !meData || (isAdmin && !personasData)) {
     return (
       <div className="auth-gate">
-        <div className="loading-pill">正在加载控制台...</div>
+        <div className="loading-pill">正在加载面板...</div>
       </div>
     );
   }
+
+  const activeNavIndex = Math.max(0, tabKeys.indexOf(activeTab));
 
   return (
     <div className="app-shell">
       <header className="top-bar">
         <div className="top-bar-left">
           <span className="top-title">{TAB_TITLES[activeTab]}</span>
-          <span className="top-sub">{adminSubtitle}</span>
+          <span className="top-sub">{headerSubtitle}</span>
         </div>
         <LiquidButton
           size="sm"
@@ -283,10 +322,16 @@ export function App() {
       <div className="scroll-edge" aria-hidden="true" />
 
       <main className="main-content">
-        {activeTab === "personas" && (
-          <PersonasTab
-            data={personasData}
-            onReload={loadPersonas}
+        {isAdmin && activeTab === "personas" && personasData && (
+          <PersonasTab data={personasData} onReload={loadPersonas} onToast={showToast} />
+        )}
+
+        {!isAdmin && activeTab === "model" && (
+          <ModelTab
+            me={meData}
+            onReload={async (force) => {
+              await loadMe(force);
+            }}
             onToast={showToast}
           />
         )}
@@ -296,6 +341,7 @@ export function App() {
             <DnfTab
               data={dnfData}
               theme={theme}
+              canSample={isAdmin}
               onUpdate={setDnfData}
               onToast={showToast}
             />
@@ -303,7 +349,8 @@ export function App() {
             <div className="loading-card">正在加载金价数据...</div>
           ))}
 
-        {activeTab === "monitor" &&
+        {isAdmin &&
+          activeTab === "monitor" &&
           (vpsData && nonameData ? (
             <MonitorTab
               vpsData={vpsData}
@@ -316,7 +363,8 @@ export function App() {
             <div className="loading-card">正在采集监控数据...</div>
           ))}
 
-        {activeTab === "billing" &&
+        {isAdmin &&
+          activeTab === "billing" &&
           (billingData && remindersData ? (
             <BillingTab
               billingData={billingData}
@@ -332,10 +380,10 @@ export function App() {
 
       <div className="bottom-nav-wrap">
         <LiquidNav
-          className="floating-glass-nav"
+          className={isAdmin ? "floating-glass-nav" : "floating-glass-nav compact-nav"}
           aria-label="控制台导航"
           items={navItems}
-          activeIndex={TAB_KEYS.indexOf(activeTab)}
+          activeIndex={activeNavIndex}
           onChange={handleSelectTab}
         />
       </div>

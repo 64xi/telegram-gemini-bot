@@ -1054,9 +1054,11 @@ export function createBot({
             "• /style — 学习并模仿指定用户的说话方式（仅管理员）",
             "• /vps — 查看 VPS CPU/内存/磁盘/延迟探针与自动告警设置（仅管理员）",
             "• /nonamelog — 查看无名杀小程序访问登录日志（支持 <code>/nonamelog 30</code> / <code>users</code>，仅管理员）",
-            "• /panel — 打开管理员专属图形控制台 Mini App（仅管理员）",
           ]
         : []),
+      isAdmin
+        ? "• /panel — 打开管理员图形控制台 Mini App"
+        : "• /panel — 打开模型设置与 DNF 金价面板",
       isAdmin
         ? "• /usage — 查看 Token 消耗与美元估算（<code>/usage all</code> 查看全局账单）"
         : "• /usage — 查看累计 Token 消耗、美元估算与记忆轮数",
@@ -3167,19 +3169,22 @@ export function createBot({
   });
 
   bot.command(["panel", "console"], async (ctx) => {
-    if (!isUserAdmin(config, ctx.from?.id)) {
-      await ctx.reply("⛔ 仅管理员可打开图形控制台。");
-      return;
-    }
+    const isAdmin = isUserAdmin(config, ctx.from?.id);
     if (!config.webappUrl) {
       await ctx.reply(
-        "⚠️ 尚未配置控制台公网地址。\n请在 <code>.env</code> 中设置 <code>WEBAPP_ENABLED=true</code> 与 <code>WEBAPP_URL=https://你的域名</code> 后重启容器。",
+        isAdmin
+          ? "⚠️ 尚未配置控制台公网地址。\n请在 <code>.env</code> 中设置 <code>WEBAPP_ENABLED=true</code> 与 <code>WEBAPP_URL=https://你的域名</code> 后重启容器。"
+          : "⚠️ 图形面板暂未启用。",
         { parse_mode: "HTML" }
       );
       return;
     }
-    const kb = new InlineKeyboard().webApp("🎛️ 打开管理员图形控制台", config.webappUrl);
-    await ctx.reply("🎛️ 点击下方按钮滑出管理员专属控制台：", {
+    const btnText = isAdmin ? "🎛️ 打开管理员图形控制台" : "⚙️ 打开模型与金价面板";
+    const promptText = isAdmin
+      ? "🎛️ 点击下方按钮滑出管理员控制台："
+      : "⚙️ 点击下方按钮打开模型设置与 DNF 金价面板：";
+    const kb = new InlineKeyboard().webApp(btnText, config.webappUrl);
+    await ctx.reply(promptText, {
       reply_markup: kb,
     });
   });
@@ -5154,6 +5159,7 @@ export const USER_BOT_COMMANDS: Array<{ command: string; description: string }> 
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },
   { command: "sticker", description: "开关表情包与动态表情功能" },
+  { command: "panel", description: "打开模型设置与 DNF 金价面板" },
   { command: "usage", description: "查看累计 Token 用量与美元估算" },
   { command: "id", description: "查看我的 Telegram User ID" },
 ];
@@ -5223,7 +5229,11 @@ export async function syncBotCommands(bot: Bot, config: AppConfig): Promise<void
       await bot.api
         .setChatMenuButton({
           chat_id: userId,
-          menu_button: { type: "commands" },
+          menu_button: {
+            type: "web_app",
+            text: "面板",
+            web_app: { url: config.webappUrl },
+          },
         })
         .catch(() => undefined);
     }

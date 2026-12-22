@@ -1,8 +1,28 @@
+export type WebappRole = "admin" | "user";
+
 export interface TelegramUser {
   id: number;
   firstName?: string;
   lastName?: string;
   username?: string;
+  displayName?: string;
+  avatarUrl?: string | null;
+}
+
+export interface SelfSettings {
+  chatId: number;
+  model: string;
+  thinkingLevel: string;
+  searchEnabled: boolean;
+  stickerEnabled: boolean;
+}
+
+export interface MePayload {
+  ok: true;
+  role: WebappRole;
+  user: TelegramUser;
+  availableModels: string[];
+  selfSettings: SelfSettings;
 }
 
 export interface PersonaItem {
