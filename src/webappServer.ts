@@ -115,6 +115,19 @@ export function verifyTelegramInitData(
   };
 }
 
+export interface TelegramChatProfile {
+  id: number;
+  displayName?: string;
+  username?: string;
+  type?: string;
+  avatarFileId?: string;
+}
+
+export interface TelegramAvatarBinary {
+  data: Buffer;
+  contentType: string;
+}
+
 export interface WebappServerDependencies {
   config: AppConfig;
   store: ChatStore;
@@ -123,6 +136,8 @@ export interface WebappServerDependencies {
   vps: VpsMonitor;
   dnfGold: DnfGoldService;
   dnfHistory: DnfHistoryStore;
+  lookupTelegramChat?: (chatId: number) => Promise<TelegramChatProfile | null>;
+  fetchTelegramAvatar?: (fileId: string) => Promise<TelegramAvatarBinary | null>;
   publicDir?: string;
 }
 
@@ -239,9 +254,196 @@ function serveStaticFile(
 }
 
 export function createWebappServer(deps: WebappServerDependencies): Server {
-  const { config, store, personas, reminders, vps, dnfGold, dnfHistory } = deps;
+  const {
+    config,
+    store,
+    personas,
+    reminders,
+    vps,
+    dnfGold,
+    dnfHistory,
+    lookupTelegramChat,
+    fetchTelegramAvatar,
+  } = deps;
   const publicDir = path.resolve(deps.publicDir ?? resolveDefaultPublicDir());
   const assetVersion = String(Date.now());
+
+  // 实时拉取 Telegram 昵称 / @用户名 / 头像的轻量 TTL 缓存（命中 10 分钟，失败 2 分钟，支持 ?refresh=1 强刷）
+  const PROFILE_HIT_TTL_MS = 10 * 60 * 1000;
+  const PROFILE_MISS_TTL_MS = 2 * 60 * 1000;
+  const AVATAR_BIN_TTL_MS = 30 * 60 * 1000;
+  const AVATAR_URL_TTL_SEC = 2 * 60 * 60;
+  const MAX_AVATAR_CACHE_ENTRIES = 120;
+  const avatarSignKey = crypto
+    .createHmac("sha256", "WebAppAvatar")
+    .update(config.telegramBotToken)
+    .digest();
+
+  const profileCache = new Map<number, { profile: TelegramChatProfile | null; expiresAt: number }>();
+  const profileInFlight = new Map<number, Promise<TelegramChatProfile | null>>();
+  const avatarBinCache = new Map<
+    string,
+    { binary: TelegramAvatarBinary | null; expiresAt: number }
+  >();
+
+  const computeAvatarSig = (chatId: number, expSec: number): string =>
+    crypto
+      .createHmac("sha256", avatarSignKey)
+      .update(`${chatId}:${expSec}`)
+      .digest("hex")
+      .slice(0, 32);
+
+  const buildSignedAvatarUrl = (
+    chatId: number,
+    profile: TelegramChatProfile | undefined
+  ): string | null => {
+    if (!fetchTelegramAvatar || !profile?.avatarFileId) return null;
+    const expSec = Math.floor(Date.now() / 1000) + AVATAR_URL_TTL_SEC;
+    const sig = computeAvatarSig(chatId, expSec);
+    return `./api/avatar/${chatId}?exp=${expSec}&sig=${sig}`;
+  };
+
+  const verifyAvatarSignature = (
+    chatId: number,
+    expRaw: string | null,
+    sigRaw: string | null
+  ): boolean => {
+    if (!expRaw || !sigRaw || !/^[0-9a-f]{32}$/i.test(sigRaw)) return false;
+    const expSec = Number.parseInt(expRaw, 10);
+    if (!Number.isSafeInteger(expSec) || expSec < Math.floor(Date.now() / 1000)) return false;
+    const expected = Buffer.from(computeAvatarSig(chatId, expSec), "hex");
+    const provided = Buffer.from(sigRaw.toLowerCase(), "hex");
+    return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+  };
+
+  const loadAvatarBinary = async (fileId: string): Promise<TelegramAvatarBinary | null> => {
+    if (!fetchTelegramAvatar) return null;
+    const now = Date.now();
+    const cached = avatarBinCache.get(fileId);
+    if (cached && cached.expiresAt > now) {
+      return cached.binary;
+    }
+    const binary = await fetchTelegramAvatar(fileId).catch(() => null);
+    if (avatarBinCache.size >= MAX_AVATAR_CACHE_ENTRIES) {
+      const oldestKey = avatarBinCache.keys().next().value;
+      if (oldestKey !== undefined) avatarBinCache.delete(oldestKey);
+    }
+    avatarBinCache.set(fileId, {
+      binary,
+      expiresAt: Date.now() + (binary ? AVATAR_BIN_TTL_MS : PROFILE_MISS_TTL_MS),
+    });
+    return binary;
+  };
+
+  const resolveChatProfile = async (
+    chatId: number,
+    forceRefresh = false
+  ): Promise<TelegramChatProfile | null> => {
+    if (!lookupTelegramChat || !Number.isSafeInteger(chatId) || chatId === 0) {
+      return null;
+    }
+    const now = Date.now();
+    if (!forceRefresh) {
+      const cached = profileCache.get(chatId);
+      if (cached && cached.expiresAt > now) {
+        return cached.profile;
+      }
+    }
+    const existing = profileInFlight.get(chatId);
+    if (existing) {
+      return existing;
+    }
+    const promise = (async () => {
+      try {
+        const raw = await lookupTelegramChat(chatId);
+        const normalized: TelegramChatProfile | null = raw
+          ? {
+              id: chatId,
+              displayName: raw.displayName?.trim() || undefined,
+              username: raw.username?.trim()
+                ? `@${raw.username.trim().replace(/^@+/, "")}`
+                : undefined,
+              type: raw.type,
+              avatarFileId: raw.avatarFileId?.trim() || undefined,
+            }
+          : null;
+        profileCache.set(chatId, {
+          profile: normalized,
+          expiresAt: Date.now() + (normalized ? PROFILE_HIT_TTL_MS : PROFILE_MISS_TTL_MS),
+        });
+        return normalized;
+      } catch {
+        profileCache.set(chatId, {
+          profile: null,
+          expiresAt: Date.now() + PROFILE_MISS_TTL_MS,
+        });
+        return null;
+      } finally {
+        profileInFlight.delete(chatId);
+      }
+    })();
+    profileInFlight.set(chatId, promise);
+    return promise;
+  };
+
+  const resolveProfilesBatch = async (
+    chatIds: number[],
+    authUser: VerifiedTelegramUser,
+    forceRefresh = false
+  ): Promise<Map<number, TelegramChatProfile>> => {
+    const uniqueIds = Array.from(new Set(chatIds.filter((id) => Number.isSafeInteger(id) && id !== 0)));
+    const result = new Map<number, TelegramChatProfile>();
+    const resolvedList = await Promise.all(
+      uniqueIds.map(async (id) => ({ id, profile: await resolveChatProfile(id, forceRefresh) }))
+    );
+    for (const { id, profile } of resolvedList) {
+      if (profile && (profile.displayName || profile.username || profile.avatarFileId)) {
+        result.set(id, profile);
+      }
+    }
+    // 管理员自身若未从 getChat 拿到，直接用 Telegram WebApp initData 补全
+    if (!result.has(authUser.id)) {
+      const adminDisplay = [authUser.firstName, authUser.lastName].filter(Boolean).join(" ").trim();
+      const adminUsername = authUser.username
+        ? `@${authUser.username.replace(/^@+/, "")}`
+        : undefined;
+      if (adminDisplay || adminUsername) {
+        result.set(authUser.id, {
+          id: authUser.id,
+          displayName: adminDisplay || undefined,
+          username: adminUsername,
+          type: "private",
+        });
+      }
+    }
+    return result;
+  };
+
+  const buildRuleLabelMap = (): Map<number, string> => {
+    const map = new Map<number, string>();
+    for (const r of personas.listRules()) {
+      if (r.label?.trim()) {
+        map.set(r.userId, r.label.trim());
+      }
+    }
+    return map;
+  };
+
+  const formatChatDisplay = (
+    chatId: number,
+    profiles: Map<number, TelegramChatProfile>,
+    ruleLabels: Map<number, string>
+  ): { label: string; username: string | null } => {
+    const p = profiles.get(chatId);
+    const username = p?.username ?? null;
+    const ruleLabel = ruleLabels.get(chatId);
+    const label =
+      p?.displayName ||
+      username ||
+      ruleLabel ||
+      (chatId < 0 ? `群聊 ${chatId}` : `私聊 ${chatId}`);
+    return { label, username };
+  };
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -256,6 +458,39 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
           uptimeSec: Math.floor(process.uptime()),
           timestamp: Date.now(),
         });
+        return;
+      }
+
+      // 签名头像代理接口（由已鉴权的 /api/* 接口下发限时 HMAC 签名，防止泄露 Bot Token 且拒绝未签名枚举）
+      const avatarMatch = pathname.match(/^\/api\/avatar\/(-?\d+)$/);
+      if (method === "GET" && avatarMatch) {
+        const targetChatId = Number.parseInt(avatarMatch[1], 10);
+        const expRaw = parsedUrl.searchParams.get("exp");
+        const sigRaw = parsedUrl.searchParams.get("sig");
+        if (!Number.isSafeInteger(targetChatId) || !verifyAvatarSignature(targetChatId, expRaw, sigRaw)) {
+          sendJson(res, 403, { ok: false, error: "头像签名无效或已过期。" });
+          return;
+        }
+        const profile = await resolveChatProfile(targetChatId);
+        if (!profile?.avatarFileId) {
+          res.writeHead(404, { "Cache-Control": "no-store" });
+          res.end();
+          return;
+        }
+        const binary = await loadAvatarBinary(profile.avatarFileId);
+        if (!binary) {
+          res.writeHead(404, { "Cache-Control": "no-store" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": binary.contentType,
+          "Content-Length": String(binary.data.length),
+          "Cache-Control": "private, max-age=1800",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+        });
+        res.end(binary.data);
         return;
       }
 
@@ -275,35 +510,96 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
 
         // ---------- Tab 1: 人格库、好友后台盲切与会话参数（模型/思考深度/开关） ----------
         if (method === "GET" && pathname === "/api/personas") {
+          const forceRefresh = parsedUrl.searchParams.get("refresh") === "1";
           const items = personas.list();
-          const rules = personas.listRules();
+          const rawRules = personas.listRules();
           const globalActivePersonaId = store.getGlobalPersonaId();
           const rawChats = store.listAllChatStates();
           if (!rawChats.some((c) => c.chatId === auth.user.id)) {
             rawChats.push(store.get(auth.user.id));
           }
+          const rawBiz = store.listAllBusinessStates();
+          const profiles = await resolveProfilesBatch(
+            [
+              ...rawChats.map((c) => c.chatId),
+              ...rawBiz.map((b) => b.peerChatId),
+              ...rawRules.map((r) => r.userId),
+            ],
+            auth.user,
+            forceRefresh
+          );
+          const ruleLabels = buildRuleLabelMap();
+
           const chats = rawChats
             .sort((a, b) => b.updatedAt - a.updatedAt)
-            .map((c) => ({
-              chatId: c.chatId,
-              model: c.model,
-              thinkingLevel: c.thinkingLevel,
-              searchEnabled: c.searchEnabled,
-              stickerEnabled: c.stickerEnabled,
-              activePersonaId: c.activePersonaId ?? null,
-              hasCustomPrompt: Boolean(c.systemPrompt),
-              messageCount: c.history.length,
-              updatedAt: c.updatedAt,
-            }));
-          const businessChats = store.listAllBusinessStates().map((b) => ({
-            key: b.key,
-            ownerUserId: b.ownerUserId,
-            peerChatId: b.peerChatId,
-            peerLabel: b.peerLabel ?? `好友 ${b.peerChatId}`,
-            activePersonaId: b.activePersonaId ?? null,
-            recentCount: b.recentMessages.length,
-            updatedAt: b.updatedAt,
-          }));
+            .map((c) => {
+              const resolved = formatChatDisplay(c.chatId, profiles, ruleLabels);
+              return {
+                chatId: c.chatId,
+                chatLabel: resolved.label,
+                chatUsername: resolved.username,
+                avatarUrl: buildSignedAvatarUrl(c.chatId, profiles.get(c.chatId)),
+                model: c.model,
+                thinkingLevel: c.thinkingLevel,
+                searchEnabled: c.searchEnabled,
+                stickerEnabled: c.stickerEnabled,
+                activePersonaId: c.activePersonaId ?? null,
+                hasCustomPrompt: Boolean(c.systemPrompt),
+                messageCount: c.history.length,
+                updatedAt: c.updatedAt,
+              };
+            });
+
+          const businessChats = rawBiz.map((b) => {
+            const live = profiles.get(b.peerChatId);
+            const fallbackMsgName = [...b.recentMessages]
+              .reverse()
+              .find((m) => !m.isBot && m.senderId === b.peerChatId && m.senderName?.trim())
+              ?.senderName?.trim();
+            const cleanStoredLabel =
+              b.peerLabel && !/^好友\s+\d+$/.test(b.peerLabel.trim()) ? b.peerLabel.trim() : undefined;
+            const resolvedLabel =
+              live?.displayName ||
+              cleanStoredLabel ||
+              fallbackMsgName ||
+              ruleLabels.get(b.peerChatId) ||
+              live?.username ||
+              b.peerUsername ||
+              `好友 ${b.peerChatId}`;
+            const resolvedUsername = live?.username ?? b.peerUsername ?? null;
+
+            if (live?.displayName || live?.username) {
+              store.touchBusinessPeerLabel(
+                b.ownerUserId,
+                b.peerChatId,
+                live.displayName,
+                live.username
+              );
+            }
+
+            return {
+              key: b.key,
+              ownerUserId: b.ownerUserId,
+              peerChatId: b.peerChatId,
+              peerLabel: resolvedLabel,
+              peerUsername: resolvedUsername,
+              avatarUrl: buildSignedAvatarUrl(b.peerChatId, live),
+              activePersonaId: b.activePersonaId ?? null,
+              recentCount: b.recentMessages.length,
+              updatedAt: b.updatedAt,
+            };
+          });
+
+          const rules = rawRules.map((r) => {
+            const live = profiles.get(r.userId);
+            return {
+              ...r,
+              resolvedName: live?.displayName ?? null,
+              resolvedUsername: live?.username ?? null,
+              avatarUrl: buildSignedAvatarUrl(r.userId, live),
+            };
+          });
+
           const baseModels = config.useVertexAi ? VERTEX_EXPRESS_MODELS : FALLBACK_MODELS;
           const availableModels = Array.from(
             new Set([config.defaultModel, ...baseModels, ...chats.map((c) => c.model)])
@@ -561,6 +857,11 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
         // ---------- Tab 4: 分模型 Token 账单 & 提醒日历 ----------
         if (method === "GET" && pathname === "/api/billing/summary") {
           const allChats = store.listAllChatStates();
+          const profiles = await resolveProfilesBatch(
+            allChats.map((c) => c.chatId),
+            auth.user
+          );
+          const ruleLabels = buildRuleLabelMap();
           const modelAgg = new Map<
             string,
             {
@@ -623,8 +924,12 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
                 modelAgg.set(chat.model, cur);
               }
 
+              const resolved = formatChatDisplay(chat.chatId, profiles, ruleLabels);
               return {
                 chatId: chat.chatId,
+                chatLabel: resolved.label,
+                chatUsername: resolved.username,
+                avatarUrl: buildSignedAvatarUrl(chat.chatId, profiles.get(chat.chatId)),
                 model: chat.model,
                 inputTokens: chat.usage.totalInputTokens,
                 outputTokens: chat.usage.totalOutputTokens,
@@ -657,11 +962,22 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
         }
 
         if (method === "GET" && pathname === "/api/reminders") {
-          const items = reminders.listAll().map((item) => ({
-            ...item,
-            repeatBadge: formatRepeatBadge(item),
-            nextRunText: formatZonedDateTime(item.nextRunAt, config.timeZone),
-          }));
+          const rawItems = reminders.listAll();
+          const profiles = await resolveProfilesBatch(
+            rawItems.map((it) => it.chatId),
+            auth.user
+          );
+          const ruleLabels = buildRuleLabelMap();
+          const items = rawItems.map((item) => {
+            const resolved = formatChatDisplay(item.chatId, profiles, ruleLabels);
+            return {
+              ...item,
+              chatLabel: resolved.label,
+              chatUsername: resolved.username,
+              repeatBadge: formatRepeatBadge(item),
+              nextRunText: formatZonedDateTime(item.nextRunAt, config.timeZone),
+            };
+          });
           sendJson(res, 200, {
             ok: true,
             timeZone: config.timeZone,

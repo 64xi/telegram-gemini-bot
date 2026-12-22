@@ -589,6 +589,10 @@ export class ChatStore {
           typeof parsed.peerLabel === "string" && parsed.peerLabel.trim()
             ? parsed.peerLabel.trim().slice(0, 60)
             : undefined,
+        peerUsername:
+          typeof parsed.peerUsername === "string" && parsed.peerUsername.trim()
+            ? parsed.peerUsername.trim().slice(0, 64)
+            : undefined,
         summary:
           typeof parsed.summary === "string"
             ? parsed.summary.trim().slice(0, MAX_BUSINESS_SUMMARY_CHARS)
@@ -623,11 +627,18 @@ export class ChatStore {
     ownerUserId: number,
     peerChatId: number,
     entry: BusinessLogEntry,
-    peerLabel?: string
+    peerLabel?: string,
+    peerUsername?: string
   ): BusinessChatState {
     const state = this.getBusinessState(ownerUserId, peerChatId);
     if (peerLabel?.trim()) {
       state.peerLabel = peerLabel.trim().slice(0, 60);
+    }
+    if (peerUsername?.trim()) {
+      const normalized = peerUsername.trim().replace(/^@+/, "");
+      if (normalized) {
+        state.peerUsername = `@${normalized.slice(0, 60)}`;
+      }
     }
     const cleanedText = entry.text.trim().slice(0, MAX_BUSINESS_ENTRY_CHARS);
     if (!cleanedText) return state;
@@ -700,12 +711,27 @@ export class ChatStore {
     return state;
   }
 
-  touchBusinessPeerLabel(ownerUserId: number, peerChatId: number, peerLabel: string): void {
-    const clean = peerLabel.trim().slice(0, 60);
-    if (!clean) return;
+  touchBusinessPeerLabel(
+    ownerUserId: number,
+    peerChatId: number,
+    peerLabel?: string,
+    peerUsername?: string
+  ): void {
+    const cleanLabel = peerLabel?.trim().slice(0, 60) || "";
+    const rawUser = peerUsername?.trim().replace(/^@+/, "") || "";
+    const cleanUsername = rawUser ? `@${rawUser.slice(0, 60)}` : "";
+    if (!cleanLabel && !cleanUsername) return;
     const state = this.getBusinessState(ownerUserId, peerChatId);
-    if (state.peerLabel === clean) return;
-    state.peerLabel = clean;
+    let changed = false;
+    if (cleanLabel && state.peerLabel !== cleanLabel) {
+      state.peerLabel = cleanLabel;
+      changed = true;
+    }
+    if (cleanUsername && state.peerUsername !== cleanUsername) {
+      state.peerUsername = cleanUsername;
+      changed = true;
+    }
+    if (!changed) return;
     this.saveBusinessState(state);
   }
 

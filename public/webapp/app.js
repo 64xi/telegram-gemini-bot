@@ -163,8 +163,18 @@
   }
 
   function firstChar(str) {
-    const clean = (str || "?").trim();
+    const clean = (str || "?").trim().replace(/^@+/, "");
     return Array.from(clean)[0] || "?";
+  }
+
+  function renderUserAvatarHtml(name, avatarUrl, sizeClass = "") {
+    const cls = sizeClass ? `user-avatar ${sizeClass}` : "user-avatar";
+    const bg = avatarColor(name || "?");
+    const ch = escapeHtml(firstChar(name || "?").toUpperCase());
+    const imgHtml = avatarUrl
+      ? `<img src="${escapeHtml(avatarUrl)}" alt="" loading="lazy" onerror="this.remove()" />`
+      : "";
+    return `<span class="${cls}" style="background:${bg}">${ch}${imgHtml}</span>`;
   }
 
   async function apiRequest(path, options = {}) {
@@ -222,12 +232,15 @@
 
     if (t.scope === "chat") {
       targetChatId = Number(t.targetId);
-      scopeLabel = targetChatId < 0 ? `群聊 ${targetChatId}` : `私聊 ${targetChatId}`;
+      const chatObj = d.chats.find((c) => Number(c.chatId) === targetChatId);
+      scopeLabel =
+        (chatObj && (chatObj.chatLabel || chatObj.chatUsername)) ||
+        (targetChatId < 0 ? "群聊会话" : "私聊会话");
     } else if (t.scope === "business") {
       const biz = d.businessChats.find((x) => x.key === t.targetId);
       if (biz && biz.ownerUserId) {
         targetChatId = biz.ownerUserId;
-        scopeLabel = `主人会话 · ${biz.peerLabel}`;
+        scopeLabel = `主人会话 · ${biz.peerLabel || biz.peerUsername || "好友"}`;
       }
     }
 
@@ -339,8 +352,9 @@
     if (!d) return;
 
     if (d.adminUser) {
-      const name = d.adminUser.firstName || d.adminUser.username || `ID ${d.adminUser.id}`;
-      $("header-admin").textContent = `管理员：${name}`;
+      const name = d.adminUser.firstName || d.adminUser.username || "管理员";
+      const handle = d.adminUser.username ? ` · @${d.adminUser.username.replace(/^@+/, "")}` : "";
+      $("header-admin").textContent = `${name}${handle}`;
     }
 
     const targets = [
@@ -349,19 +363,37 @@
         targetId: "global",
         title: "全局默认",
         sub: `当前：${personaNameById(d.globalActivePersonaId)}`,
+        avatarHtml:
+          '<span class="user-avatar global-avatar" aria-hidden="true"><svg class="i i--sm"><use href="#i-personas" /></svg></span>',
       },
-      ...d.businessChats.map((b) => ({
-        scope: "business",
-        targetId: b.key,
-        title: `${b.peerLabel}`,
-        sub: `好友 · ${personaNameById(b.activePersonaId)}`,
-      })),
-      ...d.chats.slice(0, 12).map((c) => ({
-        scope: "chat",
-        targetId: String(c.chatId),
-        title: c.chatId < 0 ? `群聊 ${c.chatId}` : `私聊 ${c.chatId}`,
-        sub: `当前：${personaNameById(c.activePersonaId)}`,
-      })),
+      ...d.businessChats.map((b) => {
+        const display = b.peerLabel || b.peerUsername || `好友 ${b.peerChatId}`;
+        const subPrefix =
+          b.peerUsername && b.peerUsername !== display ? b.peerUsername : "好友";
+        return {
+          scope: "business",
+          targetId: b.key,
+          title: display,
+          sub: `${subPrefix} · ${personaNameById(b.activePersonaId)}`,
+          avatarHtml: renderUserAvatarHtml(display, b.avatarUrl),
+        };
+      }),
+      ...d.chats.slice(0, 12).map((c) => {
+        const display = c.chatLabel || c.chatUsername || (c.chatId < 0 ? "群聊" : "私聊");
+        const subPrefix =
+          c.chatUsername && c.chatUsername !== display
+            ? c.chatUsername
+            : c.chatId < 0
+              ? "群聊"
+              : "私聊";
+        return {
+          scope: "chat",
+          targetId: String(c.chatId),
+          title: display,
+          sub: `${subPrefix} · ${personaNameById(c.activePersonaId)}`,
+          avatarHtml: renderUserAvatarHtml(display, c.avatarUrl),
+        };
+      }),
     ];
 
     // 确保当前选中的目标仍然存在
@@ -379,8 +411,11 @@
         const active =
           t.scope === state.selectedTarget.scope && t.targetId === state.selectedTarget.targetId;
         return `<button class="target-chip ${active ? "active" : ""}" data-scope="${escapeHtml(t.scope)}" data-id="${escapeHtml(t.targetId)}" data-title="${escapeHtml(t.title)}">
-          <div class="target-chip-title">${escapeHtml(t.title)}</div>
-          <div class="target-chip-sub">${escapeHtml(t.sub)}</div>
+          ${t.avatarHtml}
+          <div class="target-chip-text">
+            <div class="target-chip-title">${escapeHtml(t.title)}</div>
+            <div class="target-chip-sub">${escapeHtml(t.sub)}</div>
+          </div>
         </button>`;
       })
       .join("");
@@ -459,16 +494,24 @@
       rulesEl.innerHTML = '<div class="muted-text">暂未配置按人态度规则</div>';
     } else {
       rulesEl.innerHTML = d.rules
-        .map(
-          (r) => `
+        .map((r) => {
+          const display = r.label || r.resolvedName || r.resolvedUsername || "用户";
+          const secondary =
+            r.resolvedUsername && r.resolvedUsername !== display
+              ? r.resolvedUsername
+              : r.resolvedName && r.resolvedName !== display
+                ? r.resolvedName
+                : "";
+          return `
           <div class="list-row">
+            ${renderUserAvatarHtml(display, r.avatarUrl, "sm")}
             <div class="list-row-main">
-              <div class="list-row-title">${escapeHtml(r.label || "用户")} <span class="muted-text">(${r.userId})</span></div>
+              <div class="list-row-title">${escapeHtml(display)}${secondary ? ` <span class="muted-text">${escapeHtml(secondary)}</span>` : ""}</div>
               <div class="list-row-sub">${escapeHtml(r.rule)}</div>
             </div>
             <button class="mini-btn destructive btn-del-rule" data-uid="${r.userId}">删除</button>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
 
       rulesEl.querySelectorAll(".btn-del-rule").forEach((btn) => {
@@ -518,8 +561,8 @@
     $("persona-modal").classList.add("hidden");
   }
 
-  async function loadPersonas() {
-    state.personasData = await apiRequest("/personas");
+  async function loadPersonas(forceRefresh = false) {
+    state.personasData = await apiRequest(forceRefresh ? "/personas?refresh=1" : "/personas");
     renderPersonasTab();
   }
 
@@ -960,16 +1003,20 @@
         ? '<div class="muted-text">暂无会话用量</div>'
         : chats
             .slice(0, 20)
-            .map(
-              (c) => `
+            .map((c) => {
+              const title = c.chatLabel || c.chatUsername || (c.chatId < 0 ? "群聊" : "私聊");
+              const handle =
+                c.chatUsername && c.chatUsername !== title ? ` ${c.chatUsername}` : "";
+              return `
           <div class="list-row">
+            ${renderUserAvatarHtml(title, c.avatarUrl, "sm")}
             <div class="list-row-main">
-              <div class="list-row-title">${c.chatId < 0 ? `群聊 ${c.chatId}` : `用户 ${c.chatId}`}</div>
+              <div class="list-row-title">${escapeHtml(title)}${handle ? `<span class="muted-text">${escapeHtml(handle)}</span>` : ""}</div>
               <div class="list-row-sub">${escapeHtml(c.model)} · ${formatCompactNum(c.totalTokens)} Token · ${c.requestCount} 次</div>
             </div>
             <strong>${formatUsd(c.estimatedUsd)}</strong>
-          </div>`
-            )
+          </div>`;
+            })
             .join("");
   }
 
@@ -1061,16 +1108,18 @@
       listEl.innerHTML = '<div class="muted-text">当前无匹配提醒</div>';
     } else {
       listEl.innerHTML = visibleItems
-        .map(
-          (it) => `
+        .map((it) => {
+          const targetName = it.chatLabel || it.chatUsername || "";
+          const targetSuffix = targetName ? ` · ${targetName}` : "";
+          return `
         <div class="list-row">
           <div class="list-row-main">
-            <div class="list-row-title">${it.kind === "ai" ? "🤖 " : "🔔 "}${escapeHtml(it.text)}</div>
-            <div class="list-row-sub">${escapeHtml(it.repeatBadge)} · 下次 ${escapeHtml(it.nextRunText)} · 会话 ${it.chatId}</div>
+            <div class="list-row-title">${escapeHtml(it.text)}</div>
+            <div class="list-row-sub">${escapeHtml(it.repeatBadge)} · 下次 ${escapeHtml(it.nextRunText)}${escapeHtml(targetSuffix)}</div>
           </div>
           <button class="mini-btn destructive btn-del-reminder" data-id="${it.id}">删除</button>
-        </div>`
-        )
+        </div>`;
+        })
         .join("");
 
       listEl.querySelectorAll(".btn-del-reminder").forEach((btn) => {
@@ -1102,7 +1151,7 @@
   }
 
   // ===================== Navigation & Events =====================
-  async function activateTab(tabName) {
+  async function activateTab(tabName, options = {}) {
     state.activeTab = tabName;
     $("header-title").textContent = TAB_TITLES[tabName] || "管理员控制台";
 
@@ -1118,7 +1167,7 @@
     stopVpsPolling();
     try {
       if (tabName === "personas") {
-        await loadPersonas();
+        await loadPersonas(Boolean(options.forceRefresh));
       } else if (tabName === "dnf") {
         await loadDnfHistory();
       } else if (tabName === "monitor") {
@@ -1146,7 +1195,7 @@
       btn.classList.remove("spinning");
       void btn.offsetWidth;
       btn.classList.add("spinning");
-      void activateTab(state.activeTab);
+      void activateTab(state.activeTab, { forceRefresh: true });
     });
 
     // Chat model / toggles

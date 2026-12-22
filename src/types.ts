@@ -113,6 +113,7 @@ export interface BusinessChatState {
   ownerUserId: number;
   peerChatId: number;
   peerLabel?: string;
+  peerUsername?: string;
   summary: string;
   recentMessages: BusinessLogEntry[];
   pendingOverflow: BusinessLogEntry[];

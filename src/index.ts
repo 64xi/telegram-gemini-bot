@@ -111,6 +111,63 @@ async function main(): Promise<void> {
       vps,
       dnfGold,
       dnfHistory,
+      lookupTelegramChat: async (chatId) => {
+        try {
+          const chat = await bot.api.getChat(chatId);
+          const title = "title" in chat && typeof chat.title === "string" ? chat.title.trim() : "";
+          const fullName = [
+            "first_name" in chat && typeof chat.first_name === "string" ? chat.first_name.trim() : "",
+            "last_name" in chat && typeof chat.last_name === "string" ? chat.last_name.trim() : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          const username =
+            "username" in chat && typeof chat.username === "string" && chat.username.trim()
+              ? `@${chat.username.trim().replace(/^@+/, "")}`
+              : undefined;
+          let avatarFileId =
+            "photo" in chat && chat.photo && typeof chat.photo.small_file_id === "string"
+              ? chat.photo.small_file_id
+              : undefined;
+          if (!avatarFileId && chatId > 0) {
+            try {
+              const photos = await bot.api.getUserProfilePhotos(chatId, { limit: 1 });
+              const firstSizes = photos.photos?.[0];
+              const chosen = firstSizes?.[1] ?? firstSizes?.[0];
+              if (chosen?.file_id) {
+                avatarFileId = chosen.file_id;
+              }
+            } catch {
+              // ignore privacy-restricted user profile photos
+            }
+          }
+          return {
+            id: chatId,
+            displayName: title || fullName || undefined,
+            username,
+            type: chat.type,
+            avatarFileId,
+          };
+        } catch {
+          return null;
+        }
+      },
+      fetchTelegramAvatar: async (fileId) => {
+        try {
+          const file = await bot.api.getFile(fileId);
+          if (!file.file_path) return null;
+          const url = `https://api.telegram.org/file/bot${config.telegramBotToken}/${file.file_path}`;
+          const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+          if (!res.ok) return null;
+          const arrayBuf = await res.arrayBuffer();
+          const data = Buffer.from(arrayBuf);
+          if (data.length === 0 || data.length > 2 * 1024 * 1024) return null;
+          const contentType = res.headers.get("content-type") || "image/jpeg";
+          return { data, contentType };
+        } catch {
+          return null;
+        }
+      },
     });
     webappServer.listen(port, "0.0.0.0", () => {
       console.log(

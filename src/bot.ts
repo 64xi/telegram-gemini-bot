@@ -4455,9 +4455,10 @@ export function createBot({
       isReplyToBot || matchesBusinessTrigger(rawText, ctx.me.username, config.businessTriggers);
 
     const logText = describeBusinessMessageForLog(msg);
+    const peerUsername = msg.chat.username ? `@${msg.chat.username}` : undefined;
     const peerLabel =
       [msg.chat.first_name, msg.chat.last_name].filter(Boolean).join(" ").trim() ||
-      (msg.chat.username ? `@${msg.chat.username}` : undefined);
+      peerUsername;
 
     // 平时正常私聊：静默记录原文缓冲（及已关注用户的说话样本），不调 Gemini，零费用
     if (!isTriggered) {
@@ -4472,10 +4473,11 @@ export function createBot({
             text: logText,
             timestamp: Date.now(),
           },
-          peerLabel
+          peerLabel,
+          peerUsername
         );
-      } else if (peerLabel) {
-        store.touchBusinessPeerLabel(ownerUserId, peerChatId, peerLabel);
+      } else if (peerLabel || peerUsername) {
+        store.touchBusinessPeerLabel(ownerUserId, peerChatId, peerLabel, peerUsername);
       }
       if (rawText) {
         maybeRecordWatchedSample(msg.from, rawText, ownerUserId);
@@ -4858,10 +4860,11 @@ export function createBot({
                 text: logText,
                 timestamp: Date.now(),
               },
-              peerLabel
+              peerLabel,
+              peerUsername
             );
-          } else if (peerLabel) {
-            store.touchBusinessPeerLabel(ownerUserId, peerChatId, peerLabel);
+          } else if (peerLabel || peerUsername) {
+            store.touchBusinessPeerLabel(ownerUserId, peerChatId, peerLabel, peerUsername);
           }
           if (cleanedQuestion) {
             maybeRecordWatchedSample(msg.from, cleanedQuestion, ownerUserId);

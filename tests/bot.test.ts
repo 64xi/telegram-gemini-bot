@@ -3331,6 +3331,7 @@ describe("StickerCatalog & intent utilities", () => {
     });
     const dnfHistory = new DnfHistoryStore({ dataDir, timeZone: "Asia/Shanghai" });
 
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
     const server = createWebappServer({
       config,
       store,
@@ -3339,6 +3340,29 @@ describe("StickerCatalog & intent utilities", () => {
       vps,
       dnfGold,
       dnfHistory,
+      lookupTelegramChat: async (chatId) => {
+        if (chatId === 555) {
+          return {
+            id: 555,
+            displayName: "小美",
+            username: "xiaomei_tg",
+            type: "private",
+            avatarFileId: "avatar_555_file",
+          };
+        }
+        if (chatId === 111) {
+          return {
+            id: 111,
+            displayName: "主人大人",
+            username: "boss_admin",
+            type: "private",
+            avatarFileId: "avatar_111_file",
+          };
+        }
+        return null;
+      },
+      fetchTelegramAvatar: async (fileId) =>
+        fileId.startsWith("avatar_") ? { data: fakeJpeg, contentType: "image/jpeg" } : null,
     });
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -3407,6 +3431,31 @@ describe("StickerCatalog & intent utilities", () => {
       });
       expect(switchBiz.status).toBe(200);
       expect(store.getBusinessState(111, 555).activePersonaId).toBe(pid);
+
+      // 3.2. 实时拉取好友昵称、@用户名与签名头像代理校验
+      const personasListRes = await fetch(`${baseUrl}/api/personas?refresh=1`, { headers: adminHeaders });
+      expect(personasListRes.status).toBe(200);
+      const personasListJson = (await personasListRes.json()) as {
+        businessChats: Array<{ peerChatId: number; peerLabel: string; peerUsername: string | null; avatarUrl: string | null }>;
+        chats: Array<{ chatId: number; chatLabel: string; chatUsername: string | null; avatarUrl: string | null }>;
+      };
+      const biz555 = personasListJson.businessChats.find((b) => b.peerChatId === 555);
+      expect(biz555?.peerLabel).toBe("小美");
+      expect(biz555?.peerUsername).toBe("@xiaomei_tg");
+      expect(biz555?.avatarUrl).toMatch(/^\.\/api\/avatar\/555\?exp=\d+&sig=[0-9a-f]{32}$/);
+
+      const chat111 = personasListJson.chats.find((c) => c.chatId === 111);
+      expect(chat111?.chatLabel).toBe("主人大人");
+      expect(chat111?.chatUsername).toBe("@boss_admin");
+
+      // 未签名或篡改签名的头像请求一律拒绝 403；合法签名返回 200 图片二进制
+      expect((await fetch(`${baseUrl}/api/avatar/555`)).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/avatar/555?exp=9999999999&sig=${"a".repeat(32)}`)).status).toBe(403);
+      const avatarPath = biz555!.avatarUrl!.replace(/^\./, "");
+      const avatarOkRes = await fetch(`${baseUrl}${avatarPath}`);
+      expect(avatarOkRes.status).toBe(200);
+      expect(avatarOkRes.headers.get("content-type")).toBe("image/jpeg");
+      expect(Buffer.from(await avatarOkRes.arrayBuffer())).toEqual(fakeJpeg);
 
       // 3.5. 切换会话模型、思考深度、联网搜索与表情包开关
       const settingsRes = await fetch(`${baseUrl}/api/chat/settings`, {
