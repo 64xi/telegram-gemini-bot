@@ -40,6 +40,8 @@
   const state = {
     activeTab: "personas",
     personasData: null,
+    selectedPersonKey: "global",
+    selectedChannelByPerson: {},
     selectedTarget: { scope: "global", targetId: "global", label: "全局默认" },
     dnfData: null,
     dnfMetric: "yuan",
@@ -233,14 +235,15 @@
     if (t.scope === "chat") {
       targetChatId = Number(t.targetId);
       const chatObj = d.chats.find((c) => Number(c.chatId) === targetChatId);
-      scopeLabel =
+      const chatName =
         (chatObj && (chatObj.chatLabel || chatObj.chatUsername)) ||
-        (targetChatId < 0 ? "群聊会话" : "私聊会话");
+        (targetChatId < 0 ? "群聊" : "私聊");
+      scopeLabel = targetChatId < 0 ? `群聊 · ${chatName}` : `私聊 Bot · ${chatName}`;
     } else if (t.scope === "business") {
       const biz = d.businessChats.find((x) => x.key === t.targetId);
       if (biz && biz.ownerUserId) {
         targetChatId = biz.ownerUserId;
-        scopeLabel = `主人会话 · ${biz.peerLabel || biz.peerUsername || "好友"}`;
+        scopeLabel = `Business · ${biz.peerLabel || biz.peerUsername || "好友"}`;
       }
     }
 
@@ -357,60 +360,131 @@
       $("header-admin").textContent = `${name}${handle}`;
     }
 
+    // 按个人/群聊 ID 去重合并：同一人同时拥有 Business 对话和私聊 Bot 时只显示一张个人卡片
+    const personMap = new Map();
+    for (const b of d.businessChats) {
+      const key = String(b.peerChatId);
+      const entry = personMap.get(key) || {
+        key,
+        chatId: b.peerChatId,
+        business: null,
+        chat: null,
+        updatedAt: 0,
+      };
+      entry.business = b;
+      entry.updatedAt = Math.max(entry.updatedAt, b.updatedAt || 0);
+      personMap.set(key, entry);
+    }
+    for (const c of d.chats.slice(0, 16)) {
+      const key = String(c.chatId);
+      const entry = personMap.get(key) || {
+        key,
+        chatId: c.chatId,
+        business: null,
+        chat: null,
+        updatedAt: 0,
+      };
+      entry.chat = c;
+      entry.updatedAt = Math.max(entry.updatedAt, c.updatedAt || 0);
+      personMap.set(key, entry);
+    }
+
+    const mergedPeople = Array.from(personMap.values())
+      .sort((a, b) => {
+        if (Boolean(a.business) !== Boolean(b.business)) return a.business ? -1 : 1;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      })
+      .map((p) => {
+        const display =
+          (p.business && p.business.peerLabel) ||
+          (p.chat && p.chat.chatLabel) ||
+          (p.business && p.business.peerUsername) ||
+          (p.chat && p.chat.chatUsername) ||
+          (p.chatId < 0 ? "群聊" : "私聊");
+        const username =
+          (p.business && p.business.peerUsername) ||
+          (p.chat && p.chat.chatUsername) ||
+          null;
+        const avatarUrl =
+          (p.business && p.business.avatarUrl) ||
+          (p.chat && p.chat.avatarUrl) ||
+          null;
+        const preferredChannel =
+          state.selectedChannelByPerson[p.key] || (p.business ? "business" : "chat");
+        const activeChannel =
+          preferredChannel === "business" && p.business
+            ? "business"
+            : preferredChannel === "chat" && p.chat
+              ? "chat"
+              : p.business
+                ? "business"
+                : "chat";
+        const activePersonaId =
+          activeChannel === "business"
+            ? p.business.activePersonaId
+            : p.chat.activePersonaId;
+        const subPrefix =
+          username && username !== display
+            ? username
+            : p.chatId < 0
+              ? "群聊"
+              : p.business && !p.chat
+                ? "Business"
+                : "私聊";
+        return {
+          key: p.key,
+          title: display,
+          sub: `${subPrefix} · ${personaNameById(activePersonaId)}`,
+          avatarHtml: renderUserAvatarHtml(display, avatarUrl),
+          business: p.business,
+          chat: p.chat,
+          activeChannel,
+        };
+      });
+
     const targets = [
       {
-        scope: "global",
-        targetId: "global",
+        key: "global",
         title: "全局默认",
         sub: `当前：${personaNameById(d.globalActivePersonaId)}`,
         avatarHtml:
           '<span class="user-avatar global-avatar" aria-hidden="true"><svg class="i i--sm"><use href="#i-personas" /></svg></span>',
+        business: null,
+        chat: null,
+        activeChannel: "global",
       },
-      ...d.businessChats.map((b) => {
-        const display = b.peerLabel || b.peerUsername || `好友 ${b.peerChatId}`;
-        const subPrefix =
-          b.peerUsername && b.peerUsername !== display ? b.peerUsername : "好友";
-        return {
-          scope: "business",
-          targetId: b.key,
-          title: display,
-          sub: `${subPrefix} · ${personaNameById(b.activePersonaId)}`,
-          avatarHtml: renderUserAvatarHtml(display, b.avatarUrl),
-        };
-      }),
-      ...d.chats.slice(0, 12).map((c) => {
-        const display = c.chatLabel || c.chatUsername || (c.chatId < 0 ? "群聊" : "私聊");
-        const subPrefix =
-          c.chatUsername && c.chatUsername !== display
-            ? c.chatUsername
-            : c.chatId < 0
-              ? "群聊"
-              : "私聊";
-        return {
-          scope: "chat",
-          targetId: String(c.chatId),
-          title: display,
-          sub: `${subPrefix} · ${personaNameById(c.activePersonaId)}`,
-          avatarHtml: renderUserAvatarHtml(display, c.avatarUrl),
-        };
-      }),
+      ...mergedPeople,
     ];
 
-    // 确保当前选中的目标仍然存在
-    if (
-      !targets.some(
-        (t) => t.scope === state.selectedTarget.scope && t.targetId === state.selectedTarget.targetId
-      )
-    ) {
-      state.selectedTarget = targets[0];
+    // 确保当前选中的个人卡片仍然存在
+    let activePerson = targets.find((t) => t.key === state.selectedPersonKey);
+    if (!activePerson) {
+      activePerson = targets[0];
+      state.selectedPersonKey = activePerson.key;
+    }
+
+    // 根据选中的个人 + 当前通道，映射为实际操作的 selectedTarget
+    if (activePerson.key === "global") {
+      state.selectedTarget = { scope: "global", targetId: "global", label: "全局默认" };
+    } else if (activePerson.activeChannel === "business" && activePerson.business) {
+      state.selectedTarget = {
+        scope: "business",
+        targetId: activePerson.business.key,
+        label: `${activePerson.title} (Business)`,
+      };
+    } else if (activePerson.chat) {
+      state.selectedTarget = {
+        scope: "chat",
+        targetId: String(activePerson.chat.chatId),
+        label: `${activePerson.title} (私聊 Bot)`,
+      };
     }
 
     const stripEl = $("target-strip");
     stripEl.innerHTML = targets
       .map((t) => {
-        const active =
-          t.scope === state.selectedTarget.scope && t.targetId === state.selectedTarget.targetId;
-        return `<button class="target-chip ${active ? "active" : ""}" data-scope="${escapeHtml(t.scope)}" data-id="${escapeHtml(t.targetId)}" data-title="${escapeHtml(t.title)}">
+        const active = t.key === state.selectedPersonKey;
+        return `<button class="target-chip ${active ? "active" : ""}" data-person-key="${escapeHtml(t.key)}">
           ${t.avatarHtml}
           <div class="target-chip-text">
             <div class="target-chip-title">${escapeHtml(t.title)}</div>
@@ -423,14 +497,22 @@
     stripEl.querySelectorAll(".target-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         haptic("light");
-        state.selectedTarget = {
-          scope: btn.dataset.scope,
-          targetId: btn.dataset.id,
-          label: btn.dataset.title,
-        };
+        state.selectedPersonKey = btn.dataset.personKey;
         renderPersonasTab();
       });
     });
+
+    // 同一人同时存在 Business 和私聊 Bot 时，显示通道切换分段控件
+    const channelBar = $("target-channel-bar");
+    const hasBothChannels = Boolean(activePerson.business && activePerson.chat);
+    channelBar.classList.toggle("hidden", !hasBothChannels);
+    if (hasBothChannels) {
+      channelBar.querySelectorAll(".seg-btn").forEach((btn) => {
+        const on = btn.dataset.channel === activePerson.activeChannel;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-selected", on ? "true" : "false");
+      });
+    }
 
     renderChatSettingsCard();
 
@@ -1196,6 +1278,16 @@
       void btn.offsetWidth;
       btn.classList.add("spinning");
       void activateTab(state.activeTab, { forceRefresh: true });
+    });
+
+    // Business / 私聊 Bot 通道切换
+    $("target-channel-bar").querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (state.selectedPersonKey === "global") return;
+        haptic("light");
+        state.selectedChannelByPerson[state.selectedPersonKey] = btn.dataset.channel;
+        renderPersonasTab();
+      });
     });
 
     // Chat model / toggles
