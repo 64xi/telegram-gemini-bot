@@ -317,6 +317,17 @@ export function LiquidSheet({
   children,
 }: LiquidSheetProps) {
   const { mounted, visible } = usePresence(open, 520);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const scrimRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startY: number;
+    lastY: number;
+    lastTime: number;
+    velocityY: number;
+    fromGrabber: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -327,6 +338,103 @@ export function LiquidSheet({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
+  const resetDragStyles = () => {
+    const sheet = sheetRef.current;
+    const scrim = scrimRef.current;
+    if (sheet) {
+      sheet.classList.remove("is-dragging");
+      sheet.style.transform = "";
+      sheet.style.opacity = "";
+    }
+    if (scrim) {
+      scrim.classList.remove("is-dragging");
+      scrim.style.opacity = "";
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      resetDragStyles();
+    }
+  }, [open]);
+
+  const handleDragStart = (e: React.PointerEvent<HTMLDivElement>, fromGrabber: boolean) => {
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+    // 在内容区下拉时，仅当滚动条在顶部才接管手势，避免影响输入框/长文本滚动
+    if (!fromGrabber) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, button, select")) return;
+      if (sheet.scrollTop > 0) return;
+    }
+    dragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastTime: performance.now(),
+      velocityY: 0,
+      fromGrabber,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const sheet = sheetRef.current;
+    const scrim = scrimRef.current;
+    if (!drag || !drag.active || drag.pointerId !== e.pointerId || !sheet) return;
+
+    const dy = e.clientY - drag.startY;
+    const now = performance.now();
+    const dt = Math.max(1, now - drag.lastTime);
+    drag.velocityY = (e.clientY - drag.lastY) / dt;
+    drag.lastY = e.clientY;
+    drag.lastTime = now;
+
+    // 向下拖动 1:1 跟手，向上拖动给 iOS 橡皮筋阻尼
+    const offset = dy >= 0 ? dy : dy * 0.16;
+    sheet.classList.add("is-dragging");
+    sheet.style.transform = `translate3d(0, ${offset}px, 0)`;
+    if (scrim && dy >= 0) {
+      scrim.classList.add("is-dragging");
+      scrim.style.opacity = String(Math.max(0.08, 1 - dy / 340));
+    }
+  };
+
+  const handleDragEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || !drag.active || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+
+    const dy = e.clientY - drag.startY;
+    const shouldClose =
+      dy > 88 ||
+      (dy > 24 && drag.velocityY > 0.42) ||
+      (drag.fromGrabber && Math.abs(dy) < 6);
+
+    if (shouldClose) {
+      const sheet = sheetRef.current;
+      const scrim = scrimRef.current;
+      if (sheet) {
+        sheet.classList.remove("is-dragging");
+        sheet.style.transform = `translate3d(0, ${Math.max(dy + 96, 140)}px, 0) scale(0.96)`;
+        sheet.style.opacity = "0";
+      }
+      if (scrim) {
+        scrim.classList.remove("is-dragging");
+        scrim.style.opacity = "0";
+      }
+      onClose();
+    } else {
+      resetDragStyles();
+    }
+  };
+
   if (!mounted) return null;
 
   return (
@@ -336,9 +444,36 @@ export function LiquidSheet({
       aria-modal="true"
       aria-label={ariaLabel}
     >
-      <div className="lq-sheet-scrim" onClick={onClose} />
-      <div className="lq-sheet lq-glass">
-        <div className="lq-sheet-grabber" aria-hidden="true" />
+      <div ref={scrimRef} className="lq-sheet-scrim" onClick={onClose} />
+      <div
+        ref={sheetRef}
+        className="lq-sheet lq-glass"
+        onPointerDown={(e) => handleDragStart(e, false)}
+        onPointerMove={handleDragMove}
+        onPointerUp={handleDragEnd}
+        onPointerCancel={handleDragEnd}
+      >
+        <div
+          className="lq-sheet-handle"
+          role="button"
+          tabIndex={0}
+          aria-label="下拉或点击关闭抽屉"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            handleDragStart(e, true);
+          }}
+          onPointerMove={handleDragMove}
+          onPointerUp={handleDragEnd}
+          onPointerCancel={handleDragEnd}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onClose();
+            }
+          }}
+        >
+          <div className="lq-sheet-grabber" aria-hidden="true" />
+        </div>
         <div className="lq-sheet-body">{children}</div>
       </div>
     </div>
