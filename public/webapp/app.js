@@ -74,10 +74,10 @@
   ];
 
   const TAB_TITLES = {
-    personas: "人格与后台盲切",
-    dnf: "DNF 金价走势",
-    monitor: "VPS 与无名杀监控",
-    billing: "账单与提醒日历",
+    personas: "人格管理",
+    dnf: "DNF 金价",
+    monitor: "系统监控",
+    billing: "账单与提醒",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -218,7 +218,7 @@
     if (!d) return null;
     const t = state.selectedTarget;
     let targetChatId = d.adminUser ? d.adminUser.id : null;
-    let scopeLabel = "主账号会话（含 Business）";
+    let scopeLabel = "主账号会话";
 
     if (t.scope === "chat") {
       targetChatId = Number(t.targetId);
@@ -227,7 +227,7 @@
       const biz = d.businessChats.find((x) => x.key === t.targetId);
       if (biz && biz.ownerUserId) {
         targetChatId = biz.ownerUserId;
-        scopeLabel = `主人会话（影响 ${biz.peerLabel}）`;
+        scopeLabel = `主人会话 · ${biz.peerLabel}`;
       }
     }
 
@@ -411,7 +411,7 @@
           </div>
           ${!activePersonaId ? '<span class="badge">生效中</span>' : ""}
         </div>
-        <div class="persona-preview">取消当前目标的人格绑定，跟随默认系统提示词。</div>
+        <div class="persona-preview">跟随默认系统提示词</div>
       </div>`;
 
     const personaCardsHtml = d.items

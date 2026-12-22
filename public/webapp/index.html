@@ -77,7 +77,7 @@
       <!-- 顶部 Liquid Glass 统一导航栏 -->
       <header class="top-bar glass glass-text">
         <div class="top-bar-left">
-          <span class="top-title" id="header-title">人格与后台盲切</span>
+          <span class="top-title" id="header-title">人格管理</span>
           <span class="top-sub" id="header-admin">管理员控制台</span>
         </div>
         <button id="header-refresh-btn" class="icon-btn" type="button" title="刷新当前页" aria-label="刷新当前页">
@@ -91,7 +91,7 @@
         <!-- Tab 1: 人格库 & 好友后台盲切 -->
         <section id="tab-personas" class="tab-panel active">
           <div class="section-head">
-            <span class="section-title">控制目标 · 静默生效对方零感知</span>
+            <span class="section-title">控制目标</span>
           </div>
           <div id="target-strip" class="target-strip"></div>
 
@@ -115,7 +115,7 @@
             <div class="hairline-sep"></div>
 
             <div class="settings-block">
-              <div class="settings-label">思考深度（Thinking Level）</div>
+              <div class="settings-label">思考深度</div>
               <div id="thinking-pills" class="thinking-grid"></div>
             </div>
 
@@ -123,24 +123,18 @@
 
             <div class="toggle-group">
               <button id="toggle-search-btn" class="toggle-chip" type="button" role="switch" aria-checked="false">
-                <span class="toggle-meta">
-                  <span class="toggle-name">Google 联网搜索</span>
-                  <span class="toggle-desc">实时检索最新网页信息</span>
-                </span>
+                <span class="toggle-name">联网搜索</span>
                 <span class="ios-switch" aria-hidden="true"></span>
               </button>
               <button id="toggle-sticker-btn" class="toggle-chip on" type="button" role="switch" aria-checked="true">
-                <span class="toggle-meta">
-                  <span class="toggle-name">表情包与贴纸</span>
-                  <span class="toggle-desc">回复时自动搭配贴纸与表态</span>
-                </span>
+                <span class="toggle-name">表情贴纸</span>
                 <span class="ios-switch" aria-hidden="true"></span>
               </button>
             </div>
           </div>
 
           <div class="section-head between">
-            <span class="section-title">人格库 · 点击卡片即时切换</span>
+            <span class="section-title">人格库</span>
             <button id="btn-new-persona" class="pill-btn primary" type="button">
               <svg class="i i--xs" aria-hidden="true"><use href="#i-plus" /></svg>
               <span>新建人格</span>
@@ -150,7 +144,7 @@
 
           <div class="card compact-card">
             <div class="card-head">
-              <span class="card-title">按 User ID 态度规则</span>
+              <span class="card-title">态度规则</span>
               <button id="btn-new-rule" class="pill-btn" type="button">添加规则</button>
             </div>
             <div id="rules-list" class="list-stack"></div>
@@ -161,7 +155,7 @@
         <section id="tab-dnf" class="tab-panel">
           <div class="card">
             <div class="card-head">
-              <span class="card-title">跨一～跨七 30 天金价走势</span>
+              <span class="card-title">30 天金价走势</span>
               <button id="btn-dnf-sample" class="pill-btn primary" type="button">立即采样</button>
             </div>
             <div class="toolbar-row">
@@ -179,7 +173,7 @@
           </div>
 
           <div class="section-head">
-            <span class="section-title">各大区最新报价与 30 日区间</span>
+            <span class="section-title">各大区报价</span>
           </div>
           <div id="dnf-cards" class="dnf-cards"></div>
         </section>
@@ -188,8 +182,8 @@
         <section id="tab-monitor" class="tab-panel">
           <div class="card">
             <div class="card-head">
-              <span class="card-title">VPS 实时状态</span>
-              <span id="vps-uptime-badge" class="badge tnum">采集更新中</span>
+              <span class="card-title">VPS 状态</span>
+              <span id="vps-uptime-badge" class="badge tnum">更新中</span>
             </div>
             <div id="vps-bars" class="metric-bars"></div>
             <div id="vps-meta" class="meta-grid"></div>
@@ -201,7 +195,7 @@
 
           <div class="card">
             <div class="card-head">
-              <span class="card-title">无名杀小程序访客趋势</span>
+              <span class="card-title">无名杀访客</span>
               <div class="seg-group" id="noname-days-toggle" role="tablist">
                 <button class="seg-btn active" type="button" data-days="14" role="tab" aria-selected="true">14天</button>
                 <button class="seg-btn" type="button" data-days="30" role="tab" aria-selected="false">30天</button>
@@ -213,7 +207,7 @@
               <div id="noname-chart-fallback" class="chart-fallback hidden"></div>
             </div>
             <div class="section-head inset-head">
-              <span class="section-title">最近访客明细</span>
+              <span class="section-title">最近访客</span>
             </div>
             <div id="noname-recent-list" class="list-stack"></div>
           </div>
@@ -223,7 +217,7 @@
         <section id="tab-billing" class="tab-panel">
           <div class="card">
             <div class="card-head">
-              <span class="card-title">分模型 Token 账单</span>
+              <span class="card-title">模型账单</span>
               <div class="seg-group" id="billing-metric-toggle" role="tablist">
                 <button class="seg-btn active" type="button" data-metric="usd" role="tab" aria-selected="true">费用 USD</button>
                 <button class="seg-btn" type="button" data-metric="tokens" role="tab" aria-selected="false">总 Token</button>
