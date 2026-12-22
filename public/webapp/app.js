@@ -7,10 +7,40 @@
     tg.expand();
   }
 
+  function syncTelegramTheme() {
+    const isDark =
+      tg && tg.colorScheme
+        ? tg.colorScheme === "dark"
+        : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    document.documentElement.dataset.theme = isDark ? "dark" : "light";
+    if (tg) {
+      const groundHex = isDark ? "#131316" : "#F2F2F7";
+      try {
+        if (typeof tg.setBackgroundColor === "function") tg.setBackgroundColor(groundHex);
+        if (typeof tg.setHeaderColor === "function") tg.setHeaderColor(groundHex);
+      } catch {
+        // ignore older Telegram client versions
+      }
+    }
+  }
+
+  syncTelegramTheme();
+  if (tg && typeof tg.onEvent === "function") {
+    tg.onEvent("themeChanged", () => {
+      syncTelegramTheme();
+      if (state.activeTab === "dnf" && state.dnfData) renderDnfTab();
+      if (state.activeTab === "monitor") {
+        if (state.vpsData) renderVpsSection();
+        if (state.nonameData) renderNonameSection();
+      }
+      if (state.activeTab === "billing" && state.billingData) renderBillingSection();
+    });
+  }
+
   const state = {
     activeTab: "personas",
     personasData: null,
-    selectedTarget: { scope: "global", targetId: "global", label: "🌐 全局默认" },
+    selectedTarget: { scope: "global", targetId: "global", label: "全局默认" },
     dnfData: null,
     dnfMetric: "yuan",
     dnfSelectedRegions: new Set(["all"]),
@@ -33,21 +63,21 @@
   };
 
   const PALETTE = [
-    "#2aabee",
-    "#f97316",
-    "#10b981",
-    "#8b5cf6",
-    "#ef4444",
-    "#eab308",
-    "#ec4899",
-    "#06b6d4",
+    "#0088FF",
+    "#FF8D28",
+    "#34C759",
+    "#6155F5",
+    "#FF383C",
+    "#00C3D0",
+    "#CB30E0",
+    "#FF2D55",
   ];
 
   const TAB_TITLES = {
-    personas: "🎭 人格与后台盲切",
-    dnf: "🪙 DNF 30 天金价走势",
-    monitor: "🖥️ VPS 监控与无名杀访客",
-    billing: "💰 Token 账单与提醒日历",
+    personas: "人格与后台盲切",
+    dnf: "DNF 金价走势",
+    monitor: "VPS 与无名杀监控",
+    billing: "账单与提醒日历",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -158,11 +188,11 @@
   }
 
   function getChartColors() {
-    const cs = getComputedStyle(document.body);
+    const cs = getComputedStyle(document.documentElement);
     return {
-      text: cs.getPropertyValue("--text").trim() || "#18222d",
-      hint: cs.getPropertyValue("--hint").trim() || "#708499",
-      grid: "rgba(128, 148, 168, 0.16)",
+      text: cs.getPropertyValue("--label").trim() || "#1D1D1F",
+      hint: cs.getPropertyValue("--label-2").trim() || "#6E6E73",
+      grid: cs.getPropertyValue("--separator").trim() || "rgba(60, 60, 67, 0.13)",
     };
   }
 
@@ -174,12 +204,12 @@
   }
 
   const THINKING_LEVELS = [
-    { id: "default", label: "🔄 默认" },
-    { id: "minimal", label: "🪶 Minimal" },
-    { id: "low", label: "⚡ Low" },
-    { id: "medium", label: "⚖️ Medium" },
-    { id: "high", label: "🧠 High" },
-    { id: "xhigh", label: "🚀 XHigh" },
+    { id: "default", label: "默认" },
+    { id: "minimal", label: "Minimal" },
+    { id: "low", label: "Low" },
+    { id: "medium", label: "Medium" },
+    { id: "high", label: "High" },
+    { id: "xhigh", label: "XHigh" },
   ];
 
   // ===================== Tab 1: Personas & Chat Settings =====================
@@ -275,11 +305,11 @@
 
     const searchBtn = $("toggle-search-btn");
     searchBtn.classList.toggle("on", target.searchEnabled);
-    searchBtn.textContent = target.searchEnabled ? "🔎 联网搜索：🟢 开启" : "🔎 联网搜索：⚪ 关闭";
+    searchBtn.setAttribute("aria-checked", target.searchEnabled ? "true" : "false");
 
     const stickerBtn = $("toggle-sticker-btn");
     stickerBtn.classList.toggle("on", target.stickerEnabled);
-    stickerBtn.textContent = target.stickerEnabled ? "🎭 表情贴纸：🟢 开启" : "🎭 表情贴纸：⚪ 关闭";
+    stickerBtn.setAttribute("aria-checked", target.stickerEnabled ? "true" : "false");
   }
 
   function getTargetActivePersonaId() {
@@ -317,19 +347,19 @@
       {
         scope: "global",
         targetId: "global",
-        title: "🌐 全局默认",
+        title: "全局默认",
         sub: `当前：${personaNameById(d.globalActivePersonaId)}`,
       },
       ...d.businessChats.map((b) => ({
         scope: "business",
         targetId: b.key,
-        title: `🤫 ${b.peerLabel}`,
-        sub: `ID ${b.peerChatId} · ${personaNameById(b.activePersonaId)}`,
+        title: `${b.peerLabel}`,
+        sub: `好友 · ${personaNameById(b.activePersonaId)}`,
       })),
       ...d.chats.slice(0, 12).map((c) => ({
         scope: "chat",
         targetId: String(c.chatId),
-        title: c.chatId < 0 ? `👥 群聊 ${c.chatId}` : `💬 私聊 ${c.chatId}`,
+        title: c.chatId < 0 ? `群聊 ${c.chatId}` : `私聊 ${c.chatId}`,
         sub: `当前：${personaNameById(c.activePersonaId)}`,
       })),
     ];
@@ -376,7 +406,7 @@
       <div class="persona-card ${!activePersonaId ? "active" : ""}" data-persona-id="">
         <div class="persona-card-top">
           <div class="persona-name-wrap">
-            <span class="persona-avatar" style="background:#64748b">⚪</span>
+            <span class="persona-avatar" style="background:#8E8E93">默</span>
             <span class="persona-name">恢复默认</span>
           </div>
           ${!activePersonaId ? '<span class="badge">生效中</span>' : ""}
@@ -436,7 +466,7 @@
               <div class="list-row-title">${escapeHtml(r.label || "用户")} <span class="muted-text">(${r.userId})</span></div>
               <div class="list-row-sub">${escapeHtml(r.rule)}</div>
             </div>
-            <button class="mini-btn btn-del-rule" data-uid="${r.userId}">删</button>
+            <button class="mini-btn destructive btn-del-rule" data-uid="${r.userId}">删除</button>
           </div>`
         )
         .join("");
@@ -595,7 +625,7 @@
       fallback.classList.remove("hidden");
       fallback.innerHTML = hasAnyPoint
         ? "图表库加载失败，已切换为下方数据卡片展示。"
-        : "暂无近 30 天采样数据，点击右上角「⚡ 立即采样」即可获取全跨区实时金价。";
+        : "暂无近 30 天采样数据，点击右上角「立即采样」即可获取全跨区实时金价。";
     }
 
     // Cards
@@ -705,8 +735,8 @@
             {
               label: "CPU %",
               data: hist.map((p) => p.cpuPercent),
-              borderColor: "#2aabee",
-              backgroundColor: "rgba(42,171,238,0.12)",
+              borderColor: "#0088FF",
+              backgroundColor: "rgba(0, 136, 255, 0.14)",
               fill: true,
               tension: 0.3,
               pointRadius: 1.5,
@@ -714,8 +744,8 @@
             {
               label: "内存 %",
               data: hist.map((p) => p.memPercent),
-              borderColor: "#10b981",
-              backgroundColor: "rgba(16,185,129,0.08)",
+              borderColor: "#34C759",
+              backgroundColor: "rgba(52, 199, 89, 0.10)",
               fill: true,
               tension: 0.3,
               pointRadius: 1.5,
@@ -774,15 +804,15 @@
               type: "bar",
               label: "访问次数 PV",
               data: daily.map((pt) => pt.pv),
-              backgroundColor: "rgba(42,171,238,0.45)",
-              borderRadius: 4,
+              backgroundColor: "rgba(0, 136, 255, 0.42)",
+              borderRadius: 6,
             },
             {
               type: "line",
               label: "独立访客 UV",
               data: daily.map((pt) => pt.uv),
-              borderColor: "#f97316",
-              backgroundColor: "#f97316",
+              borderColor: "#FF8D28",
+              backgroundColor: "#FF8D28",
               tension: 0.25,
               pointRadius: 2.5,
               borderWidth: 2,
@@ -1038,7 +1068,7 @@
             <div class="list-row-title">${it.kind === "ai" ? "🤖 " : "🔔 "}${escapeHtml(it.text)}</div>
             <div class="list-row-sub">${escapeHtml(it.repeatBadge)} · 下次 ${escapeHtml(it.nextRunText)} · 会话 ${it.chatId}</div>
           </div>
-          <button class="mini-btn btn-del-reminder" data-id="${it.id}">删除</button>
+          <button class="mini-btn destructive btn-del-reminder" data-id="${it.id}">删除</button>
         </div>`
         )
         .join("");
@@ -1080,7 +1110,9 @@
       el.classList.toggle("active", el.id === `tab-${tabName}`);
     });
     document.querySelectorAll(".nav-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.tab === tabName);
+      const isActive = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
     });
 
     stopVpsPolling();
@@ -1110,6 +1142,10 @@
 
     $("header-refresh-btn").addEventListener("click", () => {
       haptic("light");
+      const btn = $("header-refresh-btn");
+      btn.classList.remove("spinning");
+      void btn.offsetWidth;
+      btn.classList.add("spinning");
       void activateTab(state.activeTab);
     });
 
@@ -1216,7 +1252,11 @@
         state.dnfMetric = btn.dataset.metric;
         $("dnf-metric-toggle")
           .querySelectorAll(".seg-btn")
-          .forEach((b) => b.classList.toggle("active", b === btn));
+          .forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle("active", on);
+            b.setAttribute("aria-selected", on ? "true" : "false");
+          });
         renderDnfTab();
       });
     });
@@ -1235,7 +1275,7 @@
         showToast(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "⚡ 立即采样";
+        btn.textContent = "立即采样";
       }
     });
 
@@ -1246,7 +1286,11 @@
         state.nonameDays = Number(btn.dataset.days);
         $("noname-days-toggle")
           .querySelectorAll(".seg-btn")
-          .forEach((b) => b.classList.toggle("active", b === btn));
+          .forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle("active", on);
+            b.setAttribute("aria-selected", on ? "true" : "false");
+          });
         try {
           state.nonameData = await apiRequest(`/noname/trends?days=${state.nonameDays}`);
           renderNonameSection();
@@ -1263,7 +1307,11 @@
         state.billingMetric = btn.dataset.metric;
         $("billing-metric-toggle")
           .querySelectorAll(".seg-btn")
-          .forEach((b) => b.classList.toggle("active", b === btn));
+          .forEach((b) => {
+            const on = b === btn;
+            b.classList.toggle("active", on);
+            b.setAttribute("aria-selected", on ? "true" : "false");
+          });
         renderBillingSection();
       });
     });
@@ -1293,6 +1341,128 @@
     });
   }
 
+  // Lightweight Liquid Glass rim refraction for Chromium engines (ported from xenitv1/liquid-glass-skill)
+  function initLiquidGlassRefraction() {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-transparency: reduce)").matches) return;
+    const ua = navigator.userAgent || "";
+    const isChromium = /Chrome\/\d+/.test(ua) && !/Firefox|FxiOS|EdgiOS|CriOS/.test(ua);
+    if (!isChromium || !window.CSS || !CSS.supports("backdrop-filter", "url(#a)")) return;
+
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;pointer-events:none";
+    const defs = document.createElementNS(SVG_NS, "defs");
+    svg.appendChild(defs);
+    document.body.appendChild(svg);
+
+    let seq = 0;
+    const apply = (el) => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (w < 24 || h < 24) return;
+      const cs = getComputedStyle(el);
+      const r = Math.min(parseFloat(cs.borderTopLeftRadius) || 20, w / 2, h / 2);
+      const bezel = Math.max(8, Math.min(18, r * 0.5, Math.min(w, h) * 0.3));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const img = ctx.createImageData(w, h);
+      const d = img.data;
+      const hw = w / 2;
+      const hh = h / 2;
+      const qx0 = hw - r;
+      const qy0 = hh - r;
+      for (let py = 0; py < h; py += 1) {
+        const y = py + 0.5 - hh;
+        for (let px = 0; px < w; px += 1) {
+          const x = px + 0.5 - hw;
+          const ax = Math.abs(x) - qx0;
+          const ay = Math.abs(y) - qy0;
+          let dist;
+          let nx = 0;
+          let ny = 0;
+          if (ax > 0 && ay > 0) {
+            const len = Math.hypot(ax, ay);
+            dist = len - r;
+            nx = (ax / len) * Math.sign(x);
+            ny = (ay / len) * Math.sign(y);
+          } else if (ax > ay) {
+            dist = ax - r;
+            nx = Math.sign(x);
+          } else {
+            dist = ay - r;
+            ny = Math.sign(y);
+          }
+          const idx = (py * w + px) * 4;
+          const depth = -dist;
+          if (depth > 0 && depth < bezel) {
+            const t = 1 - depth / bezel;
+            const bend = t * t * (3 - 2 * t);
+            d[idx] = Math.round(128 - nx * bend * 120);
+            d[idx + 1] = Math.round(128 - ny * bend * 120);
+          } else {
+            d[idx] = 128;
+            d[idx + 1] = 128;
+          }
+          d[idx + 2] = 128;
+          d[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+
+      let fid = el.dataset.lgFid;
+      if (!fid) {
+        fid = `lg-refract-${++seq}`;
+        el.dataset.lgFid = fid;
+      }
+      const old = document.getElementById(fid);
+      if (old) old.remove();
+
+      const filter = document.createElementNS(SVG_NS, "filter");
+      filter.id = fid;
+      filter.setAttribute("x", "0");
+      filter.setAttribute("y", "0");
+      filter.setAttribute("width", String(w));
+      filter.setAttribute("height", String(h));
+      filter.setAttribute("filterUnits", "userSpaceOnUse");
+      filter.setAttribute("color-interpolation-filters", "sRGB");
+
+      const feImg = document.createElementNS(SVG_NS, "feImage");
+      feImg.setAttribute("href", canvas.toDataURL());
+      feImg.setAttribute("x", "0");
+      feImg.setAttribute("y", "0");
+      feImg.setAttribute("width", String(w));
+      feImg.setAttribute("height", String(h));
+      feImg.setAttribute("result", "map");
+
+      const feDisp = document.createElementNS(SVG_NS, "feDisplacementMap");
+      feDisp.setAttribute("in", "SourceGraphic");
+      feDisp.setAttribute("in2", "map");
+      feDisp.setAttribute("scale", String(Math.round(bezel * 0.6)));
+      feDisp.setAttribute("xChannelSelector", "R");
+      feDisp.setAttribute("yChannelSelector", "G");
+
+      filter.appendChild(feImg);
+      filter.appendChild(feDisp);
+      defs.appendChild(filter);
+
+      el.style.backdropFilter = `url(#${fid}) saturate(180%) blur(12px)`;
+      el.classList.add("is-refracting");
+    };
+
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) apply(entry.target);
+    });
+    document.querySelectorAll("[data-refract]").forEach((el) => {
+      apply(el);
+      ro.observe(el);
+    });
+  }
+
   async function bootstrap() {
     if (!initData) {
       showAuthGate("未检测到 Telegram 客户端环境，仅限管理员在 Telegram 内打开本控制台。");
@@ -1305,6 +1475,7 @@
       $("auth-gate").classList.add("hidden");
       $("app-shell").classList.remove("hidden");
       renderPersonasTab();
+      initLiquidGlassRefraction();
     } catch {
       // auth gate already shown on 401/403
     }

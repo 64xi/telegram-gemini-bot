@@ -12,10 +12,61 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
+    <!-- Inline SF-Style SVG Icon Sprite (monochrome, crisp at 1x/2x/3x) -->
+    <svg aria-hidden="true" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden">
+      <defs>
+        <symbol id="i-personas" viewBox="0 0 24 24">
+          <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z" />
+          <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
+          <path d="M5 15l.7 1.6L7.3 17.3l-1.6.7L5 19.6l-.7-1.6L2.7 17.3l1.6-.7L5 15z" />
+        </symbol>
+        <symbol id="i-dnf" viewBox="0 0 24 24">
+          <path d="M3 17l6-6 4 4 8-8" />
+          <path d="M15 7h6v6" />
+        </symbol>
+        <symbol id="i-monitor" viewBox="0 0 24 24">
+          <path d="M3 12h4l2.5-6 4.5 12 2.5-6H21" />
+        </symbol>
+        <symbol id="i-billing" viewBox="0 0 24 24">
+          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <path d="M3 10h18" />
+          <path d="M7 15h4" />
+        </symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24">
+          <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5" />
+          <path d="M20 4v4.5h-4.5" />
+        </symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24">
+          <path d="M12 5v14M5 12h14" />
+        </symbol>
+        <symbol id="i-xmark" viewBox="0 0 24 24">
+          <path d="M6 6l12 12M18 6L6 18" />
+        </symbol>
+        <symbol id="i-chevron-down" viewBox="0 0 24 24">
+          <path d="M6 9l6 6 6-6" />
+        </symbol>
+        <symbol id="i-chevron-left" viewBox="0 0 24 24">
+          <path d="M15 6l-6 6 6 6" />
+        </symbol>
+        <symbol id="i-chevron-right" viewBox="0 0 24 24">
+          <path d="M9 6l6 6-6 6" />
+        </symbol>
+        <symbol id="i-lock" viewBox="0 0 24 24">
+          <rect x="5" y="11" width="14" height="10" rx="3" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </symbol>
+        <symbol id="i-bolt" viewBox="0 0 24 24">
+          <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+        </symbol>
+      </defs>
+    </svg>
+
     <!-- 未授权 / 非 Telegram 环境遮罩 -->
     <div id="auth-gate" class="auth-gate hidden">
       <div class="auth-card">
-        <div class="auth-icon">🔒</div>
+        <div class="auth-icon-wrap" aria-hidden="true">
+          <svg class="i i--lg"><use href="#i-lock" /></svg>
+        </div>
         <h2>仅限管理员在 Telegram 内打开</h2>
         <p id="auth-gate-msg">请通过 @hachimi_ai 聊天框左下角的控制台按钮打开本页面。</p>
       </div>
@@ -23,54 +74,84 @@
 
     <!-- 主内容区域 -->
     <div id="app-shell" class="app-shell hidden">
-      <header class="top-bar">
+      <!-- 顶部 Liquid Glass 统一导航栏 -->
+      <header class="top-bar glass glass-text">
         <div class="top-bar-left">
-          <span class="top-title" id="header-title">🎭 人格与后台盲切</span>
+          <span class="top-title" id="header-title">人格与后台盲切</span>
           <span class="top-sub" id="header-admin">管理员控制台</span>
         </div>
-        <button id="header-refresh-btn" class="icon-btn" title="刷新当前页">🔄</button>
+        <button id="header-refresh-btn" class="icon-btn" type="button" title="刷新当前页" aria-label="刷新当前页">
+          <svg class="i"><use href="#i-refresh" /></svg>
+        </button>
       </header>
+      <!-- Scroll Edge Effect: 内容滑入顶部栏时柔和溶解 -->
+      <div class="scroll-edge" aria-hidden="true"></div>
 
       <main class="main-content">
         <!-- Tab 1: 人格库 & 好友后台盲切 -->
         <section id="tab-personas" class="tab-panel active">
           <div class="section-head">
-            <span class="section-title">选择控制目标（静默生效，对方零感知）</span>
+            <span class="section-title">控制目标 · 静默生效对方零感知</span>
           </div>
           <div id="target-strip" class="target-strip"></div>
 
           <div class="card settings-card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">⚙️ 模型与思考深度</span>
+            <div class="card-head">
+              <span class="card-title">模型与思考深度</span>
               <span id="settings-target-badge" class="badge">主账号会话</span>
             </div>
+
             <div class="settings-block">
               <div class="settings-label">当前模型</div>
               <div class="model-select-row">
-                <select id="chat-model-select" class="select-input"></select>
+                <div class="select-wrap">
+                  <select id="chat-model-select" class="select-input" aria-label="当前模型"></select>
+                  <svg class="i i--sm select-chevron" aria-hidden="true"><use href="#i-chevron-down" /></svg>
+                </div>
               </div>
-              <div id="quick-model-pills" class="pill-wrap" style="margin-top: 8px; margin-bottom: 0"></div>
+              <div id="quick-model-pills" class="pill-wrap" style="margin-top: 10px; margin-bottom: 0"></div>
             </div>
+
+            <div class="hairline-sep"></div>
+
             <div class="settings-block">
               <div class="settings-label">思考深度（Thinking Level）</div>
               <div id="thinking-pills" class="thinking-grid"></div>
             </div>
-            <div class="toggle-row">
-              <button id="toggle-search-btn" class="toggle-chip" type="button">🔎 联网搜索：关闭</button>
-              <button id="toggle-sticker-btn" class="toggle-chip" type="button">🎭 表情贴纸：开启</button>
+
+            <div class="hairline-sep"></div>
+
+            <div class="toggle-group">
+              <button id="toggle-search-btn" class="toggle-chip" type="button" role="switch" aria-checked="false">
+                <span class="toggle-meta">
+                  <span class="toggle-name">Google 联网搜索</span>
+                  <span class="toggle-desc">实时检索最新网页信息</span>
+                </span>
+                <span class="ios-switch" aria-hidden="true"></span>
+              </button>
+              <button id="toggle-sticker-btn" class="toggle-chip on" type="button" role="switch" aria-checked="true">
+                <span class="toggle-meta">
+                  <span class="toggle-name">表情包与贴纸</span>
+                  <span class="toggle-desc">回复时自动搭配贴纸与表态</span>
+                </span>
+                <span class="ios-switch" aria-hidden="true"></span>
+              </button>
             </div>
           </div>
 
           <div class="section-head between">
-            <span class="section-title">人格库（点击卡片立即切换）</span>
-            <button id="btn-new-persona" class="pill-btn primary">+ 新建人格</button>
+            <span class="section-title">人格库 · 点击卡片即时切换</span>
+            <button id="btn-new-persona" class="pill-btn primary" type="button">
+              <svg class="i i--xs" aria-hidden="true"><use href="#i-plus" /></svg>
+              <span>新建人格</span>
+            </button>
           </div>
           <div id="persona-grid" class="persona-grid"></div>
 
           <div class="card compact-card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">🎯 按 User ID 态度规则（独立叠加）</span>
-              <button id="btn-new-rule" class="pill-btn">+ 添加规则</button>
+            <div class="card-head">
+              <span class="card-title">按 User ID 态度规则</span>
+              <button id="btn-new-rule" class="pill-btn" type="button">添加规则</button>
             </div>
             <div id="rules-list" class="list-stack"></div>
           </div>
@@ -79,16 +160,16 @@
         <!-- Tab 2: DNF 30天金价折线图 -->
         <section id="tab-dnf" class="tab-panel">
           <div class="card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">🪙 跨一～跨七 30 天金价走势</span>
-              <button id="btn-dnf-sample" class="pill-btn primary">⚡ 立即采样</button>
+            <div class="card-head">
+              <span class="card-title">跨一～跨七 30 天金价走势</span>
+              <button id="btn-dnf-sample" class="pill-btn primary" type="button">立即采样</button>
             </div>
             <div class="toolbar-row">
-              <div class="seg-group" id="dnf-metric-toggle">
-                <button class="seg-btn active" data-metric="yuan">元 / 1亿</button>
-                <button class="seg-btn" data-metric="scale">万 / 元</button>
+              <div class="seg-group" id="dnf-metric-toggle" role="tablist">
+                <button class="seg-btn active" type="button" data-metric="yuan" role="tab" aria-selected="true">元 / 1亿</button>
+                <button class="seg-btn" type="button" data-metric="scale" role="tab" aria-selected="false">万 / 元</button>
               </div>
-              <span id="dnf-updated-at" class="muted-text"></span>
+              <span id="dnf-updated-at" class="muted-text tnum"></span>
             </div>
             <div id="dnf-region-pills" class="pill-wrap"></div>
             <div class="chart-box">
@@ -106,9 +187,9 @@
         <!-- Tab 3: VPS 实时监控 & 无名杀访客趋势 -->
         <section id="tab-monitor" class="tab-panel">
           <div class="card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">🖥️ VPS 实时状态</span>
-              <span id="vps-uptime-badge" class="badge">采集更新中</span>
+            <div class="card-head">
+              <span class="card-title">VPS 实时状态</span>
+              <span id="vps-uptime-badge" class="badge tnum">采集更新中</span>
             </div>
             <div id="vps-bars" class="metric-bars"></div>
             <div id="vps-meta" class="meta-grid"></div>
@@ -119,11 +200,11 @@
           </div>
 
           <div class="card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">🃏 无名杀小程序访客趋势</span>
-              <div class="seg-group" id="noname-days-toggle">
-                <button class="seg-btn active" data-days="14">14天</button>
-                <button class="seg-btn" data-days="30">30天</button>
+            <div class="card-head">
+              <span class="card-title">无名杀小程序访客趋势</span>
+              <div class="seg-group" id="noname-days-toggle" role="tablist">
+                <button class="seg-btn active" type="button" data-days="14" role="tab" aria-selected="true">14天</button>
+                <button class="seg-btn" type="button" data-days="30" role="tab" aria-selected="false">30天</button>
               </div>
             </div>
             <div id="noname-kpis" class="kpi-row"></div>
@@ -131,7 +212,7 @@
               <canvas id="noname-chart"></canvas>
               <div id="noname-chart-fallback" class="chart-fallback hidden"></div>
             </div>
-            <div class="section-head" style="margin-top: 12px">
+            <div class="section-head inset-head">
               <span class="section-title">最近访客明细</span>
             </div>
             <div id="noname-recent-list" class="list-stack"></div>
@@ -141,11 +222,11 @@
         <!-- Tab 4: 分模型 Token 账单 & 提醒日历 -->
         <section id="tab-billing" class="tab-panel">
           <div class="card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">💰 分模型 Token 账单</span>
-              <div class="seg-group" id="billing-metric-toggle">
-                <button class="seg-btn active" data-metric="usd">费用 USD</button>
-                <button class="seg-btn" data-metric="tokens">总 Token</button>
+            <div class="card-head">
+              <span class="card-title">分模型 Token 账单</span>
+              <div class="seg-group" id="billing-metric-toggle" role="tablist">
+                <button class="seg-btn active" type="button" data-metric="usd" role="tab" aria-selected="true">费用 USD</button>
+                <button class="seg-btn" type="button" data-metric="tokens" role="tab" aria-selected="false">总 Token</button>
               </div>
             </div>
             <div id="billing-kpis" class="kpi-row"></div>
@@ -153,7 +234,7 @@
               <canvas id="billing-chart"></canvas>
               <div id="billing-chart-fallback" class="chart-fallback hidden"></div>
             </div>
-            <div id="billing-models-list" class="list-stack" style="margin-top: 10px"></div>
+            <div id="billing-models-list" class="list-stack" style="margin-top: 12px"></div>
             <details class="details-box">
               <summary>查看分会话用量明细</summary>
               <div id="billing-chats-list" class="list-stack" style="margin-top: 8px"></div>
@@ -161,55 +242,64 @@
           </div>
 
           <div class="card">
-            <div class="section-head between" style="margin-top: 0">
-              <span class="section-title">⏰ 提醒日历</span>
+            <div class="card-head">
+              <span class="card-title">提醒日历</span>
               <div class="cal-nav">
-                <button id="cal-prev" class="mini-btn">◀</button>
-                <span id="cal-month-label" class="cal-month-label"></span>
-                <button id="cal-next" class="mini-btn">▶</button>
+                <button id="cal-prev" class="mini-btn icon-mini" type="button" aria-label="上个月">
+                  <svg class="i i--sm"><use href="#i-chevron-left" /></svg>
+                </button>
+                <span id="cal-month-label" class="cal-month-label tnum"></span>
+                <button id="cal-next" class="mini-btn icon-mini" type="button" aria-label="下个月">
+                  <svg class="i i--sm"><use href="#i-chevron-right" /></svg>
+                </button>
               </div>
             </div>
             <div class="cal-weekdays">
               <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
             </div>
             <div id="cal-grid" class="cal-grid"></div>
-            <div class="section-head between" style="margin-top: 12px">
+            <div class="section-head between inset-head">
               <span id="reminders-list-title" class="section-title">全部提醒</span>
-              <button id="cal-clear-filter" class="pill-btn hidden">显示全部</button>
+              <button id="cal-clear-filter" class="pill-btn hidden" type="button">显示全部</button>
             </div>
             <div id="reminders-list" class="list-stack"></div>
           </div>
         </section>
       </main>
 
-      <!-- 底部 4-Tab 导航栏 -->
-      <nav class="bottom-nav">
-        <button class="nav-btn active" data-tab="personas">
-          <span class="nav-icon">🎭</span>
-          <span class="nav-label">人格</span>
-        </button>
-        <button class="nav-btn" data-tab="dnf">
-          <span class="nav-icon">🪙</span>
-          <span class="nav-label">金价</span>
-        </button>
-        <button class="nav-btn" data-tab="monitor">
-          <span class="nav-icon">🖥️</span>
-          <span class="nav-label">监控</span>
-        </button>
-        <button class="nav-btn" data-tab="billing">
-          <span class="nav-icon">💰</span>
-          <span class="nav-label">账单</span>
-        </button>
-      </nav>
+      <!-- 底部悬浮 Liquid Glass 胶囊 Tab Bar -->
+      <div class="bottom-nav-wrap">
+        <nav class="bottom-nav glass" data-refract role="tablist" aria-label="控制台导航">
+          <button class="nav-btn active" type="button" data-tab="personas" role="tab" aria-selected="true">
+            <svg class="i nav-icon" aria-hidden="true"><use href="#i-personas" /></svg>
+            <span class="nav-label">人格</span>
+          </button>
+          <button class="nav-btn" type="button" data-tab="dnf" role="tab" aria-selected="false">
+            <svg class="i nav-icon" aria-hidden="true"><use href="#i-dnf" /></svg>
+            <span class="nav-label">金价</span>
+          </button>
+          <button class="nav-btn" type="button" data-tab="monitor" role="tab" aria-selected="false">
+            <svg class="i nav-icon" aria-hidden="true"><use href="#i-monitor" /></svg>
+            <span class="nav-label">监控</span>
+          </button>
+          <button class="nav-btn" type="button" data-tab="billing" role="tab" aria-selected="false">
+            <svg class="i nav-icon" aria-hidden="true"><use href="#i-billing" /></svg>
+            <span class="nav-label">账单</span>
+          </button>
+        </nav>
+      </div>
     </div>
 
-    <!-- 新建 / 编辑人格弹窗 -->
-    <div id="persona-modal" class="modal hidden">
+    <!-- 新建 / 编辑人格弹窗 (Liquid Glass Sheet) -->
+    <div id="persona-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="persona-modal-title">
       <div class="modal-backdrop"></div>
-      <div class="modal-sheet">
-        <div class="section-head between" style="margin-top: 0">
+      <div class="modal-sheet glass glass-text" data-refract>
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-head">
           <h3 id="persona-modal-title">新建人格</h3>
-          <button id="persona-modal-close" class="icon-btn">✕</button>
+          <button id="persona-modal-close" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="i"><use href="#i-xmark" /></svg>
+          </button>
         </div>
         <form id="persona-form" class="form-stack">
           <input type="hidden" id="persona-edit-id" />
@@ -235,13 +325,16 @@
       </div>
     </div>
 
-    <!-- 新增按人态度规则弹窗 -->
-    <div id="rule-modal" class="modal hidden">
+    <!-- 新增按人态度规则弹窗 (Liquid Glass Sheet) -->
+    <div id="rule-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rule-modal-title">
       <div class="modal-backdrop"></div>
-      <div class="modal-sheet">
-        <div class="section-head between" style="margin-top: 0">
-          <h3>新增 / 更新按人态度规则</h3>
-          <button id="rule-modal-close" class="icon-btn">✕</button>
+      <div class="modal-sheet glass glass-text" data-refract>
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-head">
+          <h3 id="rule-modal-title">按人态度规则</h3>
+          <button id="rule-modal-close" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="i"><use href="#i-xmark" /></svg>
+          </button>
         </div>
         <form id="rule-form" class="form-stack">
           <label class="field-label">
@@ -269,7 +362,7 @@
       </div>
     </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast glass glass-text hidden" role="status" aria-live="polite"></div>
 
     <script src="./app.js"></script>
   </body>
