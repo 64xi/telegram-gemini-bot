@@ -444,19 +444,19 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
             {allModels.slice(0, 6).map((m) => {
               const active = m === settingsState.model;
               return (
-                <GlassButton
+                <button
                   key={m}
-                  size="sm"
-                  variant={active ? "filled" : "glass"}
-                  className="compact-glass-pill"
+                  type="button"
+                  className={`soft-pill${active ? " active" : ""}`}
                   onClick={() => {
                     if (!active) {
+                      triggerHaptic("light");
                       void updateChatSettings({ model: m }, `模型已切换：${m}`);
                     }
                   }}
                 >
                   {m.replace(/^gemini-/, "")}
-                </GlassButton>
+                </button>
               );
             })}
           </div>
@@ -470,19 +470,19 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
             {THINKING_LEVELS.map((lv) => {
               const active = settingsState.thinkingLevel === lv.id;
               return (
-                <GlassButton
+                <button
                   key={lv.id}
-                  size="sm"
-                  variant={active ? "filled" : "glass"}
-                  className="think-glass-btn"
+                  type="button"
+                  className={`think-btn${active ? " active" : ""}`}
                   onClick={() => {
                     if (!active) {
+                      triggerHaptic("light");
                       void updateChatSettings({ thinkingLevel: lv.id }, `思考深度已设为 ${lv.label}`);
                     }
                   }}
                 >
                   {lv.label}
-                </GlassButton>
+                </button>
               );
             })}
           </div>
@@ -586,17 +586,17 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
               <div className="persona-preview">{p.prompt}</div>
               <div className="persona-actions">
                 <span className="muted-text tnum">{p.id}</span>
-                <GlassButton
-                  size="sm"
-                  variant="glass"
-                  className="mini-glass-btn"
+                <button
+                  type="button"
+                  className="mini-btn"
                   onClick={(e) => {
                     e.stopPropagation();
+                    triggerHaptic("light");
                     openPersonaSheet(p);
                   }}
                 >
                   编辑
-                </GlassButton>
+                </button>
               </div>
             </div>
           );
@@ -607,9 +607,16 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       <div className="card" style={{ marginTop: 14 }}>
         <div className="card-head">
           <span className="card-title">态度规则</span>
-          <GlassButton size="sm" variant="glass" onClick={() => setRuleSheetOpen(true)}>
+          <button
+            type="button"
+            className="soft-pill"
+            onClick={() => {
+              triggerHaptic("light");
+              setRuleSheetOpen(true);
+            }}
+          >
             添加规则
-          </GlassButton>
+          </button>
         </div>
 
         <div className="list-stack">
@@ -634,15 +641,13 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                     </div>
                     <div className="list-row-sub">{r.rule}</div>
                   </div>
-                  <GlassButton
-                    size="sm"
-                    variant="glass"
-                    destructive
-                    className="mini-glass-btn"
+                  <button
+                    type="button"
+                    className="mini-btn destructive"
                     onClick={() => void handleDeleteRule(r.userId)}
                   >
                     删除
-                  </GlassButton>
+                  </button>
                 </div>
               );
             })

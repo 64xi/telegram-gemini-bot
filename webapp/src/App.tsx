@@ -342,9 +342,9 @@ export function App() {
 
       {toastMsg && (
         <div className="toast-wrap" role="status" aria-live="polite">
-          <GlassCard padding="10px 18px" radius="999px" className="toast-card">
+          <div className="toast-pill">
             <span className="toast-text">{toastMsg}</span>
-          </GlassCard>
+          </div>
         </div>
       )}
     </div>

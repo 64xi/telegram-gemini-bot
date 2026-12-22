@@ -139,26 +139,24 @@ export function DnfTab({ data, theme, onUpdate, onToast }: DnfTabProps) {
         </div>
 
         <div className="pill-wrap">
-          <GlassButton
-            size="sm"
-            variant={allActive ? "filled" : "glass"}
-            className="compact-glass-pill"
+          <button
+            type="button"
+            className={`soft-pill${allActive ? " active" : ""}`}
             onClick={() => toggleRegion("all")}
           >
             全部跨区
-          </GlassButton>
+          </button>
           {data.regions.map((r) => {
             const active = !allActive && selectedRegions.includes(r.id);
             return (
-              <GlassButton
+              <button
                 key={r.id}
-                size="sm"
-                variant={active ? "filled" : "glass"}
-                className="compact-glass-pill"
+                type="button"
+                className={`soft-pill${active ? " active" : ""}`}
                 onClick={() => toggleRegion(r.id)}
               >
                 {r.name}
-              </GlassButton>
+              </button>
             );
           })}
         </div>

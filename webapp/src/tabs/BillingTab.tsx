@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { GlassButton, GlassSegmented } from "@zakisheriff/liquid-glass";
+import { GlassSegmented } from "@zakisheriff/liquid-glass";
 import type { ChartConfiguration } from "chart.js";
 import { apiRequest, formatCompactNum, formatUsd, PALETTE, triggerHaptic } from "../api";
 import { Avatar } from "../components/Avatar";
@@ -230,23 +230,25 @@ export function BillingTab({
         <div className="card-head">
           <span className="card-title">提醒日历</span>
           <div className="cal-nav">
-            <GlassButton
-              size="sm"
-              variant="glass"
-              icon={<ChevronLeftIcon size={16} />}
+            <button
+              type="button"
+              className="mini-btn icon-mini"
               aria-label="上个月"
               onClick={() => stepMonth(-1)}
-            />
+            >
+              <ChevronLeftIcon size={16} />
+            </button>
             <span className="cal-month-label tnum">
               {calYear}年{m1}月
             </span>
-            <GlassButton
-              size="sm"
-              variant="glass"
-              icon={<ChevronRightIcon size={16} />}
+            <button
+              type="button"
+              className="mini-btn icon-mini"
               aria-label="下个月"
               onClick={() => stepMonth(1)}
-            />
+            >
+              <ChevronRightIcon size={16} />
+            </button>
           </div>
         </div>
 
@@ -296,9 +298,9 @@ export function BillingTab({
               : `全部提醒（${reminders.length}）`}
           </span>
           {selectedDate && (
-            <GlassButton size="sm" variant="glass" onClick={() => setSelectedDate(null)}>
+            <button type="button" className="soft-pill" onClick={() => setSelectedDate(null)}>
               显示全部
-            </GlassButton>
+            </button>
           )}
         </div>
 
@@ -317,15 +319,13 @@ export function BillingTab({
                       {targetName ? ` · ${targetName}` : ""}
                     </div>
                   </div>
-                  <GlassButton
-                    size="sm"
-                    variant="glass"
-                    destructive
-                    className="mini-glass-btn"
+                  <button
+                    type="button"
+                    className="mini-btn destructive"
                     onClick={() => void handleDeleteReminder(it.id)}
                   >
                     删除
-                  </GlassButton>
+                  </button>
                 </div>
               );
             })
