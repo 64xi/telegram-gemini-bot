@@ -190,7 +190,12 @@ function resolveDefaultPublicDir(): string {
   return path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "public", "webapp");
 }
 
-function serveStaticFile(res: ServerResponse, publicDir: string, reqPath: string): void {
+function serveStaticFile(
+  res: ServerResponse,
+  publicDir: string,
+  reqPath: string,
+  assetVersion: string
+): void {
   const cleanPath = reqPath === "/" || reqPath === "" ? "/index.html" : reqPath;
   if (cleanPath.includes("\0")) {
     sendJson(res, 400, { ok: false, error: "Invalid path" });
@@ -214,10 +219,19 @@ function serveStaticFile(res: ServerResponse, publicDir: string, reqPath: string
 
   const ext = path.extname(fullPath).toLowerCase();
   const contentType = MIME_MAP[ext] ?? "application/octet-stream";
-  const content = fs.readFileSync(fullPath);
+  let content: Buffer | string = fs.readFileSync(fullPath);
+
+  // 为 index.html 中的静态资源自动附加启动版本号，彻底防止 Cloudflare / iOS WebView 缓存旧版 JS/CSS
+  if (ext === ".html") {
+    content = content
+      .toString("utf8")
+      .replace(/(href|src)="\.\/(styles\.css|app\.js)(?:\?[^"]*)?"/g, `$1="./$2?v=${assetVersion}"`);
+  }
+
   res.writeHead(200, {
     "Content-Type": contentType,
-    "Cache-Control": "no-cache",
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    Pragma: "no-cache",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   });
@@ -227,6 +241,7 @@ function serveStaticFile(res: ServerResponse, publicDir: string, reqPath: string
 export function createWebappServer(deps: WebappServerDependencies): Server {
   const { config, store, personas, reminders, vps, dnfGold, dnfHistory } = deps;
   const publicDir = path.resolve(deps.publicDir ?? resolveDefaultPublicDir());
+  const assetVersion = String(Date.now());
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -673,7 +688,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
 
       // 静态前端托管（GET / HEAD）
       if (method === "GET" || method === "HEAD") {
-        serveStaticFile(res, publicDir, pathname);
+        serveStaticFile(res, publicDir, pathname, assetVersion);
         return;
       }
 

@@ -3371,10 +3371,14 @@ describe("StickerCatalog & intent utilities", () => {
       const healthRes = await fetch(`${baseUrl}/api/health`);
       expect(healthRes.status).toBe(200);
 
-      // 2. 静态首页可加载；未携带凭证 401；非管理员 403
+      // 2. 静态首页可加载（含防缓存版本号）；未携带凭证 401；非管理员 403
       const htmlRes = await fetch(`${baseUrl}/`);
       expect(htmlRes.status).toBe(200);
-      expect(await htmlRes.text()).toContain("Gemini Bot 管理员控制台");
+      expect(htmlRes.headers.get("cache-control")).toContain("no-store");
+      const htmlBody = await htmlRes.text();
+      expect(htmlBody).toContain("Gemini Bot 管理员控制台");
+      expect(htmlBody).toMatch(/app\.js\?v=\d+/);
+      expect(htmlBody).toMatch(/styles\.css\?v=\d+/);
 
       expect((await fetch(`${baseUrl}/api/personas`)).status).toBe(401);
       expect((await fetch(`${baseUrl}/api/personas`, { headers: userHeaders })).status).toBe(403);
