@@ -1,12 +1,12 @@
 import { useMemo, useState } from "react";
 import {
-  GlassButton,
-  GlassInput,
-  GlassMenu,
-  GlassSegmented,
-  GlassSheet,
-  GlassSwitch,
-} from "@zakisheriff/liquid-glass";
+  LiquidButton,
+  LiquidInput,
+  LiquidMenu,
+  LiquidSegmented,
+  LiquidSheet,
+  LiquidSwitch,
+} from "../components/LiquidUI";
 import { apiRequest, avatarColor, firstChar, triggerHaptic } from "../api";
 import { Avatar } from "../components/Avatar";
 import { ChevronDownIcon, PlusIcon, SparklesIcon } from "../components/Icons";
@@ -391,7 +391,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
 
       {hasBothChannels && (
         <div className="channel-bar">
-          <GlassSegmented
+          <LiquidSegmented
             className="full-segmented"
             aria-label="会话通道"
             options={["Business 对话", "私聊 Bot"]}
@@ -422,11 +422,9 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
               </div>
               <div className="model-current-val tnum">{settingsState.model}</div>
             </div>
-            <GlassMenu
+            <LiquidMenu
               icon={<ChevronDownIcon size={17} />}
               aria-label="选择模型"
-              align="end"
-              size="sm"
               width={250}
               items={allModels.map((m) => ({
                 label: m,
@@ -493,10 +491,11 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
         <div className="switch-list">
           <div className="switch-row">
             <span className="switch-label">联网搜索</span>
-            <GlassSwitch
+            <LiquidSwitch
               checked={settingsState.searchEnabled}
               aria-label="联网搜索"
               onChange={(checked) => {
+                triggerHaptic("light");
                 void updateChatSettings(
                   { searchEnabled: checked },
                   checked ? "已开启 Google 联网搜索" : "已关闭联网搜索"
@@ -506,10 +505,11 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
           </div>
           <div className="switch-row">
             <span className="switch-label">表情贴纸</span>
-            <GlassSwitch
+            <LiquidSwitch
               checked={settingsState.stickerEnabled}
               aria-label="表情贴纸"
               onChange={(checked) => {
+                triggerHaptic("light");
                 void updateChatSettings(
                   { stickerEnabled: checked },
                   checked ? "已开启表情包功能" : "已关闭表情包功能"
@@ -523,14 +523,14 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       {/* 人格库 */}
       <div className="section-head between">
         <span className="section-title">人格库</span>
-        <GlassButton
+        <LiquidButton
           size="sm"
           variant="filled"
           icon={<PlusIcon size={15} />}
           onClick={() => openPersonaSheet(null)}
         >
           新建人格
-        </GlassButton>
+        </LiquidButton>
       </div>
 
       <div className="persona-grid">
@@ -655,8 +655,8 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
         </div>
       </div>
 
-      {/* 新建 / 编辑人格 GlassSheet */}
-      <GlassSheet
+      {/* 新建 / 编辑人格 Sheet */}
+      <LiquidSheet
         open={personaSheetOpen}
         onClose={() => setPersonaSheetOpen(false)}
         aria-label={editingPersona ? `编辑人格：${editingPersona.name}` : "新建人格"}
@@ -666,7 +666,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
             {editingPersona ? `编辑人格：${editingPersona.name}` : "新建人格"}
           </h3>
           <form className="form-stack" onSubmit={handleSavePersona}>
-            <GlassInput
+            <LiquidInput
               label="人格名称"
               placeholder="例如：毒舌闺蜜、猫娘"
               maxLength={24}
@@ -688,7 +688,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
             </label>
             <div className="modal-actions">
               {editingPersona && (
-                <GlassButton
+                <LiquidButton
                   type="button"
                   destructive
                   variant="glass"
@@ -696,18 +696,18 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                   onClick={() => void handleDeletePersona()}
                 >
                   删除人格
-                </GlassButton>
+                </LiquidButton>
               )}
-              <GlassButton type="submit" variant="filled" disabled={savingPersona}>
+              <LiquidButton type="submit" variant="filled" disabled={savingPersona}>
                 {savingPersona ? "保存中..." : "保存"}
-              </GlassButton>
+              </LiquidButton>
             </div>
           </form>
         </div>
-      </GlassSheet>
+      </LiquidSheet>
 
-      {/* 新增态度规则 GlassSheet */}
-      <GlassSheet
+      {/* 新增态度规则 Sheet */}
+      <LiquidSheet
         open={ruleSheetOpen}
         onClose={() => setRuleSheetOpen(false)}
         aria-label="添加态度规则"
@@ -715,7 +715,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
         <div className="sheet-inner">
           <h3 className="sheet-title">添加态度规则</h3>
           <form className="form-stack" onSubmit={handleSaveRule}>
-            <GlassInput
+            <LiquidInput
               label="目标 User ID"
               type="number"
               placeholder="例如：123456789"
@@ -723,7 +723,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
               onChange={(e) => setRuleUid(e.target.value)}
               required
             />
-            <GlassInput
+            <LiquidInput
               label="备注昵称（可选）"
               placeholder="例如：小美 / 主人"
               maxLength={40}
@@ -743,13 +743,13 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
               />
             </label>
             <div className="modal-actions">
-              <GlassButton type="submit" variant="filled" disabled={savingRule}>
+              <LiquidButton type="submit" variant="filled" disabled={savingRule}>
                 {savingRule ? "保存中..." : "保存规则"}
-              </GlassButton>
+              </LiquidButton>
             </div>
           </form>
         </div>
-      </GlassSheet>
+      </LiquidSheet>
     </div>
   );
 }

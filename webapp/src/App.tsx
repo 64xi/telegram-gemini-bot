@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GlassButton, GlassCard, GlassNav } from "@zakisheriff/liquid-glass";
+import { LiquidButton, LiquidNav } from "./components/LiquidUI";
 import {
   apiRequest,
   applyTelegramTheme,
@@ -246,13 +246,13 @@ export function App() {
   if (authError) {
     return (
       <div className="auth-gate">
-        <GlassCard className="auth-card" padding="32px 24px" radius="26px">
+        <div className="auth-card lq-glass">
           <div className="auth-icon-wrap">
             <LockIcon size={28} />
           </div>
           <h2>仅限管理员在 Telegram 内打开</h2>
           <p>{authError}</p>
-        </GlassCard>
+        </div>
       </div>
     );
   }
@@ -272,7 +272,7 @@ export function App() {
           <span className="top-title">{TAB_TITLES[activeTab]}</span>
           <span className="top-sub">{adminSubtitle}</span>
         </div>
-        <GlassButton
+        <LiquidButton
           size="sm"
           variant="glass"
           icon={<RefreshIcon size={18} className={refreshing ? "spinning-svg" : undefined} />}
@@ -331,7 +331,7 @@ export function App() {
       </main>
 
       <div className="bottom-nav-wrap">
-        <GlassNav
+        <LiquidNav
           className="floating-glass-nav"
           aria-label="控制台导航"
           items={navItems}

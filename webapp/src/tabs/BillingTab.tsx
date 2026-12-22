@@ -1,10 +1,10 @@
 import { useMemo, useState } from "react";
-import { GlassSegmented } from "@zakisheriff/liquid-glass";
 import type { ChartConfiguration } from "chart.js";
 import { apiRequest, formatCompactNum, formatUsd, PALETTE, triggerHaptic } from "../api";
 import { Avatar } from "../components/Avatar";
 import { ChartCanvas } from "../components/ChartCanvas";
 import { ChevronLeftIcon, ChevronRightIcon } from "../components/Icons";
+import { LiquidSegmented } from "../components/LiquidUI";
 import type { BillingSummaryPayload, ReminderEntry, RemindersPayload } from "../types";
 
 interface BillingTabProps {
@@ -142,7 +142,7 @@ export function BillingTab({
       <div className="card">
         <div className="card-head">
           <span className="card-title">模型账单</span>
-          <GlassSegmented
+          <LiquidSegmented
             size="sm"
             aria-label="账单维度"
             options={["费用 USD", "总 Token"]}

@@ -1,8 +1,8 @@
 import { useMemo } from "react";
-import { GlassSegmented } from "@zakisheriff/liquid-glass";
 import type { ChartConfiguration } from "chart.js";
 import { formatBytes, formatDuration, triggerHaptic } from "../api";
 import { ChartCanvas } from "../components/ChartCanvas";
+import { LiquidSegmented } from "../components/LiquidUI";
 import type { NonameTrendsPayload, VpsMetricsPayload } from "../types";
 
 interface MonitorTabProps {
@@ -204,7 +204,7 @@ export function MonitorTab({
       <div className="card">
         <div className="card-head">
           <span className="card-title">无名杀访客</span>
-          <GlassSegmented
+          <LiquidSegmented
             size="sm"
             aria-label="统计天数"
             options={["14天", "30天"]}

@@ -12,7 +12,6 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          "vendor-glass": ["@zakisheriff/liquid-glass"],
           "vendor-charts": ["chart.js"],
         },
       },

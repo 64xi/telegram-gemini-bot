@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
-import { GlassButton, GlassSegmented } from "@zakisheriff/liquid-glass";
 import type { ChartConfiguration } from "chart.js";
 import { apiRequest, PALETTE, triggerHaptic } from "../api";
 import { ChartCanvas } from "../components/ChartCanvas";
+import { LiquidButton, LiquidSegmented } from "../components/LiquidUI";
 import type { DnfHistoryPayload } from "../types";
 
 interface DnfTabProps {
@@ -115,13 +115,13 @@ export function DnfTab({ data, theme, onUpdate, onToast }: DnfTabProps) {
       <div className="card">
         <div className="card-head">
           <span className="card-title">30 天金价走势</span>
-          <GlassButton size="sm" variant="filled" disabled={sampling} onClick={() => void handleSample()}>
+          <LiquidButton size="sm" variant="filled" disabled={sampling} onClick={() => void handleSample()}>
             {sampling ? "采集中..." : "立即采样"}
-          </GlassButton>
+          </LiquidButton>
         </div>
 
         <div className="toolbar-row">
-          <GlassSegmented
+          <LiquidSegmented
             size="sm"
             aria-label="金价纵轴指标"
             options={["元 / 1亿", "万 / 元"]}
