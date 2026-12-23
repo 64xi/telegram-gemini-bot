@@ -3155,6 +3155,31 @@ describe("StickerCatalog & intent utilities", () => {
     expect(json).toContain('{"tag":"strong","children":["韩服："]}');
     expect(json).toContain("https://wsrv.nl/?url=");
     expect(json).toContain("https://mp.weixin.qq.com/s/node_test");
+
+    // 兼容壹伴/秀米等 <section> 深度嵌套正文 + 结尾仅有 1 个 <p> 的公众号排版，绝不丢失正文
+    const sectionArticle = parseWechatArticleHtml(
+      `<html><body>
+        <h1 id="activity-name">策划回应：秘宝补偿</h1>
+        <a id="js_name">红发专栏</a>
+        <div id="js_content">
+          <section data-mpa-powered-by="yiban.io"><section style="text-align: center;"><section><span style="color: rgb(255,255,255);"><strong><em>回应</em></strong></span></section></section></section>
+          <section><span>勇士们好，社区讨论我们一直在关注。</span></section>
+          <section><span style="color: rgb(0, 82, 255); font-weight: bold;">&nbsp;一、登仙录体验优化 接下来会做这些调整：&nbsp;</span></section>
+          <section><span style="text-decoration: underline;">&nbsp;2、奖励投放调整：100%必出普通拍卖；</span><span>个人结算保底史诗。</span></section>
+          <section><img data-src="https://mmbiz.qpic.cn/mmbiz_png/sec_pic/640" /></section>
+          <p><strong>结尾吐槽一句。</strong></p>
+        </div>
+      </body></html>`,
+      "https://mp.weixin.qq.com/s/section_test"
+    );
+    const secNodes = wechatArticleToTelegraphNodes(sectionArticle);
+    const secJson = JSON.stringify(secNodes);
+    expect(secJson).toContain("勇士们好，社区讨论我们一直在关注。");
+    expect(secJson).toContain('{"tag":"h4","children":["一、登仙录体验优化 接下来会做这些调整："]}');
+    expect(secJson).toContain('{"tag":"u","children":["2、奖励投放调整：100%必出普通拍卖；"]}');
+    expect(secJson).toContain("个人结算保底史诗。");
+    expect(secJson).toContain("sec_pic");
+    expect(secJson).toContain("结尾吐槽一句。");
   });
 
   it("verifies Telegram WebApp initData HMAC-SHA256 signatures (valid, expired, tampered, non-admin)", () => {
