@@ -1,12 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  AppRoot,
-  IconButton,
-  Placeholder,
-  Snackbar,
-  Spinner,
-  Tabbar,
-} from "@telegram-apps/telegram-ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   apiRequest,
   applyTelegramTheme,
@@ -25,6 +17,7 @@ import {
   TrendIcon,
   WalletIcon,
 } from "./components/Icons";
+import { LiquidButton, LiquidNav, LiquidToast, type LiquidNavItem } from "./components/LiquidUI";
 import { BillingTab } from "./tabs/BillingTab";
 import { DnfTab } from "./tabs/DnfTab";
 import { ModelTab } from "./tabs/ModelTab";
@@ -44,6 +37,9 @@ type AdminTabKey = "personas" | "dnf" | "monitor" | "billing";
 type UserTabKey = "model" | "dnf";
 type TabKey = AdminTabKey | UserTabKey;
 
+const ADMIN_TAB_KEYS: AdminTabKey[] = ["personas", "dnf", "monitor", "billing"];
+const USER_TAB_KEYS: UserTabKey[] = ["model", "dnf"];
+
 const TAB_TITLES: Record<TabKey, string> = {
   personas: "人格管理",
   model: "模型设置",
@@ -51,11 +47,6 @@ const TAB_TITLES: Record<TabKey, string> = {
   monitor: "系统监控",
   billing: "账单与提醒",
 };
-
-interface ToastState {
-  id: number;
-  text: string;
-}
 
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => detectTheme());
@@ -73,12 +64,21 @@ export function App() {
   const [billingData, setBillingData] = useState<BillingSummaryPayload | null>(null);
   const [remindersData, setRemindersData] = useState<RemindersPayload | null>(null);
 
-  const [toast, setToast] = useState<ToastState | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const isAdmin = meData?.role === "admin";
+  const tabKeys: TabKey[] = isAdmin ? ADMIN_TAB_KEYS : USER_TAB_KEYS;
 
-  const showToast = useCallback((text: string) => {
-    setToast({ id: Date.now(), text });
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 2200);
   }, []);
 
   const handleRequestError = useCallback(
@@ -205,8 +205,8 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [ready, isAdmin, activeTab]);
 
-  const handleSelectTab = (next: TabKey) => {
-    if (next === activeTab) return;
+  const handleSelectTab = (index: number) => {
+    const next = tabKeys[index] ?? tabKeys[0];
     triggerHaptic("light");
     setActiveTab(next);
     void loadActiveTab(next, false);
@@ -232,18 +232,42 @@ export function App() {
     }
   };
 
-  const tabMeta = useMemo(() => {
+  const navItems = useMemo<LiquidNavItem[]>(() => {
     if (isAdmin) {
       return [
-        { key: "personas" as TabKey, text: "人格", icon: SparklesIcon },
-        { key: "dnf" as TabKey, text: "金价", icon: TrendIcon },
-        { key: "monitor" as TabKey, text: "监控", icon: ActivityIcon },
-        { key: "billing" as TabKey, text: "账单", icon: WalletIcon },
+        {
+          label: "人格",
+          icon: <SparklesIcon size={21} />,
+          activeIcon: <SparklesIcon size={21} filled />,
+        },
+        {
+          label: "金价",
+          icon: <TrendIcon size={21} />,
+          activeIcon: <TrendIcon size={21} filled />,
+        },
+        {
+          label: "监控",
+          icon: <ActivityIcon size={21} />,
+          activeIcon: <ActivityIcon size={21} filled />,
+        },
+        {
+          label: "账单",
+          icon: <WalletIcon size={21} />,
+          activeIcon: <WalletIcon size={21} filled />,
+        },
       ];
     }
     return [
-      { key: "model" as TabKey, text: "模型", icon: SlidersIcon },
-      { key: "dnf" as TabKey, text: "金价", icon: TrendIcon },
+      {
+        label: "模型",
+        icon: <SlidersIcon size={21} />,
+        activeIcon: <SlidersIcon size={21} filled />,
+      },
+      {
+        label: "金价",
+        icon: <TrendIcon size={21} />,
+        activeIcon: <TrendIcon size={21} filled />,
+      },
     ];
   }, [isAdmin]);
 
@@ -256,131 +280,115 @@ export function App() {
     return `${name}${handle}`;
   }, [meData, isAdmin]);
 
+  if (authError) {
+    return (
+      <div className="auth-gate">
+        <div className="auth-card lq-glass">
+          <div className="auth-icon-wrap">
+            <LockIcon size={28} />
+          </div>
+          <h2>仅限授权用户在 Telegram 内打开</h2>
+          <p>{authError}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!ready || !meData || (isAdmin && !personasData)) {
+    return (
+      <div className="auth-gate">
+        <div className="loading-pill">正在加载面板...</div>
+      </div>
+    );
+  }
+
+  const activeNavIndex = Math.max(0, tabKeys.indexOf(activeTab));
+
   return (
-    <AppRoot appearance={theme} className="tgui-app-root">
-      {authError ? (
-        <div className="center-screen">
-          <Placeholder
-            header="仅限授权用户在 Telegram 内打开"
-            description={authError}
-          >
-            <div className="auth-icon-wrap">
-              <LockIcon size={32} />
-            </div>
-          </Placeholder>
+    <div className="app-shell">
+      <header className="top-bar">
+        <div className="top-bar-left">
+          <span className="top-title">{TAB_TITLES[activeTab]}</span>
+          <span className="top-sub">{headerSubtitle}</span>
         </div>
-      ) : !ready || !meData || (isAdmin && !personasData) ? (
-        <div className="center-screen">
-          <Spinner size="l" />
-        </div>
-      ) : (
-        <div className="app-shell">
-          <header className="top-bar">
-            <div className="top-bar-left">
-              <span className="top-title">{TAB_TITLES[activeTab]}</span>
-              <span className="top-sub">{headerSubtitle}</span>
-            </div>
-            <IconButton
-              mode="bezeled"
-              size="s"
-              aria-label="刷新当前页"
-              onClick={() => void handleRefresh()}
-            >
-              <RefreshIcon size={18} className={refreshing ? "spinning-svg" : undefined} />
-            </IconButton>
-          </header>
+        <LiquidButton
+          size="sm"
+          variant="glass"
+          icon={<RefreshIcon size={18} className={refreshing ? "spinning-svg" : undefined} />}
+          aria-label="刷新当前页"
+          onClick={() => void handleRefresh()}
+        />
+      </header>
+      <div className="scroll-edge" aria-hidden="true" />
 
-          <main className="main-content">
-            {isAdmin && activeTab === "personas" && personasData && (
-              <PersonasTab data={personasData} onReload={loadPersonas} onToast={showToast} />
-            )}
+      <main className="main-content">
+        {isAdmin && activeTab === "personas" && personasData && (
+          <PersonasTab data={personasData} onReload={loadPersonas} onToast={showToast} />
+        )}
 
-            {!isAdmin && activeTab === "model" && (
-              <ModelTab
-                me={meData}
-                onReload={async (force) => {
-                  await loadMe(force);
-                }}
-                onToast={showToast}
-              />
-            )}
+        {!isAdmin && activeTab === "model" && (
+          <ModelTab
+            me={meData}
+            onReload={async (force) => {
+              await loadMe(force);
+            }}
+            onToast={showToast}
+          />
+        )}
 
-            {activeTab === "dnf" &&
-              (dnfData ? (
-                <DnfTab
-                  data={dnfData}
-                  theme={theme}
-                  canSample={isAdmin}
-                  onUpdate={setDnfData}
-                  onToast={showToast}
-                />
-              ) : (
-                <div className="tab-loading">
-                  <Spinner size="m" />
-                </div>
-              ))}
+        {activeTab === "dnf" &&
+          (dnfData ? (
+            <DnfTab
+              data={dnfData}
+              theme={theme}
+              canSample={isAdmin}
+              onUpdate={setDnfData}
+              onToast={showToast}
+            />
+          ) : (
+            <div className="loading-card">正在加载金价数据...</div>
+          ))}
 
-            {isAdmin &&
-              activeTab === "monitor" &&
-              (vpsData && nonameData ? (
-                <MonitorTab
-                  vpsData={vpsData}
-                  nonameData={nonameData}
-                  nonameDays={nonameDays}
-                  theme={theme}
-                  onChangeNonameDays={(d) => void handleChangeNonameDays(d)}
-                />
-              ) : (
-                <div className="tab-loading">
-                  <Spinner size="m" />
-                </div>
-              ))}
+        {isAdmin &&
+          activeTab === "monitor" &&
+          (vpsData && nonameData ? (
+            <MonitorTab
+              vpsData={vpsData}
+              nonameData={nonameData}
+              nonameDays={nonameDays}
+              theme={theme}
+              onChangeNonameDays={(d) => void handleChangeNonameDays(d)}
+            />
+          ) : (
+            <div className="loading-card">正在采集监控数据...</div>
+          ))}
 
-            {isAdmin &&
-              activeTab === "billing" &&
-              (billingData && remindersData ? (
-                <BillingTab
-                  billingData={billingData}
-                  remindersData={remindersData}
-                  theme={theme}
-                  onRemindersChange={setRemindersData}
-                  onToast={showToast}
-                />
-              ) : (
-                <div className="tab-loading">
-                  <Spinner size="m" />
-                </div>
-              ))}
-          </main>
+        {isAdmin &&
+          activeTab === "billing" &&
+          (billingData && remindersData ? (
+            <BillingTab
+              billingData={billingData}
+              remindersData={remindersData}
+              theme={theme}
+              onRemindersChange={setRemindersData}
+              onToast={showToast}
+            />
+          ) : (
+            <div className="loading-card">正在加载账单与提醒...</div>
+          ))}
+      </main>
 
-          <Tabbar className="app-tabbar">
-            {tabMeta.map(({ key, text, icon: Icon }) => {
-              const selected = activeTab === key;
-              return (
-                <Tabbar.Item
-                  key={key}
-                  text={text}
-                  selected={selected}
-                  onClick={() => handleSelectTab(key)}
-                >
-                  <Icon size={24} filled={selected} />
-                </Tabbar.Item>
-              );
-            })}
-          </Tabbar>
+      <div className="bottom-nav-wrap">
+        <LiquidNav
+          className={isAdmin ? "floating-glass-nav" : "floating-glass-nav compact-nav"}
+          aria-label="控制台导航"
+          items={navItems}
+          activeIndex={activeNavIndex}
+          onChange={handleSelectTab}
+        />
+      </div>
 
-          {toast && (
-            <Snackbar
-              key={toast.id}
-              className="app-snackbar"
-              duration={2200}
-              onClose={() => setToast(null)}
-            >
-              {toast.text}
-            </Snackbar>
-          )}
-        </div>
-      )}
-    </AppRoot>
+      <LiquidToast message={toastMsg} />
+    </div>
   );
 }

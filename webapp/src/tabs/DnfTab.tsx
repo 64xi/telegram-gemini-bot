@@ -1,15 +1,8 @@
 import { useMemo, useState } from "react";
 import type { ChartConfiguration } from "chart.js";
-import {
-  Badge,
-  Button,
-  Chip,
-  List,
-  Section,
-  SegmentedControl,
-} from "@telegram-apps/telegram-ui";
 import { apiRequest, PALETTE, triggerHaptic } from "../api";
 import { ChartCanvas } from "../components/ChartCanvas";
+import { LiquidButton, LiquidSegmented } from "../components/LiquidUI";
 import type { DnfHistoryPayload } from "../types";
 
 interface DnfTabProps {
@@ -55,9 +48,9 @@ export function DnfTab({ data, theme, canSample = true, onUpdate, onToast }: Dnf
 
   const chartConfig = useMemo<ChartConfiguration>(() => {
     const isDark = theme === "dark";
-    const text = isDark ? "#FFFFFF" : "#000000";
-    const hint = isDark ? "#AAAAAA" : "#707579";
-    const grid = isDark ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.08)";
+    const text = isDark ? "#F5F5F7" : "#1D1D1F";
+    const hint = isDark ? "#9B9BA3" : "#6E6E73";
+    const grid = isDark ? "rgba(255,255,255,0.10)" : "rgba(60,60,67,0.12)";
     const labels = data.dates.map((dt) => dt.slice(5));
 
     const datasets = visibleRegions.map((region, idx) => {
@@ -119,125 +112,101 @@ export function DnfTab({ data, theme, canSample = true, onUpdate, onToast }: Dnf
   };
 
   return (
-    <List className="tab-stack tgui-list">
-      <Section
-        header={
-          <div className="section-header-row">
-            <span>30 天金价走势</span>
-            {canSample && (
-              <Button
-                size="s"
-                mode="filled"
-                className="compact-btn"
-                loading={sampling}
-                disabled={sampling}
-                onClick={() => void handleSample()}
-              >
-                立即采样
-              </Button>
-            )}
-          </div>
-        }
-        footer={
-          data.updatedAt
-            ? `更新：${new Date(data.updatedAt).toLocaleString("zh-CN", { hour12: false })}`
-            : "暂无采样"
-        }
-      >
-        <div className="section-pad stack-gap">
-          <SegmentedControl>
-            <SegmentedControl.Item
-              selected={metric === "yuan"}
-              onClick={() => {
-                triggerHaptic("light");
-                setMetric("yuan");
-              }}
-            >
-              元 / 1亿
-            </SegmentedControl.Item>
-            <SegmentedControl.Item
-              selected={metric === "scale"}
-              onClick={() => {
-                triggerHaptic("light");
-                setMetric("scale");
-              }}
-            >
-              万 / 元
-            </SegmentedControl.Item>
-          </SegmentedControl>
-
-          <div className="chip-wrap">
-            <Chip
-              mode={allActive ? "elevated" : "mono"}
-              className={allActive ? "tgui-chip-active" : "tgui-chip"}
-              onClick={() => toggleRegion("all")}
-            >
-              全部跨区
-            </Chip>
-            {data.regions.map((r) => {
-              const active = !allActive && selectedRegions.includes(r.id);
-              return (
-                <Chip
-                  key={r.id}
-                  mode={active ? "elevated" : "mono"}
-                  className={active ? "tgui-chip-active" : "tgui-chip"}
-                  onClick={() => toggleRegion(r.id)}
-                >
-                  {r.name}
-                </Chip>
-              );
-            })}
-          </div>
-
-          {hasAnyPoint ? (
-            <ChartCanvas config={chartConfig} />
-          ) : (
-            <div className="chart-fallback">
-              {canSample
-                ? "暂无近 30 天采样数据，点击「立即采样」获取全跨区实时金价。"
-                : "暂无近 30 天采样数据，请稍后再查看。"}
-            </div>
+    <div className="tab-stack">
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">30 天金价走势</span>
+          {canSample && (
+            <LiquidButton size="sm" variant="filled" disabled={sampling} onClick={() => void handleSample()}>
+              {sampling ? "采集中..." : "立即采样"}
+            </LiquidButton>
           )}
         </div>
-      </Section>
 
-      <div>
-        <div className="section-bar">
-          <span className="section-label">各大区报价</span>
+        <div className="toolbar-row">
+          <LiquidSegmented
+            size="sm"
+            aria-label="金价纵轴指标"
+            options={["元 / 1亿", "万 / 元"]}
+            value={metric === "yuan" ? 0 : 1}
+            onChange={(idx) => {
+              triggerHaptic("light");
+              setMetric(idx === 0 ? "yuan" : "scale");
+            }}
+          />
+          <span className="muted-text tnum">
+            {data.updatedAt
+              ? `更新：${new Date(data.updatedAt).toLocaleString("zh-CN", { hour12: false })}`
+              : "暂无采样"}
+          </span>
         </div>
-        <div className="dnf-cards">
-          {visibleRegions.map((r) => {
-            const latest = r.latest;
-            const nearBottom =
-              latest &&
-              r.minYuanPer100m !== null &&
-              r.points.length >= 2 &&
-              latest.yuanPer100m <= r.minYuanPer100m * 1.015;
+
+        <div className="pill-wrap">
+          <button
+            type="button"
+            className={`soft-pill${allActive ? " active" : ""}`}
+            onClick={() => toggleRegion("all")}
+          >
+            全部跨区
+          </button>
+          {data.regions.map((r) => {
+            const active = !allActive && selectedRegions.includes(r.id);
             return (
-              <div key={r.id} className="dnf-card">
-                <div className="dnf-card-head">
-                  <strong>{r.name}</strong>
-                  {nearBottom && (
-                    <Badge type="number" mode="secondary" className="low-badge">
-                      近30日低点
-                    </Badge>
-                  )}
-                </div>
-                <div className="dnf-price-main tnum">
-                  {latest ? `¥${latest.yuanPer100m.toFixed(2)} / 亿` : "--"}
-                </div>
-                <div className="dnf-price-sub tnum">
-                  {latest ? `买 1:${latest.scaleWanPerYuan.toFixed(2)} 万/元` : "尚未采样"}
-                </div>
-                <div className="dnf-price-sub tnum">
-                  30日：低 ¥{r.minYuanPer100m ?? "--"} · 均 ¥{r.avgYuanPer100m ?? "--"} · 高 ¥
-                  {r.maxYuanPer100m ?? "--"}
-                </div>
-              </div>
+              <button
+                key={r.id}
+                type="button"
+                className={`soft-pill${active ? " active" : ""}`}
+                onClick={() => toggleRegion(r.id)}
+              >
+                {r.name}
+              </button>
             );
           })}
         </div>
+
+        {hasAnyPoint ? (
+          <ChartCanvas config={chartConfig} />
+        ) : (
+          <div className="chart-fallback">
+            {canSample
+              ? "暂无近 30 天采样数据，点击右上角「立即采样」即可获取全跨区实时金价。"
+              : "暂无近 30 天采样数据，请稍后再查看。"}
+          </div>
+        )}
       </div>
-    </List>
+
+      <div className="section-head">
+        <span className="section-title">各大区报价</span>
+      </div>
+
+      <div className="dnf-cards">
+        {visibleRegions.map((r) => {
+          const latest = r.latest;
+          const nearBottom =
+            latest &&
+            r.minYuanPer100m !== null &&
+            r.points.length >= 2 &&
+            latest.yuanPer100m <= r.minYuanPer100m * 1.015;
+          return (
+            <div key={r.id} className="dnf-card">
+              <div className="dnf-card-head">
+                <strong>{r.name}</strong>
+                {nearBottom && <span className="badge low-badge">近30日低点</span>}
+              </div>
+              <div className="dnf-price-main tnum">
+                {latest ? `¥${latest.yuanPer100m.toFixed(2)} / 亿` : "--"}
+              </div>
+              <div className="dnf-price-sub tnum">
+                {latest ? `买 1:${latest.scaleWanPerYuan.toFixed(2)} 万/元` : "尚未采样"}
+              </div>
+              <div className="dnf-price-sub tnum">
+                30日：低 ¥{r.minYuanPer100m ?? "--"} · 均 ¥{r.avgYuanPer100m ?? "--"} · 高 ¥
+                {r.maxYuanPer100m ?? "--"}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }

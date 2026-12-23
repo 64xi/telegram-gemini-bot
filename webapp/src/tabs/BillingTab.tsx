@@ -1,18 +1,10 @@
 import { useMemo, useState } from "react";
 import type { ChartConfiguration } from "chart.js";
-import {
-  Accordion,
-  Button,
-  Cell,
-  IconButton,
-  List,
-  Section,
-  SegmentedControl,
-} from "@telegram-apps/telegram-ui";
 import { apiRequest, formatCompactNum, formatUsd, PALETTE, triggerHaptic } from "../api";
 import { Avatar } from "../components/Avatar";
 import { ChartCanvas } from "../components/ChartCanvas";
 import { ChevronLeftIcon, ChevronRightIcon } from "../components/Icons";
+import { LiquidSegmented } from "../components/LiquidUI";
 import type { BillingSummaryPayload, ReminderEntry, RemindersPayload } from "../types";
 
 interface BillingTabProps {
@@ -66,8 +58,6 @@ export function BillingTab({
 }: BillingTabProps) {
   const [metric, setMetric] = useState<"usd" | "tokens">("usd");
   const [pulsePhase, setPulsePhase] = useState<0 | 1 | 2>(0);
-  const [chatsExpanded, setChatsExpanded] = useState(false);
-
   const now = new Date();
   const [calYear, setCalYear] = useState(now.getFullYear());
   const [calMonth, setCalMonth] = useState(now.getMonth());
@@ -78,7 +68,7 @@ export function BillingTab({
   const reminders = remindersData.items || [];
 
   const donutConfig = useMemo<ChartConfiguration>(() => {
-    const text = theme === "dark" ? "#FFFFFF" : "#000000";
+    const text = theme === "dark" ? "#F5F5F7" : "#1D1D1F";
     return {
       type: "doughnut",
       data: {
@@ -148,250 +138,211 @@ export function BillingTab({
     }
   };
 
-  const switchMetric = (next: "usd" | "tokens") => {
-    triggerHaptic("light");
-    if (next !== metric) {
-      setMetric(next);
-      setPulsePhase((p) => (p === 1 ? 2 : 1));
-    }
-  };
-
   return (
-    <List className="tab-stack tgui-list">
-      <Section header="模型账单">
-        <div className="section-pad stack-gap">
-          <SegmentedControl>
-            <SegmentedControl.Item
-              selected={metric === "usd"}
-              onClick={() => switchMetric("usd")}
-            >
-              费用 USD
-            </SegmentedControl.Item>
-            <SegmentedControl.Item
-              selected={metric === "tokens"}
-              onClick={() => switchMetric("tokens")}
-            >
-              总 Token
-            </SegmentedControl.Item>
-          </SegmentedControl>
+    <div className="tab-stack">
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">模型账单</span>
+          <LiquidSegmented
+            size="sm"
+            aria-label="账单维度"
+            options={["费用 USD", "总 Token"]}
+            value={metric === "usd" ? 0 : 1}
+            onChange={(idx) => {
+              triggerHaptic("light");
+              const next = idx === 0 ? "usd" : "tokens";
+              if (next !== metric) {
+                setMetric(next);
+                setPulsePhase((p) => (p === 1 ? 2 : 1));
+              }
+            }}
+          />
+        </div>
 
-          <div className="kpi-row">
-            <div className="kpi-box">
-              <div className="kpi-label">预估总费用</div>
-              <div className="kpi-val tnum">{formatUsd(billingData.totals.estimatedUsd)}</div>
-            </div>
-            <div className="kpi-box">
-              <div className="kpi-label">总 Token</div>
-              <div className="kpi-val tnum">{formatCompactNum(billingData.totals.totalTokens)}</div>
-            </div>
-            <div className="kpi-box">
-              <div className="kpi-label">累计请求</div>
-              <div className="kpi-val tnum">{billingData.totals.requestCount}</div>
-            </div>
+        <div className="kpi-row">
+          <div className="kpi-box">
+            <div className="kpi-label">预估总费用</div>
+            <div className="kpi-val tnum">{formatUsd(billingData.totals.estimatedUsd)}</div>
           </div>
+          <div className="kpi-box">
+            <div className="kpi-label">总 Token</div>
+            <div className="kpi-val tnum">{formatCompactNum(billingData.totals.totalTokens)}</div>
+          </div>
+          <div className="kpi-box">
+            <div className="kpi-label">累计请求</div>
+            <div className="kpi-val tnum">{billingData.totals.requestCount}</div>
+          </div>
+        </div>
 
-          {models.length > 0 ? (
-            <div
-              className={`donut-stage${
-                pulsePhase === 1 ? " pulse-a" : pulsePhase === 2 ? " pulse-b" : ""
-              }`}
-            >
-              <ChartCanvas config={donutConfig} className="donut-box" animateKey={metric} />
-            </div>
+        {models.length > 0 ? (
+          <div
+            className={`donut-stage${
+              pulsePhase === 1 ? " pulse-a" : pulsePhase === 2 ? " pulse-b" : ""
+            }`}
+          >
+            <ChartCanvas config={donutConfig} className="donut-box" animateKey={metric} />
+          </div>
+        ) : (
+          <div className="chart-fallback">暂无模型用量记录</div>
+        )}
+
+        <div className="list-stack" style={{ marginTop: 12 }}>
+          {models.length === 0 ? (
+            <div className="muted-text empty-row">暂无记录</div>
           ) : (
-            <div className="chart-fallback">暂无模型用量记录</div>
+            models.map((m, idx) => (
+              <div key={m.model} className="list-row">
+                <div className="list-row-main">
+                  <div className="list-row-title">
+                    <span style={{ color: PALETTE[idx % PALETTE.length] }}>●</span> {m.model}
+                  </div>
+                  <div className="list-row-sub tnum">
+                    输入 {formatCompactNum(m.inputTokens)} · 输出 {formatCompactNum(m.outputTokens)} ·{" "}
+                    {m.requestCount} 次
+                  </div>
+                </div>
+                <strong className="tnum">{formatUsd(m.estimatedUsd)}</strong>
+              </div>
+            ))
           )}
         </div>
 
-        {models.length === 0 ? (
-          <Cell readOnly>
-            <span className="muted-text">暂无记录</span>
-          </Cell>
-        ) : (
-          models.map((m, idx) => (
-            <Cell
-              key={m.model}
-              before={
-                <span
-                  className="color-dot"
-                  style={{ backgroundColor: PALETTE[idx % PALETTE.length] }}
-                />
-              }
-              subtitle={`输入 ${formatCompactNum(m.inputTokens)} · 输出 ${formatCompactNum(
-                m.outputTokens
-              )} · ${m.requestCount} 次`}
-              after={<strong className="tnum">{formatUsd(m.estimatedUsd)}</strong>}
-              readOnly
-            >
-              {m.model}
-            </Cell>
-          ))
-        )}
-
-        <Accordion
-          expanded={chatsExpanded}
-          onChange={(expanded) => {
-            triggerHaptic("light");
-            setChatsExpanded(expanded);
-          }}
-        >
-          <Accordion.Summary>分会话用量明细 ({chats.length})</Accordion.Summary>
-          <Accordion.Content>
+        <details className="details-box">
+          <summary>查看分会话用量明细</summary>
+          <div className="list-stack" style={{ marginTop: 8 }}>
             {chats.length === 0 ? (
-              <Cell readOnly>
-                <span className="muted-text">暂无会话用量</span>
-              </Cell>
+              <div className="muted-text empty-row">暂无会话用量</div>
             ) : (
               chats.slice(0, 20).map((c) => {
                 const title = c.chatLabel || c.chatUsername || (c.chatId < 0 ? "群聊" : "私聊");
-                const handle =
-                  c.chatUsername && c.chatUsername !== title ? c.chatUsername : undefined;
+                const handle = c.chatUsername && c.chatUsername !== title ? ` ${c.chatUsername}` : "";
                 return (
-                  <Cell
-                    key={c.chatId}
-                    before={<Avatar name={title} src={c.avatarUrl} size={40} />}
-                    hint={handle}
-                    subtitle={`${c.model} · ${formatCompactNum(c.totalTokens)} Token · ${
-                      c.requestCount
-                    } 次`}
-                    after={<strong className="tnum">{formatUsd(c.estimatedUsd)}</strong>}
-                    readOnly
-                  >
-                    {title}
-                  </Cell>
+                  <div key={c.chatId} className="list-row">
+                    <Avatar name={title} src={c.avatarUrl} size="sm" />
+                    <div className="list-row-main">
+                      <div className="list-row-title">
+                        {title}
+                        {handle && <span className="muted-text">{handle}</span>}
+                      </div>
+                      <div className="list-row-sub tnum">
+                        {c.model} · {formatCompactNum(c.totalTokens)} Token · {c.requestCount} 次
+                      </div>
+                    </div>
+                    <strong className="tnum">{formatUsd(c.estimatedUsd)}</strong>
+                  </div>
                 );
               })
             )}
-          </Accordion.Content>
-        </Accordion>
-      </Section>
-
-      <Section
-        header={
-          <div className="section-header-row">
-            <span>提醒日历</span>
-            <div className="cal-nav">
-              <IconButton
-                size="s"
-                mode="bezeled"
-                aria-label="上个月"
-                onClick={() => stepMonth(-1)}
-              >
-                <ChevronLeftIcon size={16} />
-              </IconButton>
-              <span className="cal-month-label tnum">
-                {calYear}年{m1}月
-              </span>
-              <IconButton
-                size="s"
-                mode="bezeled"
-                aria-label="下个月"
-                onClick={() => stepMonth(1)}
-              >
-                <ChevronRightIcon size={16} />
-              </IconButton>
-            </div>
           </div>
-        }
-      >
-        <div className="section-pad">
-          <div className="cal-weekdays">
-            <span>日</span>
-            <span>一</span>
-            <span>二</span>
-            <span>三</span>
-            <span>四</span>
-            <span>五</span>
-            <span>六</span>
-          </div>
+        </details>
+      </div>
 
-          <div className="cal-grid">
-            {Array.from({ length: firstDow }).map((_, i) => (
-              <div key={`empty-${i}`} className="cal-cell empty" />
-            ))}
-            {Array.from({ length: daysInMonth }).map((_, idx) => {
-              const day = idx + 1;
-              const dateKey = `${calYear}-${String(m1).padStart(2, "0")}-${String(day).padStart(
-                2,
-                "0"
-              )}`;
-              const hasRem = reminders.some((it) =>
-                reminderMatchesDate(it, calYear, m1, day, daysInMonth)
-              );
-              const isToday = dateKey === todayKey;
-              const isSelected = selectedDate === dateKey;
-              return (
-                <button
-                  key={dateKey}
-                  type="button"
-                  className={`cal-cell${isToday ? " today" : ""}${isSelected ? " selected" : ""}`}
-                  onClick={() => {
-                    triggerHaptic("light");
-                    setSelectedDate((prev) => (prev === dateKey ? null : dateKey));
-                  }}
-                >
-                  <span>{day}</span>
-                  {hasRem && <span className="cal-dot" />}
-                </button>
-              );
-            })}
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">提醒日历</span>
+          <div className="cal-nav">
+            <button
+              type="button"
+              className="mini-btn icon-mini"
+              aria-label="上个月"
+              onClick={() => stepMonth(-1)}
+            >
+              <ChevronLeftIcon size={16} />
+            </button>
+            <span className="cal-month-label tnum">
+              {calYear}年{m1}月
+            </span>
+            <button
+              type="button"
+              className="mini-btn icon-mini"
+              aria-label="下个月"
+              onClick={() => stepMonth(1)}
+            >
+              <ChevronRightIcon size={16} />
+            </button>
           </div>
         </div>
-      </Section>
 
-      <Section
-        header={
-          <div className="section-header-row">
-            <span>
-              {selectedDate
-                ? `${selectedDate} 的提醒（${visibleReminders.length}）`
-                : `全部提醒（${reminders.length}）`}
-            </span>
-            {selectedDate && (
-              <Button
-                size="s"
-                mode="bezeled"
-                className="compact-btn"
-                onClick={() => setSelectedDate(null)}
-              >
-                显示全部
-              </Button>
-            )}
-          </div>
-        }
-      >
-        {visibleReminders.length === 0 ? (
-          <Cell readOnly>
-            <span className="muted-text">当前无匹配提醒</span>
-          </Cell>
-        ) : (
-          visibleReminders.map((it) => {
-            const targetName = it.chatLabel || it.chatUsername || "";
+        <div className="cal-weekdays">
+          <span>日</span>
+          <span>一</span>
+          <span>二</span>
+          <span>三</span>
+          <span>四</span>
+          <span>五</span>
+          <span>六</span>
+        </div>
+
+        <div className="cal-grid">
+          {Array.from({ length: firstDow }).map((_, i) => (
+            <div key={`empty-${i}`} className="cal-cell empty" />
+          ))}
+          {Array.from({ length: daysInMonth }).map((_, idx) => {
+            const day = idx + 1;
+            const dateKey = `${calYear}-${String(m1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+            const hasRem = reminders.some((it) =>
+              reminderMatchesDate(it, calYear, m1, day, daysInMonth)
+            );
+            const isToday = dateKey === todayKey;
+            const isSelected = selectedDate === dateKey;
             return (
-              <Cell
-                key={it.id}
-                subtitle={`${it.repeatBadge} · 下次 ${it.nextRunText}${
-                  targetName ? ` · ${targetName}` : ""
-                }`}
-                multiline
-                after={
-                  <Button
-                    size="s"
-                    mode="plain"
-                    className="destructive-btn compact-btn"
+              <button
+                key={dateKey}
+                type="button"
+                className={`cal-cell${isToday ? " today" : ""}${isSelected ? " selected" : ""}`}
+                onClick={() => {
+                  triggerHaptic("light");
+                  setSelectedDate((prev) => (prev === dateKey ? null : dateKey));
+                }}
+              >
+                <span>{day}</span>
+                {hasRem && <span className="cal-dot" />}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="section-head between inset-head">
+          <span className="section-title">
+            {selectedDate
+              ? `${selectedDate} 的提醒（${visibleReminders.length}）`
+              : `全部提醒（${reminders.length}）`}
+          </span>
+          {selectedDate && (
+            <button type="button" className="soft-pill" onClick={() => setSelectedDate(null)}>
+              显示全部
+            </button>
+          )}
+        </div>
+
+        <div className="list-stack">
+          {visibleReminders.length === 0 ? (
+            <div className="muted-text empty-row">当前无匹配提醒</div>
+          ) : (
+            visibleReminders.map((it) => {
+              const targetName = it.chatLabel || it.chatUsername || "";
+              return (
+                <div key={it.id} className="list-row">
+                  <div className="list-row-main">
+                    <div className="list-row-title">{it.text}</div>
+                    <div className="list-row-sub tnum">
+                      {it.repeatBadge} · 下次 {it.nextRunText}
+                      {targetName ? ` · ${targetName}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="mini-btn destructive"
                     onClick={() => void handleDeleteReminder(it.id)}
                   >
                     删除
-                  </Button>
-                }
-                readOnly
-              >
-                {it.text}
-              </Cell>
-            );
-          })
-        )}
-      </Section>
-    </List>
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
