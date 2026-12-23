@@ -12,6 +12,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
+          "vendor-tgui": ["@telegram-apps/telegram-ui"],
           "vendor-charts": ["chart.js"],
         },
       },

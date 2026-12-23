@@ -1,33 +1,37 @@
 import { useEffect, useState } from "react";
+import { Avatar as TguiAvatar } from "@telegram-apps/telegram-ui";
 import { avatarColor, firstChar } from "../api";
 
 interface AvatarProps {
   name: string;
   src?: string | null;
-  size?: "md" | "sm";
+  size?: 24 | 28 | 40 | 48;
 }
 
-export function Avatar({ name, src, size = "md" }: AvatarProps) {
+export function Avatar({ name, src, size = 40 }: AvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
   }, [src]);
 
+  const effectiveSrc = src && !imgFailed ? src : undefined;
+
   return (
-    <span
-      className={size === "sm" ? "user-avatar sm" : "user-avatar"}
-      style={{ background: avatarColor(name || "?") }}
-    >
-      {firstChar(name || "?")}
-      {src && !imgFailed && (
-        <img
-          src={src}
-          alt=""
-          loading="lazy"
-          onError={() => setImgFailed(true)}
-        />
-      )}
-    </span>
+    <TguiAvatar
+      size={size}
+      src={effectiveSrc}
+      acronym={firstChar(name || "?")}
+      alt={name}
+      style={
+        effectiveSrc
+          ? undefined
+          : {
+              backgroundColor: avatarColor(name || "?"),
+              color: "#FFFFFF",
+            }
+      }
+      onError={() => setImgFailed(true)}
+    />
   );
 }

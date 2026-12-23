@@ -1,13 +1,13 @@
 import type { TelegramWebApp } from "./types";
 
 export const PALETTE = [
-  "#0088FF",
-  "#FF8D28",
+  "#007AFF",
+  "#FF9500",
   "#34C759",
-  "#6155F5",
-  "#FF383C",
-  "#00C3D0",
-  "#CB30E0",
+  "#5856D6",
+  "#FF3B30",
+  "#32ADE6",
+  "#AF52DE",
   "#FF2D55",
 ];
 
@@ -49,12 +49,17 @@ export function applyTelegramTheme(theme: "light" | "dark"): void {
   document.documentElement.dataset.theme = theme;
   const tg = getTelegramWebApp();
   if (!tg) return;
-  const groundHex = theme === "dark" ? "#131316" : "#F2F2F7";
   try {
-    tg.setBackgroundColor?.(groundHex);
-    tg.setHeaderColor?.(groundHex);
+    tg.setBackgroundColor?.("secondary_bg_color");
+    tg.setHeaderColor?.("secondary_bg_color");
   } catch {
-    // ignore older clients
+    try {
+      const fallback = theme === "dark" ? "#0f0f0f" : "#efeff4";
+      tg.setBackgroundColor?.(fallback);
+      tg.setHeaderColor?.(fallback);
+    } catch {
+      // ignore older clients
+    }
   }
 }
 
@@ -85,7 +90,7 @@ export async function apiRequest<T>(
   }))) as { ok?: boolean; error?: string };
 
   if (res.status === 401 || res.status === 403) {
-    throw new AuthError(data.error || "仅限管理员在 Telegram 内打开", res.status);
+    throw new AuthError(data.error || "仅限授权用户在 Telegram 内打开", res.status);
   }
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `请求失败 (${res.status})`);

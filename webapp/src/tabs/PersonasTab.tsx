@@ -1,15 +1,21 @@
 import { useMemo, useState } from "react";
 import {
-  LiquidButton,
-  LiquidInput,
-  LiquidMenu,
-  LiquidSegmented,
-  LiquidSheet,
-  LiquidSwitch,
-} from "../components/LiquidUI";
+  Badge,
+  Button,
+  Cell,
+  Chip,
+  Input,
+  List,
+  Modal,
+  Section,
+  SegmentedControl,
+  Select,
+  Switch,
+  Textarea,
+} from "@telegram-apps/telegram-ui";
 import { apiRequest, avatarColor, firstChar, triggerHaptic } from "../api";
 import { Avatar } from "../components/Avatar";
-import { ChevronDownIcon, PlusIcon, SparklesIcon } from "../components/Icons";
+import { PlusIcon, SparklesIcon } from "../components/Icons";
 import type { BusinessChatItem, ChatItem, PersonaItem, PersonasPayload } from "../types";
 
 const THINKING_LEVELS = [
@@ -43,15 +49,15 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
   const [selectedPersonKey, setSelectedPersonKey] = useState<string>("global");
   const [channelByPerson, setChannelByPerson] = useState<Record<string, "business" | "chat">>({});
 
-  // Persona Sheet state
-  const [personaSheetOpen, setPersonaSheetOpen] = useState(false);
+  // Persona Modal state
+  const [personaModalOpen, setPersonaModalOpen] = useState(false);
   const [editingPersona, setEditingPersona] = useState<PersonaItem | null>(null);
   const [personaName, setPersonaName] = useState("");
   const [personaPrompt, setPersonaPrompt] = useState("");
   const [savingPersona, setSavingPersona] = useState(false);
 
-  // Rule Sheet state
-  const [ruleSheetOpen, setRuleSheetOpen] = useState(false);
+  // Rule Modal state
+  const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [ruleUid, setRuleUid] = useState("");
   const [ruleLabel, setRuleLabel] = useState("");
   const [ruleText, setRuleText] = useState("");
@@ -262,11 +268,11 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
     }
   };
 
-  const openPersonaSheet = (item: PersonaItem | null) => {
+  const openPersonaModal = (item: PersonaItem | null) => {
     setEditingPersona(item);
     setPersonaName(item?.name ?? "");
     setPersonaPrompt(item?.prompt ?? "");
-    setPersonaSheetOpen(true);
+    setPersonaModalOpen(true);
   };
 
   const handleSavePersona = async (e: React.FormEvent) => {
@@ -287,7 +293,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
         onToast("已保存新人格");
       }
       triggerHaptic("success");
-      setPersonaSheetOpen(false);
+      setPersonaModalOpen(false);
       await onReload();
     } catch (err) {
       triggerHaptic("error");
@@ -306,7 +312,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       });
       triggerHaptic("success");
       onToast("已删除人格");
-      setPersonaSheetOpen(false);
+      setPersonaModalOpen(false);
       await onReload();
     } catch (err) {
       triggerHaptic("error");
@@ -329,7 +335,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       });
       triggerHaptic("success");
       onToast("态度规则已保存");
-      setRuleSheetOpen(false);
+      setRuleModalOpen(false);
       setRuleUid("");
       setRuleLabel("");
       setRuleText("");
@@ -355,123 +361,133 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
   };
 
   return (
-    <div className="tab-stack">
-      <div className="section-head">
-        <span className="section-title">控制目标</span>
+    <List className="tab-stack tgui-list">
+      {/* 控制目标 */}
+      <div>
+        <div className="section-bar">
+          <span className="section-label">控制目标</span>
+        </div>
+        <div className="target-strip">
+          {targets.map((t) => {
+            const isActive = t.key === activePerson.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                className={`target-chip${isActive ? " active" : ""}`}
+                onClick={() => {
+                  triggerHaptic("light");
+                  setSelectedPersonKey(t.key);
+                }}
+              >
+                {t.key === "global" ? (
+                  <span className="global-avatar-circle" aria-hidden="true">
+                    <SparklesIcon size={18} />
+                  </span>
+                ) : (
+                  <Avatar name={t.title} src={t.avatarUrl} size={40} />
+                )}
+                <div className="target-chip-text">
+                  <div className="target-chip-title">{t.title}</div>
+                  <div className="target-chip-sub">{t.sub}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {hasBothChannels && (
+          <div className="channel-bar">
+            <SegmentedControl>
+              <SegmentedControl.Item
+                selected={activePerson.activeChannel === "business"}
+                onClick={() => {
+                  triggerHaptic("light");
+                  setChannelByPerson((prev) => ({
+                    ...prev,
+                    [activePerson.key]: "business",
+                  }));
+                }}
+              >
+                Business 对话
+              </SegmentedControl.Item>
+              <SegmentedControl.Item
+                selected={activePerson.activeChannel === "chat"}
+                onClick={() => {
+                  triggerHaptic("light");
+                  setChannelByPerson((prev) => ({
+                    ...prev,
+                    [activePerson.key]: "chat",
+                  }));
+                }}
+              >
+                私聊 Bot
+              </SegmentedControl.Item>
+            </SegmentedControl>
+          </div>
+        )}
       </div>
 
-      <div className="target-strip">
-        {targets.map((t) => {
-          const isActive = t.key === activePerson.key;
-          return (
-            <button
-              key={t.key}
-              type="button"
-              className={`target-chip${isActive ? " active" : ""}`}
-              onClick={() => {
-                triggerHaptic("light");
-                setSelectedPersonKey(t.key);
-              }}
-            >
-              {t.key === "global" ? (
-                <span className="user-avatar global-avatar" aria-hidden="true">
-                  <SparklesIcon size={17} />
-                </span>
-              ) : (
-                <Avatar name={t.title} src={t.avatarUrl} />
-              )}
-              <div className="target-chip-text">
-                <div className="target-chip-title">{t.title}</div>
-                <div className="target-chip-sub">{t.sub}</div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-
-      {hasBothChannels && (
-        <div className="channel-bar">
-          <LiquidSegmented
-            className="full-segmented"
-            aria-label="会话通道"
-            options={["Business 对话", "私聊 Bot"]}
-            value={activePerson.activeChannel === "business" ? 0 : 1}
-            onChange={(idx) => {
+      {/* 模型与思考深度 */}
+      <Section
+        header={
+          <div className="section-header-row">
+            <span>模型与思考深度</span>
+            <Badge type="number" mode="secondary">
+              {settingsState.scopeLabel}
+            </Badge>
+          </div>
+        }
+      >
+        <Select
+          value={settingsState.model}
+          aria-label="选择模型"
+          onChange={(e) => {
+            const next = e.target.value;
+            if (next && next !== settingsState.model) {
               triggerHaptic("light");
-              setChannelByPerson((prev) => ({
-                ...prev,
-                [activePerson.key]: idx === 0 ? "business" : "chat",
-              }));
-            }}
-          />
-        </div>
-      )}
+              void updateChatSettings({ model: next }, `模型已切换：${next}`);
+            }
+          }}
+        >
+          {allModels.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+        </Select>
 
-      {/* 模型与思考深度卡片 */}
-      <div className="card">
-        <div className="card-head">
-          <span className="card-title">模型与思考深度</span>
-          <span className="badge">{settingsState.scopeLabel}</span>
-        </div>
-
-        <div className="settings-block">
-          <div className="model-header-row">
-            <div>
-              <div className="settings-label" style={{ marginBottom: 2 }}>
-                当前模型
-              </div>
-              <div className="model-current-val tnum">{settingsState.model}</div>
-            </div>
-            <LiquidMenu
-              icon={<ChevronDownIcon size={17} />}
-              aria-label="选择模型"
-              width={250}
-              items={allModels.map((m) => ({
-                label: m,
-                checked: m === settingsState.model,
-                onSelect: () => {
-                  if (m !== settingsState.model) {
+        <div className="section-pad chip-wrap">
+          {allModels.slice(0, 6).map((m) => {
+            const active = m === settingsState.model;
+            return (
+              <Chip
+                key={m}
+                mode={active ? "elevated" : "mono"}
+                className={active ? "tgui-chip-active" : "tgui-chip"}
+                onClick={() => {
+                  if (!active) {
+                    triggerHaptic("light");
                     void updateChatSettings({ model: m }, `模型已切换：${m}`);
                   }
-                },
-              }))}
-            />
-          </div>
-
-          <div className="pill-wrap" style={{ marginTop: 12, marginBottom: 0 }}>
-            {allModels.slice(0, 6).map((m) => {
-              const active = m === settingsState.model;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  className={`soft-pill${active ? " active" : ""}`}
-                  onClick={() => {
-                    if (!active) {
-                      triggerHaptic("light");
-                      void updateChatSettings({ model: m }, `模型已切换：${m}`);
-                    }
-                  }}
-                >
-                  {m.replace(/^gemini-/, "")}
-                </button>
-              );
-            })}
-          </div>
+                }}
+              >
+                {m.replace(/^gemini-/, "")}
+              </Chip>
+            );
+          })}
         </div>
 
-        <div className="hairline-sep" />
-
-        <div className="settings-block">
-          <div className="settings-label">思考深度</div>
+        <div className="section-pad">
+          <div className="sub-label">思考深度</div>
           <div className="thinking-grid">
             {THINKING_LEVELS.map((lv) => {
               const active = settingsState.thinkingLevel === lv.id;
               return (
-                <button
+                <Chip
                   key={lv.id}
-                  type="button"
-                  className={`think-btn${active ? " active" : ""}`}
+                  mode={active ? "elevated" : "mono"}
+                  className={active ? "tgui-chip-active think-chip" : "tgui-chip think-chip"}
                   onClick={() => {
                     if (!active) {
                       triggerHaptic("light");
@@ -480,21 +496,19 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                   }}
                 >
                   {lv.label}
-                </button>
+                </Chip>
               );
             })}
           </div>
         </div>
 
-        <div className="hairline-sep" />
-
-        <div className="switch-list">
-          <div className="switch-row">
-            <span className="switch-label">联网搜索</span>
-            <LiquidSwitch
+        <Cell
+          Component="label"
+          after={
+            <Switch
               checked={settingsState.searchEnabled}
-              aria-label="联网搜索"
-              onChange={(checked) => {
+              onChange={(e) => {
+                const checked = e.target.checked;
                 triggerHaptic("light");
                 void updateChatSettings(
                   { searchEnabled: checked },
@@ -502,13 +516,17 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                 );
               }}
             />
-          </div>
-          <div className="switch-row">
-            <span className="switch-label">表情贴纸</span>
-            <LiquidSwitch
+          }
+        >
+          联网搜索
+        </Cell>
+        <Cell
+          Component="label"
+          after={
+            <Switch
               checked={settingsState.stickerEnabled}
-              aria-label="表情贴纸"
-              onChange={(checked) => {
+              onChange={(e) => {
+                const checked = e.target.checked;
                 triggerHaptic("light");
                 void updateChatSettings(
                   { stickerEnabled: checked },
@@ -516,240 +534,267 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                 );
               }}
             />
-          </div>
-        </div>
-      </div>
+          }
+        >
+          表情贴纸
+        </Cell>
+      </Section>
 
       {/* 人格库 */}
-      <div className="section-head between">
-        <span className="section-title">人格库</span>
-        <LiquidButton
-          size="sm"
-          variant="filled"
-          icon={<PlusIcon size={15} />}
-          onClick={() => openPersonaSheet(null)}
-        >
-          新建人格
-        </LiquidButton>
-      </div>
-
-      <div className="persona-grid">
-        <div
-          className={`persona-card${!activePersonaId ? " active" : ""}`}
-          role="button"
-          tabIndex={0}
-          onClick={() => void switchPersona(null)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              void switchPersona(null);
-            }
-          }}
-        >
-          <div className="persona-card-top">
-            <div className="persona-name-wrap">
-              <span className="persona-avatar" style={{ background: "#8E8E93" }}>
-                默
-              </span>
-              <span className="persona-name">恢复默认</span>
-            </div>
-            {!activePersonaId && <span className="badge">生效中</span>}
-          </div>
-          <div className="persona-preview">跟随默认系统提示词</div>
+      <div>
+        <div className="section-bar between">
+          <span className="section-label">人格库</span>
+          <Button
+            size="s"
+            mode="filled"
+            before={<PlusIcon size={15} />}
+            onClick={() => {
+              triggerHaptic("light");
+              openPersonaModal(null);
+            }}
+          >
+            新建人格
+          </Button>
         </div>
 
-        {data.items.map((p) => {
-          const isActive = activePersonaId === p.id;
-          return (
-            <div
-              key={p.id}
-              className={`persona-card${isActive ? " active" : ""}`}
-              role="button"
-              tabIndex={0}
-              onClick={() => void switchPersona(p.id)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  void switchPersona(p.id);
-                }
-              }}
-            >
-              <div className="persona-card-top">
-                <div className="persona-name-wrap">
-                  <span className="persona-avatar" style={{ background: avatarColor(p.name) }}>
-                    {firstChar(p.name)}
-                  </span>
-                  <span className="persona-name">{p.name}</span>
-                </div>
-                {isActive && <span className="badge">生效中</span>}
+        <div className="persona-grid">
+          <div
+            className={`persona-card${!activePersonaId ? " active" : ""}`}
+            role="button"
+            tabIndex={0}
+            onClick={() => void switchPersona(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                void switchPersona(null);
+              }
+            }}
+          >
+            <div className="persona-card-top">
+              <div className="persona-name-wrap">
+                <span className="persona-avatar" style={{ background: "#8E8E93" }}>
+                  默
+                </span>
+                <span className="persona-name">恢复默认</span>
               </div>
-              <div className="persona-preview">{p.prompt}</div>
-              <div className="persona-actions">
-                <span className="muted-text tnum">{p.id}</span>
-                <button
-                  type="button"
-                  className="mini-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    triggerHaptic("light");
-                    openPersonaSheet(p);
-                  }}
-                >
-                  编辑
-                </button>
-              </div>
+              {!activePersonaId && (
+                <Badge type="number" mode="primary">
+                  生效中
+                </Badge>
+              )}
             </div>
-          );
-        })}
+            <div className="persona-preview">跟随默认系统提示词</div>
+          </div>
+
+          {data.items.map((p) => {
+            const isActive = activePersonaId === p.id;
+            return (
+              <div
+                key={p.id}
+                className={`persona-card${isActive ? " active" : ""}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => void switchPersona(p.id)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void switchPersona(p.id);
+                  }
+                }}
+              >
+                <div className="persona-card-top">
+                  <div className="persona-name-wrap">
+                    <span className="persona-avatar" style={{ background: avatarColor(p.name) }}>
+                      {firstChar(p.name)}
+                    </span>
+                    <span className="persona-name">{p.name}</span>
+                  </div>
+                  {isActive && (
+                    <Badge type="number" mode="primary">
+                      生效中
+                    </Badge>
+                  )}
+                </div>
+                <div className="persona-preview">{p.prompt}</div>
+                <div className="persona-actions">
+                  <span className="muted-text tnum">{p.id}</span>
+                  <Button
+                    size="s"
+                    mode="bezeled"
+                    className="compact-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      triggerHaptic("light");
+                      openPersonaModal(p);
+                    }}
+                  >
+                    编辑
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* 态度规则 */}
-      <div className="card" style={{ marginTop: 14 }}>
-        <div className="card-head">
-          <span className="card-title">态度规则</span>
-          <button
-            type="button"
-            className="soft-pill"
-            onClick={() => {
-              triggerHaptic("light");
-              setRuleSheetOpen(true);
-            }}
-          >
-            添加规则
-          </button>
-        </div>
-
-        <div className="list-stack">
-          {!data.rules || data.rules.length === 0 ? (
-            <div className="muted-text empty-row">暂未配置态度规则</div>
-          ) : (
-            data.rules.map((r) => {
-              const display = r.label || r.resolvedName || r.resolvedUsername || "用户";
-              const secondary =
-                r.resolvedUsername && r.resolvedUsername !== display
-                  ? r.resolvedUsername
-                  : r.resolvedName && r.resolvedName !== display
-                    ? r.resolvedName
-                    : "";
-              return (
-                <div key={r.userId} className="list-row">
-                  <Avatar name={display} src={r.avatarUrl} size="sm" />
-                  <div className="list-row-main">
-                    <div className="list-row-title">
-                      {display}
-                      {secondary && <span className="muted-text"> {secondary}</span>}
-                    </div>
-                    <div className="list-row-sub">{r.rule}</div>
-                  </div>
-                  <button
-                    type="button"
-                    className="mini-btn destructive"
+      <Section
+        header={
+          <div className="section-header-row">
+            <span>态度规则</span>
+            <Button
+              size="s"
+              mode="bezeled"
+              className="compact-btn"
+              onClick={() => {
+                triggerHaptic("light");
+                setRuleModalOpen(true);
+              }}
+            >
+              添加规则
+            </Button>
+          </div>
+        }
+      >
+        {!data.rules || data.rules.length === 0 ? (
+          <Cell readOnly>
+            <span className="muted-text">暂未配置态度规则</span>
+          </Cell>
+        ) : (
+          data.rules.map((r) => {
+            const display = r.label || r.resolvedName || r.resolvedUsername || "用户";
+            const secondary =
+              r.resolvedUsername && r.resolvedUsername !== display
+                ? r.resolvedUsername
+                : r.resolvedName && r.resolvedName !== display
+                  ? r.resolvedName
+                  : undefined;
+            return (
+              <Cell
+                key={r.userId}
+                before={<Avatar name={display} src={r.avatarUrl} size={40} />}
+                hint={secondary}
+                subtitle={r.rule}
+                multiline
+                after={
+                  <Button
+                    size="s"
+                    mode="plain"
+                    className="destructive-btn compact-btn"
                     onClick={() => void handleDeleteRule(r.userId)}
                   >
                     删除
-                  </button>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
+                  </Button>
+                }
+                readOnly
+              >
+                {display}
+              </Cell>
+            );
+          })
+        )}
+      </Section>
 
-      {/* 新建 / 编辑人格 Sheet */}
-      <LiquidSheet
-        open={personaSheetOpen}
-        onClose={() => setPersonaSheetOpen(false)}
-        aria-label={editingPersona ? `编辑人格：${editingPersona.name}` : "新建人格"}
-      >
-        <div className="sheet-inner">
-          <h3 className="sheet-title">
+      {/* 新建 / 编辑人格 Modal */}
+      <Modal
+        open={personaModalOpen}
+        onOpenChange={setPersonaModalOpen}
+        header={
+          <Modal.Header>
             {editingPersona ? `编辑人格：${editingPersona.name}` : "新建人格"}
-          </h3>
-          <form className="form-stack" onSubmit={handleSavePersona}>
-            <LiquidInput
-              label="人格名称"
-              placeholder="例如：毒舌闺蜜、猫娘"
-              maxLength={24}
-              value={personaName}
-              onChange={(e) => setPersonaName(e.target.value)}
-              onClear={() => setPersonaName("")}
-              required
-            />
-            <label className="field-label">
-              <span>人格 Prompt 设定</span>
-              <textarea
-                rows={6}
-                maxLength={6000}
-                placeholder="描述角色身份、语气与互动习惯..."
-                value={personaPrompt}
-                onChange={(e) => setPersonaPrompt(e.target.value)}
-                required
-              />
-            </label>
-            <div className="modal-actions">
-              {editingPersona && (
-                <LiquidButton
-                  type="button"
-                  destructive
-                  variant="glass"
-                  disabled={savingPersona}
-                  onClick={() => void handleDeletePersona()}
-                >
-                  删除人格
-                </LiquidButton>
-              )}
-              <LiquidButton type="submit" variant="filled" disabled={savingPersona}>
-                {savingPersona ? "保存中..." : "保存"}
-              </LiquidButton>
-            </div>
-          </form>
-        </div>
-      </LiquidSheet>
-
-      {/* 新增态度规则 Sheet */}
-      <LiquidSheet
-        open={ruleSheetOpen}
-        onClose={() => setRuleSheetOpen(false)}
-        aria-label="添加态度规则"
+          </Modal.Header>
+        }
       >
-        <div className="sheet-inner">
-          <h3 className="sheet-title">添加态度规则</h3>
-          <form className="form-stack" onSubmit={handleSaveRule}>
-            <LiquidInput
-              label="目标 User ID"
-              type="number"
-              placeholder="例如：123456789"
-              value={ruleUid}
-              onChange={(e) => setRuleUid(e.target.value)}
-              required
-            />
-            <LiquidInput
-              label="备注昵称（可选）"
-              placeholder="例如：小美 / 主人"
-              maxLength={40}
-              value={ruleLabel}
-              onChange={(e) => setRuleLabel(e.target.value)}
-              onClear={() => setRuleLabel("")}
-            />
-            <label className="field-label">
-              <span>态度规则内容</span>
-              <textarea
-                rows={4}
-                maxLength={800}
-                placeholder="描述对该用户发言时的语气、立场与习惯..."
-                value={ruleText}
-                onChange={(e) => setRuleText(e.target.value)}
-                required
-              />
-            </label>
-            <div className="modal-actions">
-              <LiquidButton type="submit" variant="filled" disabled={savingRule}>
-                {savingRule ? "保存中..." : "保存规则"}
-              </LiquidButton>
-            </div>
-          </form>
-        </div>
-      </LiquidSheet>
-    </div>
+        <form className="modal-form" onSubmit={handleSavePersona}>
+          <Input
+            header="人格名称"
+            placeholder="例如：毒舌闺蜜、猫娘"
+            maxLength={24}
+            value={personaName}
+            onChange={(e) => setPersonaName(e.target.value)}
+            required
+          />
+          <Textarea
+            header="人格 Prompt 设定"
+            rows={6}
+            maxLength={6000}
+            placeholder="描述角色身份、语气与互动习惯..."
+            value={personaPrompt}
+            onChange={(e) => setPersonaPrompt(e.target.value)}
+            required
+          />
+          <div className="modal-actions">
+            {editingPersona && (
+              <Button
+                type="button"
+                mode="bezeled"
+                size="m"
+                className="destructive-btn"
+                disabled={savingPersona}
+                onClick={() => void handleDeletePersona()}
+              >
+                删除人格
+              </Button>
+            )}
+            <Button
+              type="submit"
+              mode="filled"
+              size="m"
+              stretched
+              loading={savingPersona}
+              disabled={savingPersona}
+            >
+              保存
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* 新增态度规则 Modal */}
+      <Modal
+        open={ruleModalOpen}
+        onOpenChange={setRuleModalOpen}
+        header={<Modal.Header>添加态度规则</Modal.Header>}
+      >
+        <form className="modal-form" onSubmit={handleSaveRule}>
+          <Input
+            header="目标 User ID"
+            type="number"
+            placeholder="例如：123456789"
+            value={ruleUid}
+            onChange={(e) => setRuleUid(e.target.value)}
+            required
+          />
+          <Input
+            header="备注昵称（可选）"
+            placeholder="例如：小美 / 主人"
+            maxLength={40}
+            value={ruleLabel}
+            onChange={(e) => setRuleLabel(e.target.value)}
+          />
+          <Textarea
+            header="态度规则内容"
+            rows={4}
+            maxLength={800}
+            placeholder="描述对该用户发言时的语气、立场与习惯..."
+            value={ruleText}
+            onChange={(e) => setRuleText(e.target.value)}
+            required
+          />
+          <div className="modal-actions">
+            <Button
+              type="submit"
+              mode="filled"
+              size="m"
+              stretched
+              loading={savingRule}
+              disabled={savingRule}
+            >
+              保存规则
+            </Button>
+          </div>
+        </form>
+      </Modal>
+    </List>
   );
 }
