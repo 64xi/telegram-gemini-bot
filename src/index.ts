@@ -111,6 +111,13 @@ async function main(): Promise<void> {
       vps,
       dnfGold,
       dnfHistory,
+      telegraph,
+      sendTelegramMessage: async (chatId, html) => {
+        // 不禁用网页预览，让 Telegram 原生弹出 Telegraph Instant View 按钮
+        await bot.api.sendMessage(chatId, html, {
+          parse_mode: "HTML",
+        });
+      },
       lookupTelegramChat: async (chatId) => {
         try {
           const chat = await bot.api.getChat(chatId);
@@ -173,6 +180,9 @@ async function main(): Promise<void> {
       console.log(
         `🎛️ 管理员 Mini App 控制台已监听 http://0.0.0.0:${port}${config.webappUrl ? `（公网入口：${config.webappUrl}）` : ""}`
       );
+      if (config.webappClipToken) {
+        console.log("📎 网页剪藏 Instant View 接口已启用：POST /api/clip-iv");
+      }
     });
   }
 

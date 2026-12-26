@@ -1,6 +1,15 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fetchWechatArticle, type WechatArticleResult } from "./urls.js";
+import { fetchWechatArticle, isPrivateOrUnsafeHost, type WechatArticleResult } from "./urls.js";
+
+export interface WebClipInput {
+  url: string;
+  title: string;
+  author?: string;
+  html?: string;
+  text?: string;
+}
 
 export type TelegraphNode =
   | string
@@ -92,18 +101,34 @@ function hasAccentColorStyle(html: string): boolean {
   return false;
 }
 
-export function buildWechatImageProxyUrl(rawImageUrl: string): string {
+function matchesHostSuffix(host: string, suffix: string): boolean {
+  return host === suffix || host.endsWith(`.${suffix}`);
+}
+
+const ANTI_HOTLINK_IMAGE_HOSTS = [
+  "qpic.cn",
+  "qlogo.cn",
+  "zhimg.com",
+  "sinaimg.cn",
+  "hdslb.com",
+  "178.com",
+];
+
+export function buildImageProxyUrl(rawImageUrl: string): string {
   try {
     const parsed = new URL(rawImageUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return rawImageUrl;
     }
     const host = parsed.hostname.toLowerCase();
-    // 微信图床带 Referer 防盗链，走 wsrv.nl 免防盗链代理确保 Instant View 正常出图
+    // 禁止将内网/回环地址拼入外部图片代理
+    if (isPrivateOrUnsafeHost(host)) {
+      return rawImageUrl;
+    }
+    // 微信及常见防盗链图床走 wsrv.nl 免防盗链代理，确保 Instant View 正常出图
     if (
-      host.endsWith(".qpic.cn") ||
-      host.endsWith(".qlogo.cn") ||
-      host.includes("weixin.qq.com")
+      host.includes("weixin.qq.com") ||
+      ANTI_HOTLINK_IMAGE_HOSTS.some((suffix) => matchesHostSuffix(host, suffix))
     ) {
       return `https://wsrv.nl/?url=${encodeURIComponent(rawImageUrl)}&output=jpg&q=85`;
     }
@@ -111,6 +136,10 @@ export function buildWechatImageProxyUrl(rawImageUrl: string): string {
   } catch {
     return rawImageUrl;
   }
+}
+
+export function buildWechatImageProxyUrl(rawImageUrl: string): string {
+  return buildImageProxyUrl(rawImageUrl);
 }
 
 const BLOCK_TAGS = new Set([
@@ -241,10 +270,70 @@ function getAttrValue(attrs: string, name: string): string | null {
   return decodeHtmlEntities(raw).trim() || null;
 }
 
-function extractImageUrlFromAttrs(attrs: string): string | null {
-  const candidate = getAttrValue(attrs, "data-src") ?? getAttrValue(attrs, "src");
-  if (!candidate || !/^https?:\/\//i.test(candidate)) return null;
-  return candidate;
+interface HtmlConversionOptions {
+  baseUrl?: string;
+  discuzImagePriority?: boolean;
+  filterNoiseImages?: boolean;
+}
+
+function resolveAbsoluteHttpUrl(raw: string | null, baseUrl?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("#")) return null;
+  if (/^(?:data|javascript|vbscript|blob|mailto|tel|about):/i.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isForumNoiseImage(resolvedUrl: string, attrs: string): boolean {
+  const lowerUrl = resolvedUrl.toLowerCase();
+  if (
+    /(?:^|\/)(?:none|spacer|blank|loading|grey|pixel|transparent)\.gif(?:[?#]|$)/i.test(lowerUrl) ||
+    /(?:^|\/)(?:smilies|smiley|emoticons)\//i.test(lowerUrl) ||
+    lowerUrl.includes("static/image/smiley/") ||
+    lowerUrl.includes("static/image/common/") ||
+    lowerUrl.includes("static/image/filetype/") ||
+    /(?:^|\/|_)avatar(?:[./_\-?]|$)/i.test(lowerUrl)
+  ) {
+    return true;
+  }
+  if (/\bsmilieid\s*=/i.test(attrs)) {
+    return true;
+  }
+  const className = getAttrValue(attrs, "class") ?? "";
+  if (/\b(?:smilie|smiley|avatar|emoji)\b/i.test(className)) {
+    return true;
+  }
+  return false;
+}
+
+function extractImageUrlFromAttrs(
+  attrs: string,
+  options?: HtmlConversionOptions
+): string | null {
+  const attrPriority = options?.discuzImagePriority
+    ? ["zoomfile", "file", "data-src", "data-original", "src"]
+    : ["data-src", "src"];
+
+  for (const attrName of attrPriority) {
+    const raw = getAttrValue(attrs, attrName);
+    const resolved = resolveAbsoluteHttpUrl(raw, options?.baseUrl);
+    if (!resolved) continue;
+    if (options?.filterNoiseImages && isForumNoiseImage(resolved, attrs)) {
+      continue;
+    }
+    return resolved;
+  }
+  return null;
 }
 
 function hasNestedBlock(node: HtmlElementNode): boolean {
@@ -326,7 +415,8 @@ function collectInlineNodesAndImages(
   nodes: HtmlNode[],
   flags: InlineStyleFlags,
   outInline: TelegraphNode[],
-  outImgs: string[]
+  outImgs: string[],
+  options?: HtmlConversionOptions
 ): void {
   const pushText = (raw: string, f: InlineStyleFlags) => {
     const decoded = decodeHtmlEntities(raw).replace(/[ \t\u00a0]+/g, " ");
@@ -369,7 +459,7 @@ function collectInlineNodesAndImages(
       continue;
     }
     if (child.tag === "img") {
-      const imgUrl = extractImageUrlFromAttrs(child.attrs);
+      const imgUrl = extractImageUrlFromAttrs(child.attrs, options);
       if (imgUrl) outImgs.push(imgUrl);
       continue;
     }
@@ -398,15 +488,24 @@ function collectInlineNodesAndImages(
     };
 
     if (child.tag === "a") {
-      const href = getAttrValue(child.attrs, "href");
+      const rawHref = getAttrValue(child.attrs, "href");
+      const href = resolveAbsoluteHttpUrl(rawHref, options?.baseUrl);
       const linkText = nodePlainText(child.children);
-      if (href && /^https?:\/\//i.test(href) && linkText) {
+      const linkImgs: string[] = [];
+      collectInlineNodesAndImages(child.children, nextFlags, [], linkImgs, options);
+      for (const imgUrl of linkImgs) {
+        outImgs.push(imgUrl);
+      }
+      if (href && linkText) {
         outInline.push({ tag: "a", attrs: { href }, children: [linkText] });
+        continue;
+      }
+      if (!linkText) {
         continue;
       }
     }
 
-    collectInlineNodesAndImages(child.children, nextFlags, outInline, outImgs);
+    collectInlineNodesAndImages(child.children, nextFlags, outInline, outImgs, options);
   }
 }
 
@@ -479,219 +578,191 @@ function trimEdgeInlineNodes(nodes: TelegraphNode[]): TelegraphNode[] {
   return result;
 }
 
-/**
- * 将微信公众号 #js_content HTML 转换为合法的 Telegraph 富文本节点数组（支持 <section>/<div> 深度嵌套编辑器、标题、段落、局部加粗/下划线、引用、代码块与去防盗链图片）。
- */
-export function wechatArticleToTelegraphNodes(article: WechatArticleResult): TelegraphNode[] {
-  const nodes: TelegraphNode[] = [];
+function appendHtmlToTelegraphNodes(
+  rawHtml: string,
+  nodes: TelegraphNode[],
+  options?: HtmlConversionOptions
+): void {
+  const cleaned = rawHtml
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
 
-  if (article.publishTime) {
+  const tree = parseHtmlTree(cleaned);
+  let imageCount = 0;
+  const seenImgs = new Set<string>();
+  let lastText = "";
+  let lastWasCenteredCallout = false;
+
+  const pushImage = (imgUrl: string) => {
+    if (seenImgs.has(imgUrl) || imageCount >= MAX_IMAGES_PER_PAGE) return;
+    seenImgs.add(imgUrl);
+    imageCount += 1;
+    lastWasCenteredCallout = false;
     nodes.push({
-      tag: "aside",
-      children: [`原文发布时间：${article.publishTime}`],
+      tag: "figure",
+      children: [{ tag: "img", attrs: { src: buildImageProxyUrl(imgUrl) } }],
     });
-  }
+  };
 
-  const rawHtml = article.rawContentHtml;
-  if (rawHtml) {
-    const cleaned = rawHtml
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-      .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "");
-
-    const tree = parseHtmlTree(cleaned);
-    let imageCount = 0;
-    const seenImgs = new Set<string>();
-    let lastText = "";
-    let lastWasCenteredCallout = false;
-
-    const pushImage = (imgUrl: string) => {
-      if (seenImgs.has(imgUrl) || imageCount >= MAX_IMAGES_PER_PAGE) return;
-      seenImgs.add(imgUrl);
-      imageCount += 1;
-      lastWasCenteredCallout = false;
-      nodes.push({
-        tag: "figure",
-        children: [{ tag: "img", attrs: { src: buildWechatImageProxyUrl(imgUrl) } }],
-      });
+  const emitLeafBlock = (
+    tag: string,
+    attrs: string,
+    children: HtmlNode[],
+    inheritedCenter: boolean
+  ) => {
+    const inlineNodes: TelegraphNode[] = [];
+    const imgs: string[] = [];
+    const initialFlags: InlineStyleFlags = {
+      bold: /font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b/i.test(attrs),
+      italic: /font-style\s*:\s*italic\b/i.test(attrs),
+      underline: /text-decoration(?:-line)?\s*:\s*[^;]*underline\b/i.test(attrs),
     };
+    collectInlineNodesAndImages(children, initialFlags, inlineNodes, imgs, options);
+    const trimmedInline = trimEdgeInlineNodes(inlineNodes);
+    const text = nodePlainText(children);
 
-    const emitLeafBlock = (
-      tag: string,
-      attrs: string,
-      children: HtmlNode[],
-      inheritedCenter: boolean
-    ) => {
-      const inlineNodes: TelegraphNode[] = [];
-      const imgs: string[] = [];
-      const initialFlags: InlineStyleFlags = {
-        bold: /font-weight\s*:\s*(?:bold|bolder|[6-9]00)\b/i.test(attrs),
-        italic: /font-style\s*:\s*italic\b/i.test(attrs),
-        underline: /text-decoration(?:-line)?\s*:\s*[^;]*underline\b/i.test(attrs),
-      };
-      collectInlineNodesAndImages(children, initialFlags, inlineNodes, imgs);
-      const trimmedInline = trimEdgeInlineNodes(inlineNodes);
-      const text = nodePlainText(children);
+    if (text && text !== lastText) {
+      lastText = text;
+      if (tag === "h1" || tag === "h2" || tag === "h3") {
+        lastWasCenteredCallout = false;
+        nodes.push({ tag: "h3", children: [text] });
+      } else if (tag === "h4" || tag === "h5" || tag === "h6") {
+        lastWasCenteredCallout = false;
+        nodes.push({ tag: "h4", children: [text] });
+      } else if (tag === "blockquote") {
+        lastWasCenteredCallout = false;
+        nodes.push({
+          tag: "blockquote",
+          children: trimmedInline.length > 0 ? trimmedInline : [text],
+        });
+      } else if (tag === "pre") {
+        lastWasCenteredCallout = false;
+        nodes.push({ tag: "pre", children: [text] });
+      } else if (tag === "li") {
+        lastWasCenteredCallout = false;
+        nodes.push({
+          tag: "p",
+          children: ["• ", ...(trimmedInline.length > 0 ? trimmedInline : [text])],
+        });
+      } else {
+        const isCentered = inheritedCenter || nodeHasCenter(attrs, children);
+        const isAccent = nodeHasAccentColor(children, attrs);
+        const isBold = nodeHasBold(children, attrs);
+        const endsLikeSentence = /[。！？!?；;]$/.test(text);
 
-      if (text && text !== lastText) {
-        lastText = text;
-        if (tag === "h1" || tag === "h2" || tag === "h3") {
-          lastWasCenteredCallout = false;
-          nodes.push({ tag: "h3", children: [text] });
-        } else if (tag === "h4" || tag === "h5" || tag === "h6") {
+        // 1. 居中的彩色/加粗短提示语（如文章导语/分节标签）-> 合并为清爽的 blockquote 提示框
+        if (isCentered && text.length <= 45 && (isAccent || isBold)) {
+          const prevNode = nodes[nodes.length - 1];
+          if (
+            lastWasCenteredCallout &&
+            prevNode &&
+            typeof prevNode === "object" &&
+            prevNode.tag === "blockquote" &&
+            Array.isArray(prevNode.children)
+          ) {
+            prevNode.children.push({ tag: "br" }, { tag: "strong", children: [text] });
+          } else {
+            nodes.push({
+              tag: "blockquote",
+              children: [{ tag: "strong", children: [text] }],
+            });
+          }
+          lastWasCenteredCallout = true;
+        }
+        // 2. 彩色高亮或加粗的短小标题（如「一、登仙录体验优化」「三、秘宝相关」）-> 升级为大号粗体 h4
+        else if (!endsLikeSentence && text.length <= 36 && (isAccent || isBold)) {
           lastWasCenteredCallout = false;
           nodes.push({ tag: "h4", children: [text] });
-        } else if (tag === "blockquote") {
-          lastWasCenteredCallout = false;
-          nodes.push({
-            tag: "blockquote",
-            children: trimmedInline.length > 0 ? trimmedInline : [text],
-          });
-        } else if (tag === "pre") {
-          lastWasCenteredCallout = false;
-          nodes.push({ tag: "pre", children: [text] });
-        } else if (tag === "li") {
+        }
+        // 3. 普通正文段落 -> 保留局部加粗/斜体/下划线
+        else {
           lastWasCenteredCallout = false;
           nodes.push({
             tag: "p",
-            children: ["• ", ...(trimmedInline.length > 0 ? trimmedInline : [text])],
+            children: trimmedInline.length > 0 ? trimmedInline : [text],
           });
-        } else {
-          const isCentered = inheritedCenter || nodeHasCenter(attrs, children);
-          const isAccent = nodeHasAccentColor(children, attrs);
-          const isBold = nodeHasBold(children, attrs);
-          const endsLikeSentence = /[。！？!?；;]$/.test(text);
-
-          // 1. 居中的彩色/加粗短提示语（如文章导语/分节标签）-> 合并为清爽的 blockquote 提示框
-          if (isCentered && text.length <= 45 && (isAccent || isBold)) {
-            const prevNode = nodes[nodes.length - 1];
-            if (
-              lastWasCenteredCallout &&
-              prevNode &&
-              typeof prevNode === "object" &&
-              prevNode.tag === "blockquote" &&
-              Array.isArray(prevNode.children)
-            ) {
-              prevNode.children.push({ tag: "br" }, { tag: "strong", children: [text] });
-            } else {
-              nodes.push({
-                tag: "blockquote",
-                children: [{ tag: "strong", children: [text] }],
-              });
-            }
-            lastWasCenteredCallout = true;
-          }
-          // 2. 彩色高亮或加粗的短小标题（如「一、登仙录体验优化」「三、秘宝相关」）-> 升级为大号粗体 h4
-          else if (!endsLikeSentence && text.length <= 36 && (isAccent || isBold)) {
-            lastWasCenteredCallout = false;
-            nodes.push({ tag: "h4", children: [text] });
-          }
-          // 3. 普通正文段落 -> 保留局部加粗/斜体/下划线
-          else {
-            lastWasCenteredCallout = false;
-            nodes.push({
-              tag: "p",
-              children: trimmedInline.length > 0 ? trimmedInline : [text],
-            });
-          }
         }
       }
+    }
 
-      for (const imgUrl of imgs) {
-        pushImage(imgUrl);
-      }
+    for (const imgUrl of imgs) {
+      pushImage(imgUrl);
+    }
+  };
+
+  const walkChildren = (children: HtmlNode[], inheritedCenter: boolean) => {
+    let inlineBuffer: HtmlNode[] = [];
+    const flushInlineBuffer = () => {
+      if (inlineBuffer.length === 0) return;
+      emitLeafBlock("p", "", inlineBuffer, inheritedCenter);
+      inlineBuffer = [];
     };
 
-    const walkChildren = (children: HtmlNode[], inheritedCenter: boolean) => {
-      let inlineBuffer: HtmlNode[] = [];
-      const flushInlineBuffer = () => {
-        if (inlineBuffer.length === 0) return;
-        emitLeafBlock("p", "", inlineBuffer, inheritedCenter);
-        inlineBuffer = [];
-      };
-
-      for (const child of children) {
-        if (child.type === "text") {
-          if (child.text.trim() || inlineBuffer.length > 0) {
-            inlineBuffer.push(child);
-          }
-          continue;
-        }
-
-        if (child.tag === "script" || child.tag === "style" || child.tag === "noscript") {
-          continue;
-        }
-
-        if (child.tag === "img") {
-          flushInlineBuffer();
-          const imgUrl = extractImageUrlFromAttrs(child.attrs);
-          if (imgUrl) pushImage(imgUrl);
-          continue;
-        }
-
-        if (child.tag === "hr") {
-          flushInlineBuffer();
-          lastWasCenteredCallout = false;
-          nodes.push({ tag: "hr" });
-          continue;
-        }
-
-        if (!BLOCK_TAGS.has(child.tag)) {
+    for (const child of children) {
+      if (child.type === "text") {
+        if (child.text.trim() || inlineBuffer.length > 0) {
           inlineBuffer.push(child);
-          continue;
         }
+        continue;
+      }
 
+      if (child.tag === "script" || child.tag === "style" || child.tag === "noscript") {
+        continue;
+      }
+
+      if (child.tag === "img") {
         flushInlineBuffer();
+        const imgUrl = extractImageUrlFromAttrs(child.attrs, options);
+        if (imgUrl) pushImage(imgUrl);
+        continue;
+      }
 
-        const nextCenter = inheritedCenter || /text-align\s*:\s*center\b/i.test(child.attrs);
+      if (child.tag === "hr") {
+        flushInlineBuffer();
+        lastWasCenteredCallout = false;
+        nodes.push({ tag: "hr" });
+        continue;
+      }
 
-        if (child.tag === "pre" || /^h[1-6]$/.test(child.tag)) {
-          emitLeafBlock(child.tag, child.attrs, child.children, nextCenter);
-          continue;
-        }
-
-        if (child.tag === "blockquote" && !hasNestedBlock(child)) {
-          emitLeafBlock("blockquote", child.attrs, child.children, nextCenter);
-          continue;
-        }
-
-        if (child.tag === "li" && !hasNestedBlock(child)) {
-          emitLeafBlock("li", child.attrs, child.children, nextCenter);
-          continue;
-        }
-
-        if (hasNestedBlock(child)) {
-          walkChildren(child.children, nextCenter);
-        } else {
-          emitLeafBlock(child.tag, child.attrs, child.children, nextCenter);
-        }
+      if (!BLOCK_TAGS.has(child.tag)) {
+        inlineBuffer.push(child);
+        continue;
       }
 
       flushInlineBuffer();
-    };
 
-    walkChildren(tree.children, false);
-  }
+      const nextCenter = inheritedCenter || /text-align\s*:\s*center\b/i.test(child.attrs);
 
-  // 若 HTML 结构全由 <section>/<div> 嵌套而非 <p>，用提取好的纯文本段落兜底
-  const hasBodyNode = nodes.some(
-    (n) => typeof n === "object" && n.tag !== "aside"
-  );
-  if (!hasBodyNode && article.content) {
-    for (const para of article.content.split(/\n+/)) {
-      const clean = para.trim();
-      if (clean) {
-        nodes.push({ tag: "p", children: [clean] });
+      if (child.tag === "pre" || /^h[1-6]$/.test(child.tag)) {
+        emitLeafBlock(child.tag, child.attrs, child.children, nextCenter);
+        continue;
+      }
+
+      if (child.tag === "blockquote" && !hasNestedBlock(child)) {
+        emitLeafBlock("blockquote", child.attrs, child.children, nextCenter);
+        continue;
+      }
+
+      if (child.tag === "li" && !hasNestedBlock(child)) {
+        emitLeafBlock("li", child.attrs, child.children, nextCenter);
+        continue;
+      }
+
+      if (hasNestedBlock(child)) {
+        walkChildren(child.children, nextCenter);
+      } else {
+        emitLeafBlock(child.tag, child.attrs, child.children, nextCenter);
       }
     }
-    for (const imgUrl of article.imageUrls.slice(0, MAX_IMAGES_PER_PAGE)) {
-      nodes.push({
-        tag: "figure",
-        children: [{ tag: "img", attrs: { src: buildWechatImageProxyUrl(imgUrl) } }],
-      });
-    }
-  }
 
+    flushInlineBuffer();
+  };
+
+  walkChildren(tree.children, false);
+}
+
+function finalizeTelegraphNodes(nodes: TelegraphNode[], sourceUrl: string): TelegraphNode[] {
   // 控制整体 JSON 体积在 Telegraph 64KB 限制以内
   const footerNodes: TelegraphNode[] = [
     { tag: "hr" },
@@ -699,7 +770,7 @@ export function wechatArticleToTelegraphNodes(article: WechatArticleResult): Tel
       tag: "p",
       children: [
         "原文链接：",
-        { tag: "a", attrs: { href: article.url }, children: [article.url] },
+        { tag: "a", attrs: { href: sourceUrl }, children: [sourceUrl] },
       ],
     },
   ];
@@ -727,6 +798,78 @@ export function wechatArticleToTelegraphNodes(article: WechatArticleResult): Tel
 
   bounded.push(...footerNodes);
   return bounded;
+}
+
+/**
+ * 将微信公众号 #js_content HTML 转换为合法的 Telegraph 富文本节点数组（支持 <section>/<div> 深度嵌套编辑器、标题、段落、局部加粗/下划线、引用、代码块与去防盗链图片）。
+ */
+export function wechatArticleToTelegraphNodes(article: WechatArticleResult): TelegraphNode[] {
+  const nodes: TelegraphNode[] = [];
+
+  if (article.publishTime) {
+    nodes.push({
+      tag: "aside",
+      children: [`原文发布时间：${article.publishTime}`],
+    });
+  }
+
+  if (article.rawContentHtml) {
+    appendHtmlToTelegraphNodes(article.rawContentHtml, nodes, {
+      baseUrl: article.url,
+      discuzImagePriority: false,
+      filterNoiseImages: false,
+    });
+  }
+
+  // 若 HTML 结构全由 <section>/<div> 嵌套而非 <p>，用提取好的纯文本段落兜底
+  const hasBodyNode = nodes.some((n) => typeof n === "object" && n.tag !== "aside");
+  if (!hasBodyNode && article.content) {
+    for (const para of article.content.split(/\n+/)) {
+      const clean = para.trim();
+      if (clean) {
+        nodes.push({ tag: "p", children: [clean] });
+      }
+    }
+    for (const imgUrl of article.imageUrls.slice(0, MAX_IMAGES_PER_PAGE)) {
+      nodes.push({
+        tag: "figure",
+        children: [{ tag: "img", attrs: { src: buildImageProxyUrl(imgUrl) } }],
+      });
+    }
+  }
+
+  return finalizeTelegraphNodes(nodes, article.url);
+}
+
+/**
+ * 通用网页/论坛剪藏转 Telegraph 节点：
+ * - 兼容 Discuz / COLG 懒加载图片属性优先级（zoomfile -> file -> data-src -> data-original -> src）
+ * - 过滤论坛占位图/表情小图标/头像与无效协议链接
+ * - 基于原文 URL 自动补全相对路径图片与超链接
+ * - 支持仅传入纯文本 `text` 时的段落降级排版
+ */
+export function webClipToTelegraphNodes(input: WebClipInput): TelegraphNode[] {
+  const nodes: TelegraphNode[] = [];
+
+  if (input.html?.trim()) {
+    appendHtmlToTelegraphNodes(input.html, nodes, {
+      baseUrl: input.url,
+      discuzImagePriority: true,
+      filterNoiseImages: true,
+    });
+  }
+
+  const hasBodyNode = nodes.some((n) => typeof n === "object" && n.tag !== "aside");
+  if (!hasBodyNode && input.text?.trim()) {
+    for (const para of input.text.split(/\r?\n+/)) {
+      const clean = para.trim();
+      if (clean) {
+        nodes.push({ tag: "p", children: [clean] });
+      }
+    }
+  }
+
+  return finalizeTelegraphNodes(nodes, input.url);
 }
 
 export interface TelegraphServiceOptions {
@@ -858,6 +1001,68 @@ export class TelegraphService {
       cached: false,
     };
     this.pageCache.set(wechatUrl, { page, createdAt: now });
+    return page;
+  }
+
+  async createClipInstantView(input: WebClipInput): Promise<TelegraphPageResult> {
+    const normalizedUrl = input.url.trim();
+    const title = (input.title?.trim() || "网页剪藏").slice(0, 200);
+    let fallbackAuthor = "Web Clipper";
+    try {
+      fallbackAuthor = new URL(normalizedUrl).hostname || fallbackAuthor;
+    } catch {
+      // keep fallback
+    }
+    const cleanAuthor = input.author?.trim() || null;
+    const authorName = (cleanAuthor || fallbackAuthor).slice(0, 100);
+
+    const contentHash = crypto
+      .createHash("sha256")
+      .update(
+        `${title}\0${cleanAuthor ?? ""}\0${input.html ?? ""}\0${input.text ?? ""}`,
+        "utf8"
+      )
+      .digest("hex")
+      .slice(0, 24);
+    const cacheKey = `clip:${normalizedUrl}:${contentHash}`;
+
+    const now = Date.now();
+    const cached = this.pageCache.get(cacheKey);
+    if (cached && now - cached.createdAt < TELEGRAPH_CACHE_TTL_MS) {
+      return { ...cached.page, cached: true };
+    }
+
+    const contentNodes = webClipToTelegraphNodes({
+      ...input,
+      url: normalizedUrl,
+      title,
+      author: cleanAuthor ?? undefined,
+    });
+    const accessToken = await this.getOrCreateAccessToken();
+
+    const result = await this.postTelegraphApi("createPage", {
+      access_token: accessToken,
+      title,
+      author_name: authorName,
+      author_url: normalizedUrl,
+      content: contentNodes,
+      return_content: false,
+    });
+
+    const pageUrl = typeof result.url === "string" ? result.url : "";
+    const pagePath = typeof result.path === "string" ? result.path : "";
+    if (!pageUrl) {
+      throw new Error("Telegraph 未返回有效页面链接。");
+    }
+
+    const page: TelegraphPageResult = {
+      url: pageUrl,
+      path: pagePath,
+      title,
+      accountName: cleanAuthor,
+      cached: false,
+    };
+    this.pageCache.set(cacheKey, { page, createdAt: now });
     return page;
   }
 }

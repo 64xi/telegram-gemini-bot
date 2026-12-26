@@ -185,4 +185,5 @@ export interface AppConfig {
   webappEnabled?: boolean;
   webappPort?: number;
   webappUrl?: string | null;
+  webappClipToken?: string | null;
 }

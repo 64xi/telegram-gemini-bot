@@ -69,7 +69,9 @@ import {
 } from "../src/styles.js";
 import {
   TelegraphService,
+  buildImageProxyUrl,
   buildWechatImageProxyUrl,
+  webClipToTelegraphNodes,
   wechatArticleToTelegraphNodes,
 } from "../src/telegraph.js";
 import {
@@ -3622,6 +3624,323 @@ describe("StickerCatalog & intent utilities", () => {
       expect(personas.list()).toHaveLength(0);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("converts Discuz/COLG web clips and plain text into Telegraph nodes with image proxy and noise filtering", () => {
+    // 1. 校验防盗链图片代理与内网 IP 防护
+    expect(buildImageProxyUrl("https://pic1.zhimg.com/v2-abc.jpg")).toContain("https://wsrv.nl/?url=");
+    expect(buildImageProxyUrl("https://wx1.sinaimg.cn/large/abc.jpg")).toContain("https://wsrv.nl/?url=");
+    expect(buildImageProxyUrl("https://i0.hdslb.com/bfs/article/a.png")).toContain("https://wsrv.nl/?url=");
+    expect(buildImageProxyUrl("https://img.nga.178.com/attachments/mon_202612/a.jpg")).toContain("https://wsrv.nl/?url=");
+    expect(buildImageProxyUrl("https://mmbiz.qpic.cn/sz_mmbiz_jpg/test/640")).toContain("https://wsrv.nl/?url=");
+    expect(buildImageProxyUrl("https://img.colg.cn/forum/202612/boss.jpg")).toBe(
+      "https://img.colg.cn/forum/202612/boss.jpg"
+    );
+    expect(buildImageProxyUrl("http://127.0.0.1:8080/internal.png")).toBe(
+      "http://127.0.0.1:8080/internal.png"
+    );
+    expect(buildImageProxyUrl("http://192.168.1.10/lan.png")).toBe(
+      "http://192.168.1.10/lan.png"
+    );
+
+    // 2. 校验 Discuz/COLG 懒加载属性优先级、相对路径补全与表情/占位/头像图过滤
+    const colHtml = [
+      "<h2>120 级团本开荒机制汇总</h2>",
+      '<p>查看 <a href="/thread-888888-1-1.html">前置攻略帖</a> 或 <a href="javascript:void(0)">无效脚本</a>。</p>',
+      '<p><a href="javascript:;"><img id="aimg_1" src="static/image/common/none.gif" zoomfile="data/attachment/forum/202612/boss_zoom.jpg" file="data/attachment/forum/202612/boss_file.jpg" /></a></p>',
+      '<p><img src="static/image/common/none.gif" file="//img.colg.cn/forum/202612/phase2.png" /></p>',
+      '<p><img data-original="https://i0.hdslb.com/bfs/article/guide.jpg" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" /></p>',
+      '<p><img src="static/image/smiley/default/smile.gif" smilieid="1" />',
+      '<img src="https://bbs.colg.cn/smilies/colg/01.gif" />',
+      '<img src="https://bbs.colg.cn/uc_server/avatar.php?uid=123" />',
+      '<img src="static/image/common/none.gif" /></p>',
+    ].join("\n");
+
+    const nodes = webClipToTelegraphNodes({
+      url: "https://bbs.colg.cn/thread-999999-1-1.html",
+      title: "120 级团本开荒机制汇总",
+      author: "COLG攻略组",
+      html: colHtml,
+    });
+    const json = JSON.stringify(nodes);
+
+    // zoomfile 优先于 file/src 且自动补全相对路径
+    expect(json).toContain("https://bbs.colg.cn/data/attachment/forum/202612/boss_zoom.jpg");
+    expect(json).not.toContain("boss_file.jpg");
+    // protocol-relative file 补全为 https://
+    expect(json).toContain("https://img.colg.cn/forum/202612/phase2.png");
+    // data-original 防盗链图走 wsrv.nl 代理
+    expect(json).toContain(
+      `https://wsrv.nl/?url=${encodeURIComponent("https://i0.hdslb.com/bfs/article/guide.jpg")}`
+    );
+    // 相对路径超链接补全；javascript: 链接不会生成 <a>
+    expect(json).toContain('{"tag":"a","attrs":{"href":"https://bbs.colg.cn/thread-888888-1-1.html"},"children":["前置攻略帖"]}');
+    expect(json).not.toContain("javascript:");
+    // 表情、占位图、头像与 data: 全部被过滤
+    expect(json).not.toContain("none.gif");
+    expect(json).not.toContain("smile.gif");
+    expect(json).not.toContain("smilies/");
+    expect(json).not.toContain("avatar.php");
+    expect(json).not.toContain("data:image/gif");
+    // 保留文末原文链接
+    expect(json).toContain("原文链接：");
+    expect(json).toContain("https://bbs.colg.cn/thread-999999-1-1.html");
+
+    // 3. 仅传纯文本 text 时按段落降级为 <p> 节点
+    const textOnlyNodes = webClipToTelegraphNodes({
+      url: "https://example.com/note",
+      title: "纯文本笔记",
+      text: "第一段内容。\n\n第二段内容。\n第三段内容。",
+    });
+    expect(textOnlyNodes[0]).toEqual({ tag: "p", children: ["第一段内容。"] });
+    expect(textOnlyNodes[1]).toEqual({ tag: "p", children: ["第二段内容。"] });
+    expect(textOnlyNodes[2]).toEqual({ tag: "p", children: ["第三段内容。"] });
+    expect(JSON.stringify(textOnlyNodes)).toContain("https://example.com/note");
+  });
+
+  it("serves POST/OPTIONS /api/clip-iv with token auth, 4MB body support, caching, and Telegram push", async () => {
+    const dataDir = createTempDir();
+    const cfgLoaded = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:tok",
+      GEMINI_API_KEY: "AQ.key",
+      WEBAPP_ENABLED: "true",
+      WEBAPP_CLIP_TOKEN: "clip_secret_xyz",
+    });
+    expect(cfgLoaded.webappClipToken).toBe("clip_secret_xyz");
+
+    const baseConfig: AppConfig = {
+      telegramBotToken: "123456:CLIP_TEST_TOKEN",
+      geminiApiKey: "AQ.test-key",
+      useVertexAi: false,
+      allowedUserIds: new Set([111, 222]),
+      adminUserIds: new Set([111]),
+      defaultModel: "gemini-helium",
+      defaultThinkingLevel: "default",
+      maxHistoryTurns: 10,
+      maxHistoryChars: 20000,
+      maxMemories: 20,
+      maxFileBytes: 10 * 1024 * 1024,
+      defaultSearchEnabled: false,
+      defaultStickerEnabled: true,
+      stickerSetNames: [],
+      customEmojiSetNames: [],
+      defaultSystemPrompt: "默认提示词",
+      businessTriggers: ["@哈基米"],
+      businessMaxRecentMessages: 80,
+      businessSummarizeBatchSize: 30,
+      businessSummaryModel: null,
+      timeZone: "Asia/Shanghai",
+      maxRemindersPerUser: 30,
+      styleLearnBatchSize: 30,
+      dataDir,
+      nonameTgLogPath: path.join(dataDir, "noname.log"),
+      webappEnabled: true,
+      webappPort: 0,
+      webappUrl: null,
+      webappClipToken: null,
+    };
+
+    const store = new ChatStore({
+      dataDir,
+      defaultModel: baseConfig.defaultModel,
+      defaultSearchEnabled: false,
+      maxHistoryTurns: 10,
+      maxHistoryChars: 20000,
+    });
+    const personas = new PersonaStore({ dataDir });
+    const reminders = new ReminderStore({ dataDir, timeZone: "Asia/Shanghai" });
+    const vps = new VpsMonitor({ dataDir, cpuSampleMs: 5 });
+    const dnfGold = new DnfGoldService();
+    const dnfHistory = new DnfHistoryStore({ dataDir, timeZone: "Asia/Shanghai" });
+
+    let createPageCalls = 0;
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const urlStr = String(input);
+      if (urlStr.endsWith("/createAccount")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { access_token: "tgph_clip_token_1" } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (urlStr.endsWith("/createPage")) {
+        createPageCalls += 1;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              url: `https://telegra.ph/COLG-Guide-${createPageCalls}`,
+              path: `COLG-Guide-${createPageCalls}`,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const telegraph = new TelegraphService({ dataDir, fetchFn: mockFetch as unknown as typeof fetch });
+    const pushedMessages: Array<{ chatId: number; html: string }> = [];
+
+    // 1. 未配置 WEBAPP_CLIP_TOKEN 时返回 503
+    const disabledServer = createWebappServer({
+      config: baseConfig,
+      store,
+      personas,
+      reminders,
+      vps,
+      dnfGold,
+      dnfHistory,
+      telegraph,
+      sendTelegramMessage: async (chatId, html) => {
+        pushedMessages.push({ chatId, html });
+      },
+    });
+    await new Promise<void>((resolve) => disabledServer.listen(0, "127.0.0.1", resolve));
+    const disabledPort = (disabledServer.address() as AddressInfo).port;
+    try {
+      const res503 = await fetch(`http://127.0.0.1:${disabledPort}/api/clip-iv`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Clip-Token": "any" },
+        body: JSON.stringify({ url: "https://bbs.colg.cn/thread-1-1-1.html", title: "测试", text: "正文" }),
+      });
+      expect(res503.status).toBe(503);
+    } finally {
+      await new Promise<void>((resolve) => disabledServer.close(() => resolve()));
+    }
+
+    // 2. 开启 WEBAPP_ENABLED + WEBAPP_CLIP_TOKEN 后测试预检、鉴权、大 HTML 与推送
+    const enabledServer = createWebappServer({
+      config: { ...baseConfig, webappClipToken: "super_secret_clip_token_2026" },
+      store,
+      personas,
+      reminders,
+      vps,
+      dnfGold,
+      dnfHistory,
+      telegraph,
+      sendTelegramMessage: async (chatId, html) => {
+        pushedMessages.push({ chatId, html });
+      },
+    });
+    await new Promise<void>((resolve) => enabledServer.listen(0, "127.0.0.1", resolve));
+    const port = (enabledServer.address() as AddressInfo).port;
+    const clipUrl = `http://127.0.0.1:${port}/api/clip-iv`;
+
+    try {
+      // OPTIONS CORS 预检
+      const optRes = await fetch(clipUrl, { method: "OPTIONS" });
+      expect(optRes.status).toBe(204);
+      expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
+      expect(optRes.headers.get("access-control-allow-headers")).toContain("X-Clip-Token");
+
+      // 错误或缺失 Token 返回 401
+      const noTokRes = await fetch(clipUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://bbs.colg.cn/thread-1-1-1.html", title: "测试", text: "正文" }),
+      });
+      expect(noTokRes.status).toBe(401);
+
+      const badTokRes = await fetch(clipUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Clip-Token": "wrong_token" },
+        body: JSON.stringify({ url: "https://bbs.colg.cn/thread-1-1-1.html", title: "测试", text: "正文" }),
+      });
+      expect(badTokRes.status).toBe(401);
+
+      // 非白名单 chatId 返回 403；无效 url / 缺正文返回 400
+      const badChatRes = await fetch(clipUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Clip-Token": "super_secret_clip_token_2026",
+        },
+        body: JSON.stringify({
+          url: "https://bbs.colg.cn/thread-1-1-1.html",
+          title: "测试",
+          text: "正文",
+          chatId: 999999,
+        }),
+      });
+      expect(badChatRes.status).toBe(403);
+
+      const badUrlRes = await fetch(clipUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Clip-Token": "super_secret_clip_token_2026",
+        },
+        body: JSON.stringify({ url: "javascript:alert(1)", title: "测试", text: "正文" }),
+      });
+      expect(badUrlRes.status).toBe(400);
+
+      // 超过 64KB（约 250KB）的大 HTML 帖子正常接收、生成 Telegraph 并自动推送给默认管理员 111
+      const largeHtml =
+        "<h2>COLG 大型攻略帖</h2>" +
+        '<p><img src="static/image/common/none.gif" zoomfile="data/attachment/forum/big.jpg" /></p>' +
+        `<p>${"这是一段详细的副本机制解析内容，包含配装与伤害测算。".repeat(3200)}</p>`;
+      expect(Buffer.byteLength(largeHtml, "utf8")).toBeGreaterThan(200 * 1024);
+
+      const okRes = await fetch(clipUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Clip-Token": "super_secret_clip_token_2026",
+        },
+        body: JSON.stringify({
+          url: "https://bbs.colg.cn/thread-123456-1-1.html",
+          title: "COLG 大型攻略帖",
+          author: "DNF大佬",
+          html: largeHtml,
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("access-control-allow-origin")).toBe("*");
+      const okJson = (await okRes.json()) as {
+        ok: boolean;
+        title: string;
+        telegraphUrl: string;
+        sourceUrl: string;
+        cached: boolean;
+      };
+      expect(okJson).toEqual({
+        ok: true,
+        title: "COLG 大型攻略帖",
+        telegraphUrl: "https://telegra.ph/COLG-Guide-1",
+        sourceUrl: "https://bbs.colg.cn/thread-123456-1-1.html",
+        cached: false,
+      });
+      expect(createPageCalls).toBe(1);
+      expect(pushedMessages).toHaveLength(1);
+      expect(pushedMessages[0].chatId).toBe(111);
+      expect(pushedMessages[0].html).toContain("COLG 大型攻略帖");
+      expect(pushedMessages[0].html).toContain("https://telegra.ph/COLG-Guide-1");
+      expect(pushedMessages[0].html).toContain("https://bbs.colg.cn/thread-123456-1-1.html");
+
+      // 使用 Authorization: Bearer 重复提交同内容命中 24h 缓存，并推送至指定白名单 chatId=222
+      const cachedRes = await fetch(clipUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer super_secret_clip_token_2026",
+        },
+        body: JSON.stringify({
+          url: "https://bbs.colg.cn/thread-123456-1-1.html",
+          title: "COLG 大型攻略帖",
+          author: "DNF大佬",
+          html: largeHtml,
+          chatId: 222,
+        }),
+      });
+      expect(cachedRes.status).toBe(200);
+      const cachedJson = (await cachedRes.json()) as { cached: boolean; telegraphUrl: string };
+      expect(cachedJson.cached).toBe(true);
+      expect(cachedJson.telegraphUrl).toBe("https://telegra.ph/COLG-Guide-1");
+      expect(createPageCalls).toBe(1);
+      expect(pushedMessages).toHaveLength(2);
+      expect(pushedMessages[1].chatId).toBe(222);
+    } finally {
+      await new Promise<void>((resolve) => enabledServer.close(() => resolve()));
     }
   });
 });

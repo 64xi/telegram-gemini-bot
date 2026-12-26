@@ -5,6 +5,7 @@ import path from "node:path";
 import type { DnfGoldService } from "./dnf.js";
 import type { DnfHistoryStore } from "./dnfHistory.js";
 import { parseThinkingLevel } from "./config.js";
+import { escapeHtml } from "./formatting.js";
 import {
   FALLBACK_MODELS,
   VERTEX_EXPRESS_MODELS,
@@ -16,12 +17,21 @@ import type { PersonaStore } from "./personas.js";
 import { estimateUsageCost } from "./pricing.js";
 import { formatRepeatBadge, formatZonedDateTime, type ReminderStore } from "./reminders.js";
 import type { ChatStore } from "./storage.js";
+import type { TelegraphService } from "./telegraph.js";
 import type { AppConfig } from "./types.js";
 import type { VpsMonitor } from "./vps.js";
 
 const DEFAULT_AUTH_MAX_AGE_SEC = 24 * 60 * 60;
 const MAX_CLOCK_SKEW_SEC = 300;
 const MAX_JSON_BODY_BYTES = 64 * 1024;
+const MAX_CLIP_JSON_BODY_BYTES = 4 * 1024 * 1024;
+
+const CLIP_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Clip-Token, Authorization",
+  "Access-Control-Max-Age": "86400",
+};
 
 export interface VerifiedTelegramUser {
   id: number;
@@ -152,6 +162,8 @@ export interface WebappServerDependencies {
   vps: VpsMonitor;
   dnfGold: DnfGoldService;
   dnfHistory: DnfHistoryStore;
+  telegraph?: TelegraphService;
+  sendTelegramMessage?: (chatId: number, html: string) => Promise<void>;
   lookupTelegramChat?: (chatId: number) => Promise<TelegramChatProfile | null>;
   fetchTelegramAvatar?: (fileId: string) => Promise<TelegramAvatarBinary | null>;
   publicDir?: string;
@@ -171,32 +183,80 @@ const MIME_MAP: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
-function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+class PayloadTooLargeError extends Error {
+  constructor(message = "请求体过大") {
+    super(message);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+class InvalidJsonBodyError extends Error {
+  constructor(message = "JSON 解析失败") {
+    super(message);
+    this.name = "InvalidJsonBodyError";
+  }
+}
+
+function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  extraHeaders?: Record<string, string>
+): void {
   const payload = JSON.stringify(data);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
+    ...extraHeaders,
   });
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function extractClipToken(req: IncomingMessage): string {
+  const xClip = req.headers["x-clip-token"];
+  const xClipVal = (Array.isArray(xClip) ? xClip[0] : xClip)?.trim();
+  if (xClipVal) {
+    return xClipVal;
+  }
+  const authHeader = req.headers.authorization;
+  const authVal = (Array.isArray(authHeader) ? authHeader[0] : authHeader)?.trim() ?? "";
+  const bearerMatch = authVal.match(/^Bearer\s+(.+)$/i);
+  return bearerMatch ? bearerMatch[1].trim() : "";
+}
+
+function verifyClipToken(provided: string, expected: string): boolean {
+  const providedBuf = Buffer.from(provided, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (providedBuf.length === 0 || providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number = MAX_JSON_BODY_BYTES
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
+    let rejected = false;
 
     req.on("data", (chunk: Buffer) => {
+      if (rejected) return;
       totalBytes += chunk.length;
-      if (totalBytes > MAX_JSON_BODY_BYTES) {
-        reject(new Error("请求体过大"));
-        req.destroy();
+      if (totalBytes > maxBytes) {
+        rejected = true;
+        reject(new PayloadTooLargeError("请求体过大"));
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (rejected) return;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
         resolve({});
@@ -205,15 +265,17 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
       try {
         const parsed = JSON.parse(raw) as unknown;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          reject(new Error("JSON 请求体必须为对象"));
+          reject(new InvalidJsonBodyError("JSON 请求体必须为对象"));
           return;
         }
         resolve(parsed as Record<string, unknown>);
       } catch {
-        reject(new Error("JSON 解析失败"));
+        reject(new InvalidJsonBodyError("JSON 解析失败"));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (!rejected) reject(err);
+    });
   });
 }
 
@@ -285,6 +347,8 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
     vps,
     dnfGold,
     dnfHistory,
+    telegraph,
+    sendTelegramMessage,
     lookupTelegramChat,
     fetchTelegramAvatar,
   } = deps;
@@ -482,6 +546,177 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
           uptimeSec: Math.floor(process.uptime()),
           timestamp: Date.now(),
         });
+        return;
+      }
+
+      // 浏览器小书签 / iOS 快捷指令网页剪藏 → Telegraph Instant View 推送接口
+      if (pathname === "/api/clip-iv") {
+        if (method === "OPTIONS") {
+          res.writeHead(204, CLIP_CORS_HEADERS);
+          res.end();
+          return;
+        }
+        if (method !== "POST") {
+          sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, CLIP_CORS_HEADERS);
+          return;
+        }
+
+        const expectedToken = (config.webappClipToken ?? "").trim();
+        if (!config.webappEnabled || !expectedToken || !telegraph) {
+          sendJson(
+            res,
+            503,
+            { ok: false, error: "剪藏接口未启用（需开启 WEBAPP_ENABLED=true 并配置 WEBAPP_CLIP_TOKEN）。" },
+            CLIP_CORS_HEADERS
+          );
+          return;
+        }
+
+        const providedToken = extractClipToken(req);
+        if (!verifyClipToken(providedToken, expectedToken)) {
+          sendJson(
+            res,
+            401,
+            { ok: false, error: "剪藏令牌无效或缺失（请通过 X-Clip-Token 或 Authorization: Bearer 传入）。" },
+            CLIP_CORS_HEADERS
+          );
+          return;
+        }
+
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req, MAX_CLIP_JSON_BODY_BYTES);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(
+              res,
+              413,
+              { ok: false, error: "剪藏内容超过 4MB 上限。" },
+              CLIP_CORS_HEADERS
+            );
+            return;
+          }
+          sendJson(
+            res,
+            400,
+            { ok: false, error: err instanceof Error ? err.message : "无效的 JSON 请求体。" },
+            CLIP_CORS_HEADERS
+          );
+          return;
+        }
+
+        const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
+        let parsedSourceUrl: URL;
+        try {
+          parsedSourceUrl = new URL(rawUrl);
+          if (parsedSourceUrl.protocol !== "http:" && parsedSourceUrl.protocol !== "https:") {
+            throw new Error("invalid protocol");
+          }
+        } catch {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: "请提供合法的 http:// 或 https:// 原文链接 url。" },
+            CLIP_CORS_HEADERS
+          );
+          return;
+        }
+        const sourceUrl = parsedSourceUrl.toString();
+
+        if (body.title !== undefined && typeof body.title !== "string") {
+          sendJson(res, 400, { ok: false, error: "title 必须为字符串。" }, CLIP_CORS_HEADERS);
+          return;
+        }
+        const title = (typeof body.title === "string" ? body.title.trim() : "") || parsedSourceUrl.hostname;
+        const author = typeof body.author === "string" && body.author.trim() ? body.author.trim() : undefined;
+        const html = typeof body.html === "string" && body.html.trim() ? body.html : undefined;
+        const text = typeof body.text === "string" && body.text.trim() ? body.text : undefined;
+
+        if (!html && !text) {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: "html 与 text 至少需要提供一项非空正文内容。" },
+            CLIP_CORS_HEADERS
+          );
+          return;
+        }
+
+        let targetChatId: number | undefined;
+        if (body.chatId === undefined || body.chatId === null || body.chatId === "") {
+          targetChatId = config.adminUserIds.values().next().value;
+          if (targetChatId === undefined) {
+            sendJson(
+              res,
+              400,
+              { ok: false, error: "未配置默认管理员 ADMIN_USER_IDS，且未指定 chatId。" },
+              CLIP_CORS_HEADERS
+            );
+            return;
+          }
+        } else {
+          const parsedChatId =
+            typeof body.chatId === "number"
+              ? body.chatId
+              : Number.parseInt(String(body.chatId).trim(), 10);
+          if (!Number.isSafeInteger(parsedChatId) || parsedChatId === 0) {
+            sendJson(res, 400, { ok: false, error: "请提供有效的 chatId。" }, CLIP_CORS_HEADERS);
+            return;
+          }
+          if (!config.adminUserIds.has(parsedChatId) && !config.allowedUserIds.has(parsedChatId)) {
+            sendJson(
+              res,
+              403,
+              { ok: false, error: "⛔ 目标 chatId 不在允许的管理员或白名单用户范围内。" },
+              CLIP_CORS_HEADERS
+            );
+            return;
+          }
+          targetChatId = parsedChatId;
+        }
+
+        try {
+          const page = await telegraph.createClipInstantView({
+            url: sourceUrl,
+            title,
+            author,
+            html,
+            text,
+          });
+
+          if (sendTelegramMessage) {
+            const msgLines = [
+              `📰 <b>${escapeHtml(page.title)}</b>`,
+              ...(author ? [`✍️ ${escapeHtml(author)}`] : []),
+              `⚡ <a href="${escapeHtml(page.url)}">打开 Instant View（Telegraph）</a>`,
+              `🔗 <a href="${escapeHtml(sourceUrl)}">原文链接</a>`,
+            ];
+            await sendTelegramMessage(targetChatId, msgLines.join("\n"));
+          }
+
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              title: page.title,
+              telegraphUrl: page.url,
+              sourceUrl,
+              cached: page.cached,
+            },
+            CLIP_CORS_HEADERS
+          );
+        } catch (err) {
+          sendJson(
+            res,
+            502,
+            {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            CLIP_CORS_HEADERS
+          );
+        }
         return;
       }
 

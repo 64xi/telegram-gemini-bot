@@ -176,5 +176,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : Boolean(env.WEBAPP_PORT?.trim()),
     webappPort: parsePositiveInt(env.WEBAPP_PORT, 8090),
     webappUrl: env.WEBAPP_URL?.trim() || null,
+    webappClipToken: env.WEBAPP_CLIP_TOKEN?.trim() || null,
   };
 }
