@@ -29,33 +29,11 @@ export function MonitorTab({
   const s = vpsData.snapshot;
   const hist = vpsData.history || [];
 
-  const bars = [
-    {
-      label: `CPU (${s.cpuCores} 核 · 负载 ${s.loadAvg.map((x) => x.toFixed(2)).join("/")})`,
-      pct: s.cpuUsagePercent,
-      right: `${s.cpuUsagePercent.toFixed(1)}%`,
-    },
-    {
-      label: `内存 (${formatBytes(s.memory.usedBytes)} / ${formatBytes(s.memory.totalBytes)})`,
-      pct: s.memory.usedPercent,
-      right: `${s.memory.usedPercent.toFixed(1)}%`,
-    },
-    ...(s.disk
-      ? [
-          {
-            label: `磁盘 (${formatBytes(s.disk.usedBytes)} / ${formatBytes(s.disk.totalBytes)})`,
-            pct: s.disk.usedPercent,
-            right: `${s.disk.usedPercent.toFixed(1)}%`,
-          },
-        ]
-      : []),
-  ];
-
   const vpsChartConfig = useMemo<ChartConfiguration>(() => {
     const isDark = theme === "dark";
     const text = isDark ? "#F5F5F7" : "#1D1D1F";
-    const hint = isDark ? "#9B9BA3" : "#6E6E73";
-    const grid = isDark ? "rgba(255,255,255,0.10)" : "rgba(60,60,67,0.12)";
+    const hint = isDark ? "#A8A8B3" : "#52525B";
+    const grid = isDark ? "rgba(255,255,255,0.09)" : "rgba(60,60,67,0.10)";
     const labels = hist.map((p) => {
       const dt = new Date(p.timestamp);
       return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
@@ -106,8 +84,8 @@ export function MonitorTab({
   const nonameChartConfig = useMemo<ChartConfiguration>(() => {
     const isDark = theme === "dark";
     const text = isDark ? "#F5F5F7" : "#1D1D1F";
-    const hint = isDark ? "#9B9BA3" : "#6E6E73";
-    const grid = isDark ? "rgba(255,255,255,0.10)" : "rgba(60,60,67,0.12)";
+    const hint = isDark ? "#A8A8B3" : "#52525B";
+    const grid = isDark ? "rgba(255,255,255,0.09)" : "rgba(60,60,67,0.10)";
     return {
       type: "bar",
       data: {
@@ -149,25 +127,63 @@ export function MonitorTab({
       <div className="card">
         <div className="card-head">
           <span className="card-title">VPS 状态</span>
-          <span className="badge tnum">Bot 运行 {formatDuration(s.processUptimeSec)}</span>
+          <span className="badge quiet-badge tnum">Bot {formatDuration(s.processUptimeSec)}</span>
         </div>
 
-        <div className="metric-bars">
-          {bars.map((b) => (
-            <div key={b.label}>
+        <div className="hero-pair">
+          <div className="hero-pair-item">
+            <span className="hero-eyebrow">CPU 占用</span>
+            <div className={`hero-value sm tnum ${barSeverity(s.cpuUsagePercent)}`}>
+              {s.cpuUsagePercent.toFixed(1)}
+              <span className="hero-unit">%</span>
+            </div>
+            <div className="bar-track" style={{ marginTop: 4 }}>
+              <div
+                className={`bar-fill ${barSeverity(s.cpuUsagePercent)}`}
+                style={{ width: `${Math.min(100, Math.max(0, s.cpuUsagePercent))}%` }}
+              />
+            </div>
+            <span className="muted-text tnum" style={{ marginTop: 2 }}>
+              {s.cpuCores} 核 · 负载 {s.loadAvg[0].toFixed(2)}
+            </span>
+          </div>
+
+          <div className="hero-pair-item">
+            <span className="hero-eyebrow">内存占用</span>
+            <div className={`hero-value sm tnum ${barSeverity(s.memory.usedPercent)}`}>
+              {s.memory.usedPercent.toFixed(1)}
+              <span className="hero-unit">%</span>
+            </div>
+            <div className="bar-track" style={{ marginTop: 4 }}>
+              <div
+                className={`bar-fill ${barSeverity(s.memory.usedPercent)}`}
+                style={{ width: `${Math.min(100, Math.max(0, s.memory.usedPercent))}%` }}
+              />
+            </div>
+            <span className="muted-text tnum" style={{ marginTop: 2 }}>
+              {formatBytes(s.memory.usedBytes)} / {formatBytes(s.memory.totalBytes)}
+            </span>
+          </div>
+        </div>
+
+        {s.disk && (
+          <div className="metric-bars">
+            <div>
               <div className="bar-row-head">
-                <span>{b.label}</span>
-                <strong className="tnum">{b.right}</strong>
+                <span>
+                  磁盘 ({formatBytes(s.disk.usedBytes)} / {formatBytes(s.disk.totalBytes)})
+                </span>
+                <strong className="tnum">{s.disk.usedPercent.toFixed(1)}%</strong>
               </div>
               <div className="bar-track">
                 <div
-                  className={`bar-fill ${barSeverity(b.pct)}`}
-                  style={{ width: `${Math.min(100, Math.max(0, b.pct))}%` }}
+                  className={`bar-fill ${barSeverity(s.disk.usedPercent)}`}
+                  style={{ width: `${Math.min(100, Math.max(0, s.disk.usedPercent))}%` }}
                 />
               </div>
             </div>
-          ))}
-        </div>
+          </div>
+        )}
 
         <div className="meta-grid">
           <div className="meta-item">
@@ -216,18 +232,18 @@ export function MonitorTab({
           />
         </div>
 
-        <div className="kpi-row">
-          <div className="kpi-box">
-            <div className="kpi-label">总访问 PV</div>
-            <div className="kpi-val tnum">{nonameData.totalVisits}</div>
-          </div>
-          <div className="kpi-box">
-            <div className="kpi-label">去重用户 UV</div>
-            <div className="kpi-val tnum">{nonameData.uniqueUsers}</div>
-          </div>
-          <div className="kpi-box">
-            <div className="kpi-label">今日访问</div>
-            <div className="kpi-val tnum">{nonameData.todayVisits}</div>
+        <div className="hero-stat">
+          <div className="hero-eyebrow">累计访问 PV</div>
+          <div className="hero-value tnum">{nonameData.totalVisits}</div>
+          <div className="hero-meta-row">
+            <div className="hero-meta-item">
+              <span className="hero-meta-label">去重用户 UV</span>
+              <span className="hero-meta-val tnum">{nonameData.uniqueUsers} 人</span>
+            </div>
+            <div className="hero-meta-item">
+              <span className="hero-meta-label">今日访问</span>
+              <span className="hero-meta-val tnum">{nonameData.todayVisits} 次</span>
+            </div>
           </div>
         </div>
 

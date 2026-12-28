@@ -411,7 +411,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       <div className="card">
         <div className="card-head">
           <span className="card-title">模型与思考深度</span>
-          <span className="badge">{settingsState.scopeLabel}</span>
+          <span className="badge quiet-badge">{settingsState.scopeLabel}</span>
         </div>
 
         <div className="settings-block">
@@ -553,7 +553,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
               </span>
               <span className="persona-name">恢复默认</span>
             </div>
-            {!activePersonaId && <span className="badge">生效中</span>}
+            {!activePersonaId && <span className="active-dot" aria-label="当前生效" />}
           </div>
           <div className="persona-preview">跟随默认系统提示词</div>
         </div>
@@ -581,11 +581,11 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                   </span>
                   <span className="persona-name">{p.name}</span>
                 </div>
-                {isActive && <span className="badge">生效中</span>}
+                {isActive && <span className="active-dot" aria-label="当前生效" />}
               </div>
               <div className="persona-preview">{p.prompt}</div>
               <div className="persona-actions">
-                <span className="muted-text tnum">{p.id}</span>
+                <span className="muted-text">{isActive ? "生效中" : ""}</span>
                 <button
                   type="button"
                   className="mini-btn"
@@ -604,7 +604,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       </div>
 
       {/* 态度规则 */}
-      <div className="card" style={{ marginTop: 14 }}>
+      <div className="card">
         <div className="card-head">
           <span className="card-title">态度规则</span>
           <button

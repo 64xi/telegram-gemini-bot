@@ -52,7 +52,7 @@ export function ModelTab({ me, onReload, onToast }: ModelTabProps) {
             <Avatar name={userName} src={me.user.avatarUrl} size="sm" />
             <span className="card-title">模型与思考深度</span>
           </div>
-          <span className="badge">我的会话</span>
+          <span className="badge quiet-badge">我的会话</span>
         </div>
 
         <div className="settings-block">

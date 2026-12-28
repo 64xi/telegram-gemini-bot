@@ -159,18 +159,34 @@ export function BillingTab({
           />
         </div>
 
-        <div className="kpi-row">
-          <div className="kpi-box">
-            <div className="kpi-label">预估总费用</div>
-            <div className="kpi-val tnum">{formatUsd(billingData.totals.estimatedUsd)}</div>
+        <div className="hero-stat">
+          <div className="hero-eyebrow">
+            <span>{metric === "usd" ? "预估总费用" : "累计消耗 Token"}</span>
           </div>
-          <div className="kpi-box">
-            <div className="kpi-label">总 Token</div>
-            <div className="kpi-val tnum">{formatCompactNum(billingData.totals.totalTokens)}</div>
+          <div className="hero-value tnum">
+            {metric === "usd"
+              ? formatUsd(billingData.totals.estimatedUsd)
+              : formatCompactNum(billingData.totals.totalTokens)}
           </div>
-          <div className="kpi-box">
-            <div className="kpi-label">累计请求</div>
-            <div className="kpi-val tnum">{billingData.totals.requestCount}</div>
+          <div className="hero-meta-row">
+            <div className="hero-meta-item">
+              <span className="hero-meta-label">
+                {metric === "usd" ? "总 Token" : "预估总费用"}
+              </span>
+              <span className="hero-meta-val tnum">
+                {metric === "usd"
+                  ? formatCompactNum(billingData.totals.totalTokens)
+                  : formatUsd(billingData.totals.estimatedUsd)}
+              </span>
+            </div>
+            <div className="hero-meta-item">
+              <span className="hero-meta-label">累计请求</span>
+              <span className="hero-meta-val tnum">{billingData.totals.requestCount} 次</span>
+            </div>
+            <div className="hero-meta-item">
+              <span className="hero-meta-label">活跃模型</span>
+              <span className="hero-meta-val tnum">{models.length} 个</span>
+            </div>
           </div>
         </div>
 

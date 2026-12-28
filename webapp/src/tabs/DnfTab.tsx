@@ -46,11 +46,24 @@ export function DnfTab({ data, theme, canSample = true, onUpdate, onToast }: Dnf
     [visibleRegions]
   );
 
+  // 3-second focal point: single selected region, or the lowest-priced visible region
+  const spotlight = useMemo(() => {
+    const withLatest = visibleRegions.filter((r) => r.latest !== null);
+    if (withLatest.length === 0) return null;
+    if (withLatest.length === 1) {
+      return { region: withLatest[0], isSingle: true };
+    }
+    const lowest = withLatest.reduce((best, cur) =>
+      cur.latest!.yuanPer100m < best.latest!.yuanPer100m ? cur : best
+    );
+    return { region: lowest, isSingle: false };
+  }, [visibleRegions]);
+
   const chartConfig = useMemo<ChartConfiguration>(() => {
     const isDark = theme === "dark";
     const text = isDark ? "#F5F5F7" : "#1D1D1F";
-    const hint = isDark ? "#9B9BA3" : "#6E6E73";
-    const grid = isDark ? "rgba(255,255,255,0.10)" : "rgba(60,60,67,0.12)";
+    const hint = isDark ? "#A8A8B3" : "#52525B";
+    const grid = isDark ? "rgba(255,255,255,0.09)" : "rgba(60,60,67,0.10)";
     const labels = data.dates.map((dt) => dt.slice(5));
 
     const datasets = visibleRegions.map((region, idx) => {
@@ -123,6 +136,45 @@ export function DnfTab({ data, theme, canSample = true, onUpdate, onToast }: Dnf
           )}
         </div>
 
+        {spotlight && spotlight.region.latest && (() => {
+          const r = spotlight.region;
+          const latest = r.latest!;
+          const nearBottom =
+            r.minYuanPer100m !== null &&
+            r.points.length >= 2 &&
+            latest.yuanPer100m <= r.minYuanPer100m * 1.015;
+          return (
+            <div className="hero-stat">
+              <div className="hero-eyebrow">
+                <span>
+                  {spotlight.isSingle ? `${r.name} · 最新报价` : `全区最低 · ${r.name}`}
+                </span>
+                {nearBottom && <span className="badge low-badge">近30日低点</span>}
+              </div>
+              <div className="hero-value tnum">
+                {metric === "yuan" ? (
+                  <>
+                    ¥{latest.yuanPer100m.toFixed(2)}
+                    <span className="hero-unit">/ 亿</span>
+                  </>
+                ) : (
+                  <>
+                    1:{latest.scaleWanPerYuan.toFixed(2)}
+                    <span className="hero-unit">万 / 元</span>
+                  </>
+                )}
+              </div>
+              <div className="hero-sub tnum">
+                {metric === "yuan"
+                  ? `买 1:${latest.scaleWanPerYuan.toFixed(2)} 万/元`
+                  : `约 ¥${latest.yuanPer100m.toFixed(2)} / 亿`}
+                {r.minYuanPer100m !== null && ` · 30日最低 ¥${r.minYuanPer100m}`}
+                {r.avgYuanPer100m !== null && ` · 均价 ¥${r.avgYuanPer100m}`}
+              </div>
+            </div>
+          );
+        })()}
+
         <div className="toolbar-row">
           <LiquidSegmented
             size="sm"
@@ -194,13 +246,14 @@ export function DnfTab({ data, theme, canSample = true, onUpdate, onToast }: Dnf
                 {nearBottom && <span className="badge low-badge">近30日低点</span>}
               </div>
               <div className="dnf-price-main tnum">
-                {latest ? `¥${latest.yuanPer100m.toFixed(2)} / 亿` : "--"}
+                {latest ? `¥${latest.yuanPer100m.toFixed(2)}` : "--"}
+                {latest && <span className="hero-unit" style={{ fontSize: 12 }}>/ 亿</span>}
               </div>
               <div className="dnf-price-sub tnum">
-                {latest ? `买 1:${latest.scaleWanPerYuan.toFixed(2)} 万/元` : "尚未采样"}
+                {latest ? `1:${latest.scaleWanPerYuan.toFixed(2)} 万/元` : "尚未采样"}
               </div>
-              <div className="dnf-price-sub tnum">
-                30日：低 ¥{r.minYuanPer100m ?? "--"} · 均 ¥{r.avgYuanPer100m ?? "--"} · 高 ¥
+              <div className="dnf-price-range tnum">
+                低 ¥{r.minYuanPer100m ?? "--"} · 均 ¥{r.avgYuanPer100m ?? "--"} · 高 ¥
                 {r.maxYuanPer100m ?? "--"}
               </div>
             </div>
