@@ -4399,6 +4399,8 @@ export function createBot({
         downloaded = await mediaDownloader.download(parsed.url, {
           mode: parsed.mode,
           maxUploadBytes: GUEST_MAX_MEDIA_BYTES,
+          allowTranscode: false,
+          timeoutMs: 25_000,
         });
         const { id: clipId, expiresAt } = mediaClips.put(downloaded);
         storedClipId = clipId;

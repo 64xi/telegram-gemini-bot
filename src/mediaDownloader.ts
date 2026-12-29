@@ -33,11 +33,15 @@ export interface DownloadedMedia {
   cleanup: () => Promise<void>;
 }
 
+export interface MediaDownloadOptions {
+  mode?: MediaDownloadMode;
+  maxUploadBytes?: number;
+  allowTranscode?: boolean;
+  timeoutMs?: number;
+}
+
 export interface MediaDownloaderLike {
-  download(
-    url: string,
-    options?: { mode?: MediaDownloadMode; maxUploadBytes?: number }
-  ): Promise<DownloadedMedia>;
+  download(url: string, options?: MediaDownloadOptions): Promise<DownloadedMedia>;
 }
 
 export interface MediaDownloaderOptions {
@@ -347,13 +351,18 @@ export class MediaDownloader implements MediaDownloaderLike {
 
   async download(
     rawUrl: string,
-    options?: { mode?: MediaDownloadMode; maxUploadBytes?: number }
+    options?: MediaDownloadOptions
   ): Promise<DownloadedMedia> {
     const mode: MediaDownloadMode = options?.mode ?? "video";
     const effectiveMaxUploadBytes =
       options?.maxUploadBytes && options.maxUploadBytes > 0
         ? Math.min(options.maxUploadBytes, this.maxUploadBytes)
         : this.maxUploadBytes;
+    const allowTranscode = options?.allowTranscode ?? true;
+    const effectiveTimeoutMs =
+      options?.timeoutMs && options.timeoutMs > 0
+        ? Math.min(options.timeoutMs, this.timeoutMs)
+        : this.timeoutMs;
     const validated = validateMediaUrl(rawUrl);
     if (!validated.ok) {
       throw new Error(validated.reason);
@@ -371,7 +380,14 @@ export class MediaDownloader implements MediaDownloaderLike {
 
     try {
       const outputTemplate = path.join(tmpDir, "media.%(ext)s");
-      const maxDownloadMb = Math.max(10, Math.floor(this.maxDownloadBytes / (1024 * 1024)));
+      const maxUploadMb = Math.max(4, Math.floor(effectiveMaxUploadBytes / (1024 * 1024)));
+      const videoBudgetMb = Math.max(3, Math.floor(maxUploadMb * 0.8));
+      const audioBudgetMb = Math.max(2, maxUploadMb - videoBudgetMb);
+      // 禁用转码模式（如访客模式）适当收紧单次拉取硬上限，防止先花半分钟拉大流才发现超限
+      const effectiveMaxDownloadBytes = allowTranscode
+        ? this.maxDownloadBytes
+        : Math.min(this.maxDownloadBytes, Math.max(effectiveMaxUploadBytes * 2, 30 * 1024 * 1024));
+      const maxDownloadMb = Math.max(10, Math.floor(effectiveMaxDownloadBytes / (1024 * 1024)));
       const args: string[] = [
         "--no-playlist",
         "--playlist-items",
@@ -398,7 +414,7 @@ export class MediaDownloader implements MediaDownloaderLike {
       if (mode === "audio") {
         args.push(
           "-f",
-          "bestaudio[filesize_approx<48M]/bestaudio/best",
+          `bestaudio[filesize_approx<${maxUploadMb}M]/bestaudio/best`,
           "-x",
           "--audio-format",
           "mp3",
@@ -411,10 +427,12 @@ export class MediaDownloader implements MediaDownloaderLike {
           "res:1080,vcodec:h264,acodec:aac,ext:mp4:m4a",
           "-f",
           [
-            "bestvideo[vcodec^=avc1][filesize_approx<42M]+bestaudio[ext=m4a]",
-            "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]",
-            "best[ext=mp4][filesize_approx<48M]",
-            "bestvideo[height<=720]+bestaudio",
+            `bestvideo[vcodec^=avc1][filesize_approx<${videoBudgetMb}M]+bestaudio[ext=m4a][filesize_approx<${audioBudgetMb}M]`,
+            `bestvideo[vcodec^=avc1][filesize_approx<${videoBudgetMb}M]+bestaudio[ext=m4a]`,
+            `best[ext=mp4][filesize_approx<${maxUploadMb}M]`,
+            `bestvideo[filesize_approx<${videoBudgetMb}M]+bestaudio[filesize_approx<${audioBudgetMb}M]`,
+            `bestvideo[vcodec^=avc1][height<=720]+bestaudio[ext=m4a]`,
+            `bestvideo[vcodec^=avc1][height<=480]+bestaudio[ext=m4a]`,
             "best[height<=720]",
             "best",
           ].join("/"),
@@ -431,7 +449,7 @@ export class MediaDownloader implements MediaDownloaderLike {
 
       try {
         await execFileAsync(this.ytDlpBin, args, {
-          timeout: this.timeoutMs,
+          timeout: effectiveTimeoutMs,
           maxBuffer: 8 * 1024 * 1024,
         });
       } catch (err) {
@@ -486,12 +504,21 @@ export class MediaDownloader implements MediaDownloaderLike {
           : undefined);
 
       // 视频模式：若超出目标大小上限，或编码不是 iPhone 友好的 h264/hevc（如 vp9/av1），尝试轻量转码压制
+      // 访客模式禁用耗时 CPU 转码（allowTranscode=false），避免超过 Telegram 响应超时窗口
       if (mode === "video") {
         const needsSizeShrink = stat.size > effectiveMaxUploadBytes;
         const incompatibleCodec =
           Boolean(probe.vcodec) && !["h264", "hevc", "h265"].includes(probe.vcodec!);
 
-        if (needsSizeShrink || incompatibleCodec) {
+        if (!allowTranscode && needsSizeShrink) {
+          const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+          const limitMb = Math.round(effectiveMaxUploadBytes / (1024 * 1024));
+          throw new Error(
+            `该视频最小可用清晰度仍有 ${sizeMb} MB，超出访客模式 ${limitMb} MB 直发上限。可改用 /dl audio 提取纯音频，或在私聊发 /dl（支持 48 MB）。`
+          );
+        }
+
+        if (allowTranscode && (needsSizeShrink || incompatibleCodec)) {
           if (durationSec && durationSec > MAX_TRANSCODE_DURATION_SEC) {
             if (needsSizeShrink) {
               const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
@@ -537,9 +564,24 @@ export class MediaDownloader implements MediaDownloaderLike {
       if (thumbFile) {
         const candidateThumb = path.join(tmpDir, thumbFile);
         const thumbStat = await fsp.stat(candidateThumb).catch(() => null);
-        // Telegram 缩略图要求 <= 200 KB
+        // Telegram 缩略图要求 <= 200 KB；原封面超限时毫秒级缩放保留真封面
         if (thumbStat && thumbStat.size > 0 && thumbStat.size <= 200 * 1024) {
           thumbnailPath = candidateThumb;
+        } else if (thumbStat && thumbStat.size > 200 * 1024) {
+          const resizedThumb = path.join(tmpDir, "thumb_resized.jpg");
+          try {
+            await execFileAsync(
+              this.ffmpegBin,
+              ["-y", "-i", candidateThumb, "-vf", "scale='min(320,iw)':-2", "-q:v", "6", resizedThumb],
+              { timeout: 10_000, maxBuffer: 1024 * 1024 }
+            );
+            const rStat = await fsp.stat(resizedThumb).catch(() => null);
+            if (rStat && rStat.size > 0 && rStat.size <= 200 * 1024) {
+              thumbnailPath = resizedThumb;
+            }
+          } catch {
+            // fallback below
+          }
         }
       }
       // 若视频缺少缩略图（或原图超过 200 KB），用 ffmpeg 截取首帧生成轻量封面，保证访客模式与预览图始终可用

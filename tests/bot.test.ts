@@ -4399,11 +4399,14 @@ describe("mediaDownloader & /dl command", () => {
     };
 
     let cleanedCount = 0;
-    const seenMaxBytes: Array<number | undefined> = [];
+    const seenOpts: Array<{ maxUploadBytes?: number; allowTranscode?: boolean }> = [];
     const mockDownloader: MediaDownloaderLike = {
       download: async (url, options) => {
         const mode = options?.mode ?? "video";
-        seenMaxBytes.push(options?.maxUploadBytes);
+        seenOpts.push({
+          maxUploadBytes: options?.maxUploadBytes,
+          allowTranscode: options?.allowTranscode,
+        });
         return {
           mode,
           filePath: mode === "audio" ? fakeAudioPath : fakeVideoPath,
@@ -4468,7 +4471,10 @@ describe("mediaDownloader & /dl command", () => {
       },
     } as never);
 
-    expect(seenMaxBytes[0]).toBe(19 * 1024 * 1024);
+    expect(seenOpts[0]).toEqual({
+      maxUploadBytes: 19 * 1024 * 1024,
+      allowTranscode: false,
+    });
     const guestVideoCall = apiCalls.find((c) => c.method === "answerGuestQuery");
     expect(guestVideoCall).toBeTruthy();
     const videoRes = guestVideoCall?.payload.result as {
