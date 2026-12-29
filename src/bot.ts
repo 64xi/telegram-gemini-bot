@@ -213,29 +213,60 @@ function describeBusinessMessageForLog(msg: NonNullable<Context["msg"]>): string
   return text || labels.join(" ");
 }
 
-function formatBusinessTranscript(entries: BusinessLogEntry[], ownerUserId?: number): string {
+const BUSINESS_KEEP_FULL_RECENT_MESSAGES = 12;
+const BUSINESS_OLD_BOT_MAX_CHARS = 180;
+
+function compactOldBotReply(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) {
+    return text;
+  }
+  return `${normalized.slice(0, maxChars)}…（早期长回复已折叠）`;
+}
+
+export function formatBusinessTranscript(
+  entries: BusinessLogEntry[],
+  ownerUserId?: number,
+  options?: { keepFullRecentCount?: number; maxOldBotChars?: number }
+): string {
+  const keepFullRecentCount = options?.keepFullRecentCount ?? Number.POSITIVE_INFINITY;
+  const maxOldBotChars = options?.maxOldBotChars ?? BUSINESS_OLD_BOT_MAX_CHARS;
+  const fullCutoffIndex =
+    Number.isFinite(keepFullRecentCount) && keepFullRecentCount >= 0
+      ? Math.max(0, entries.length - keepFullRecentCount)
+      : 0;
+
   return entries
-    .map((e) => {
+    .map((e, idx) => {
+      const isOlderEntry = idx < fullCutoffIndex;
+      const displayText =
+        e.isBot && isOlderEntry ? compactOldBotReply(e.text, maxOldBotChars) : e.text;
       if (e.isBot) {
-        return `[AI(${e.senderName})]: ${e.text}`;
+        return `[AI(${e.senderName})]: ${displayText}`;
       }
       if (ownerUserId && e.senderId) {
         const roleTag = e.senderId === ownerUserId ? "主人" : "对方好友";
-        return `[${e.senderName}(${roleTag}, ID:${e.senderId})]: ${e.text}`;
+        return `[${e.senderName}(${roleTag}, ID:${e.senderId})]: ${displayText}`;
       }
-      return `[${e.senderName}]: ${e.text}`;
+      return `[${e.senderName}]: ${displayText}`;
     })
     .join("\n");
 }
 
-function buildBusinessSummaryPrompt(existingSummary: string, overflowBatch: BusinessLogEntry[]): string {
+export function buildBusinessSummaryPrompt(
+  existingSummary: string,
+  overflowBatch: BusinessLogEntry[]
+): string {
+  // 压缩摘要时始终使用完整原文，不折叠早期机器人回复
   const transcript = formatBusinessTranscript(overflowBatch);
   return [
     "请将以下两位好友私聊的历史对话压缩成一份简洁、准确的中文「前情提要」，供后续聊天助手回忆使用。",
     "要求：",
-    "1. 保留关键人物、事件、约定、结论、偏好、未完话题和有趣的新梗；",
+    "1. 固定按以下两段结构输出，避免反复压缩丢失早期重要信息：",
+    "【长期档案】记录双方稳定的偏好、习惯、重要人物关系、长期约定与未完成事项（除非明确变更或过期，合并时务必保留）；",
+    "【近期话题】记录近期聊到的具体事件、结论、有趣的新梗和未完话题（随时间推移精简更早的琐事）；",
     "2. 合并已有前情提要与新增对话，去掉重复寒暄和无关废话；",
-    "3. 控制在 400~700 字以内，使用简洁条目或短段落，不要添加客套话。",
+    "3. 总字数控制在 400~700 字以内，使用简洁条目或短段落，不要添加客套话。",
     "",
     existingSummary ? `[已有前情提要]\n${existingSummary}\n` : "",
     `[新增需要压缩的旧对话（共 ${overflowBatch.length} 条）]\n${transcript}`,
@@ -244,7 +275,7 @@ function buildBusinessSummaryPrompt(existingSummary: string, overflowBatch: Busi
     .join("\n");
 }
 
-function buildBusinessContextPrompt(
+export function buildBusinessContextPrompt(
   bizState: BusinessChatState,
   senderName: string,
   question: string,
@@ -257,8 +288,12 @@ function buildBusinessContextPrompt(
   }
   const historyLines = bizState.recentMessages.slice(-80);
   if (historyLines.length > 0) {
+    // 近全远简：最近 12 条保留完整原文，更早记录中真人消息 100% 保留、AI 历史长回复折叠至 ~180 字
     sections.push(
-      `[近期私聊记录（按时间顺序）]\n${formatBusinessTranscript(historyLines, bizState.ownerUserId)}`
+      `[近期私聊记录（按时间顺序）]\n${formatBusinessTranscript(historyLines, bizState.ownerUserId, {
+        keepFullRecentCount: BUSINESS_KEEP_FULL_RECENT_MESSAGES,
+        maxOldBotChars: BUSINESS_OLD_BOT_MAX_CHARS,
+      })}`
     );
   }
   if (quotedText) {

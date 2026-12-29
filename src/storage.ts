@@ -44,6 +44,7 @@ export interface ChatStoreOptions {
   maxHistoryChars: number;
   maxMemories?: number;
   businessMaxRecentMessages?: number;
+  businessSummarizeBatchSize?: number;
 }
 
 function sanitizeStyleBinding(raw: unknown): StyleBinding | undefined {
@@ -665,7 +666,12 @@ export class ChatStore {
 
     const maxRecent = Math.max(4, this.options.businessMaxRecentMessages ?? 80);
     if (state.recentMessages.length > maxRecent) {
-      const overflowCount = state.recentMessages.length - maxRecent;
+      // 分块淘汰（Block Eviction）：满窗口时一次淘汰一整批旧消息，让随后整批对话的上下文前缀保持稳定，
+      // 便于命中 Gemini 隐式 Prompt Caching（前缀命中部分输入费率大幅降低）
+      const configuredBatch = Math.max(1, this.options.businessSummarizeBatchSize ?? 30);
+      const maxBlock = Math.max(1, Math.floor(maxRecent / 2));
+      const targetEvict = Math.min(configuredBatch, maxBlock);
+      const overflowCount = Math.max(state.recentMessages.length - maxRecent, targetEvict);
       const overflowed = state.recentMessages.splice(0, overflowCount);
       state.pendingOverflow.push(...overflowed);
     }

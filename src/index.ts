@@ -32,6 +32,7 @@ async function main(): Promise<void> {
     maxHistoryChars: config.maxHistoryChars,
     maxMemories: config.maxMemories,
     businessMaxRecentMessages: config.businessMaxRecentMessages,
+    businessSummarizeBatchSize: config.businessSummarizeBatchSize,
   });
   const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi, {
     bilibiliSessdata: config.bilibiliSessdata,

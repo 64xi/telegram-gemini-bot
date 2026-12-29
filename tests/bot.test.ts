@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ADMIN_BOT_COMMANDS,
   USER_BOT_COMMANDS,
+  buildBusinessContextPrompt,
+  buildBusinessSummaryPrompt,
   createBot,
   matchesBusinessTrigger,
   processDueReminders,
@@ -396,6 +398,7 @@ describe("Telegram bot integration", () => {
       maxHistoryChars: config.maxHistoryChars,
       maxMemories: config.maxMemories,
       businessMaxRecentMessages: config.businessMaxRecentMessages,
+      businessSummarizeBatchSize: config.businessSummarizeBatchSize,
     });
 
     const streamCalls: StreamReplyInput[] = [];
@@ -4577,5 +4580,85 @@ describe("mediaDownloader & /dl command", () => {
     // 释放 MediaClipStore 时自动清理剩余 2 个访客临时条目
     mediaClips.dispose();
     expect(cleanedCount).toBe(3);
+  });
+});
+
+describe("Business Mode context optimization (block eviction, tiered compaction, two-part summary)", () => {
+  it("uses block eviction to stabilize prompt prefix across 30 turns and folds only older long bot replies", () => {
+    const dir = createTempDir();
+    const store = new ChatStore({
+      dataDir: dir,
+      defaultModel: "gemini-helium",
+      defaultSearchEnabled: false,
+      maxHistoryTurns: 12,
+      maxHistoryChars: 36000,
+      businessMaxRecentMessages: 80,
+      businessSummarizeBatchSize: 30,
+    });
+
+    const longBotText = "这是机器人的一段超长历史回复内容。".repeat(30); // > 400 chars
+    const longHumanText = "这是真人发的一段很长很重要的需求说明，不应该被截断。".repeat(12); // > 250 chars
+
+    // 1. 写入 80 条消息：未超出窗口，不触发淘汰
+    for (let i = 1; i <= 80; i++) {
+      store.appendBusinessMessage(111, 555, {
+        senderId: i % 2 === 0 ? undefined : 555,
+        senderName: i % 2 === 0 ? "AI" : "小美",
+        isBot: i % 2 === 0,
+        text: i === 3 ? longHumanText : i % 2 === 0 ? `第${i}条:${longBotText}` : `第${i}条消息`,
+        timestamp: 1_700_000_000_000 + i * 1000,
+      });
+    }
+    let state = store.getBusinessState(111, 555);
+    expect(state.recentMessages).toHaveLength(80);
+    expect(state.pendingOverflow).toHaveLength(0);
+
+    // 2. 第 81 条触发分块淘汰：一次性移出最老 30 条，窗口回落到 51 条
+    store.appendBusinessMessage(111, 555, {
+      senderId: 555,
+      senderName: "小美",
+      isBot: false,
+      text: "第81条消息",
+      timestamp: 1_700_000_081_000,
+    });
+    state = store.getBusinessState(111, 555);
+    expect(state.recentMessages).toHaveLength(51);
+    expect(state.pendingOverflow).toHaveLength(30);
+    const stableHeadText = state.recentMessages[0].text;
+
+    // 3. 随后再连续写入 29 条（到 80 条上限），头部第 0 条始终一字不变（保 Gemini 隐式缓存前缀）
+    for (let i = 82; i <= 110; i++) {
+      store.appendBusinessMessage(111, 555, {
+        senderId: i % 2 === 0 ? undefined : 555,
+        senderName: i % 2 === 0 ? "AI" : "小美",
+        isBot: i % 2 === 0,
+        text: i % 2 === 0 ? `第${i}条:${longBotText}` : `第${i}条消息`,
+        timestamp: 1_700_000_000_000 + i * 1000,
+      });
+    }
+    state = store.getBusinessState(111, 555);
+    expect(state.recentMessages).toHaveLength(80);
+    expect(state.recentMessages[0].text).toBe(stableHeadText);
+
+    // 4. 分层折叠：更早的 AI 长回复被折叠，最近 12 条内的 AI 长回复保持完整，真人长消息永远保持完整
+    state.recentMessages[1] = {
+      senderId: 555,
+      senderName: "小美",
+      isBot: false,
+      text: longHumanText,
+      timestamp: 1_700_000_032_000,
+    };
+    const prompt = buildBusinessContextPrompt(state, "小美", "刚才说了啥", undefined, 555);
+    expect(prompt).toContain("早期长回复已折叠");
+    expect(prompt).toContain(longHumanText);
+    expect(prompt).toContain(`第110条:${longBotText}`);
+    expect(prompt).not.toContain(`第32条:${longBotText}`);
+
+    // 5. 摘要压缩提示词采用完整原文（不折叠）+ 两段式防失忆结构（长期档案 + 近期话题）
+    const summaryPrompt = buildBusinessSummaryPrompt("旧摘要", state.pendingOverflow);
+    expect(summaryPrompt).toContain("【长期档案】");
+    expect(summaryPrompt).toContain("【近期话题】");
+    expect(summaryPrompt).toContain(`第2条:${longBotText}`);
+    expect(summaryPrompt).not.toContain("早期长回复已折叠");
   });
 });
