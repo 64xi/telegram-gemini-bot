@@ -18,6 +18,7 @@ import { estimateUsageCost } from "./pricing.js";
 import { formatRepeatBadge, formatZonedDateTime, type ReminderStore } from "./reminders.js";
 import type { ChatStore } from "./storage.js";
 import type { TelegraphService } from "./telegraph.js";
+import { verifyVoiceClipSignature, type VoiceClipStore } from "./tts.js";
 import type { AppConfig } from "./types.js";
 import type { VpsMonitor } from "./vps.js";
 
@@ -163,6 +164,7 @@ export interface WebappServerDependencies {
   dnfGold: DnfGoldService;
   dnfHistory: DnfHistoryStore;
   telegraph?: TelegraphService;
+  voiceClips?: VoiceClipStore;
   sendTelegramMessage?: (chatId: number, html: string) => Promise<void>;
   lookupTelegramChat?: (chatId: number) => Promise<TelegramChatProfile | null>;
   fetchTelegramAvatar?: (fileId: string) => Promise<TelegramAvatarBinary | null>;
@@ -348,6 +350,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
     dnfGold,
     dnfHistory,
     telegraph,
+    voiceClips,
     sendTelegramMessage,
     lookupTelegramChat,
     fetchTelegramAvatar,
@@ -546,6 +549,37 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
           uptimeSec: Math.floor(process.uptime()),
           timestamp: Date.now(),
         });
+        return;
+      }
+
+      // 访客模式临时语音条签名下载接口（仅校验 HMAC 签名与短 TTL，供 Telegram 服务器拉取 OGG）
+      const voiceClipMatch = pathname.match(/^\/api\/voice-clip\/([0-9a-f]{16,32})$/i);
+      if (voiceClipMatch && (method === "GET" || method === "HEAD")) {
+        const clipId = voiceClipMatch[1].toLowerCase();
+        const expRaw = parsedUrl.searchParams.get("exp");
+        const sigRaw = parsedUrl.searchParams.get("sig");
+        if (!voiceClips || !verifyVoiceClipSignature(clipId, expRaw, sigRaw, config.telegramBotToken)) {
+          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end("Forbidden");
+          return;
+        }
+        const buf = voiceClips.get(clipId);
+        if (!buf) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end("Not Found");
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "audio/ogg",
+          "Content-Length": String(buf.length),
+          "Cache-Control": "private, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+        });
+        if (method === "HEAD") {
+          res.end();
+        } else {
+          res.end(buf);
+        }
         return;
       }
 

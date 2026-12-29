@@ -15,7 +15,7 @@ import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
 import { StyleStore } from "./styles.js";
 import { TelegraphService } from "./telegraph.js";
-import { TtsService } from "./tts.js";
+import { TtsService, VoiceClipStore } from "./tts.js";
 import { VpsMonitor } from "./vps.js";
 import { createWebappServer } from "./webappServer.js";
 
@@ -56,6 +56,7 @@ async function main(): Promise<void> {
   const vps = new VpsMonitor({ dataDir: config.dataDir });
   const telegraph = new TelegraphService({ dataDir: config.dataDir });
   const tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null });
+  const voiceClips = new VoiceClipStore();
   const bot = createBot({
     config,
     store,
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
     vps,
     telegraph,
     tts,
+    voiceClips,
   });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
@@ -116,6 +118,7 @@ async function main(): Promise<void> {
       dnfGold,
       dnfHistory,
       telegraph,
+      voiceClips,
       sendTelegramMessage: async (chatId, html) => {
         // 不禁用网页预览，让 Telegram 原生弹出 Telegraph Instant View 按钮
         await bot.api.sendMessage(chatId, html, {

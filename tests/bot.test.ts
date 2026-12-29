@@ -29,9 +29,11 @@ import {
 import { DnfHistoryStore } from "../src/dnfHistory.js";
 import {
   TtsService,
+  VoiceClipStore,
   detectSpeechLanguage,
   parseSayCommandArgs,
   sanitizeTextForSpeech,
+  verifyVoiceClipSignature,
   type TtsClientLike,
 } from "../src/tts.js";
 import {
@@ -4078,5 +4080,96 @@ describe("StickerCatalog & intent utilities", () => {
     expect(apiCalls.some((c) => c.method === "sendVoice")).toBe(true);
     expect(USER_BOT_COMMANDS.some((c) => c.command === "say")).toBe(true);
     expect(ADMIN_BOT_COMMANDS.some((c) => c.command === "voice")).toBe(true);
+
+    // 访客模式（Guest Mode）直出女仆语音条：@test_bot /say ja おかえりなさい + 签名临时音频接口
+    const voiceClips = new VoiceClipStore();
+    const guestCfg = {
+      ...cfg,
+      webappEnabled: true,
+      webappUrl: "https://panel.xitv.win",
+    };
+    const guestBot = createBot({
+      config: guestCfg,
+      store,
+      gemini: fakeGemini,
+      tts: mockTts,
+      voiceClips,
+    });
+    const guestApiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+    guestBot.api.config.use(async (_prev, method, payload) => {
+      guestApiCalls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "getMe") {
+        return {
+          ok: true,
+          result: { id: 999, is_bot: true, first_name: "Bot", username: "test_bot" },
+        } as never;
+      }
+      return { ok: true, result: { inline_message_id: "inl_voice_1" } } as never;
+    });
+    await guestBot.init();
+
+    await guestBot.handleUpdate({
+      update_id: 3,
+      guest_message: {
+        message_id: 20,
+        guest_query_id: "gq_voice_1",
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 222, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Me" },
+        text: "@test_bot /say ja おかえりなさい",
+      },
+    } as never);
+
+    const guestVoiceCall = guestApiCalls.find((c) => c.method === "answerGuestQuery");
+    expect(guestVoiceCall).toBeTruthy();
+    const guestVoiceResult = guestVoiceCall?.payload.result as {
+      type: string;
+      voice_url: string;
+      voice_duration: number;
+    };
+    expect(guestVoiceResult.type).toBe("voice");
+    expect(guestVoiceResult.voice_duration).toBe(2);
+    expect(guestVoiceResult.voice_url).toMatch(/^https:\/\/panel\.xitv\.win\/api\/voice-clip\/[0-9a-f]+\?exp=\d+&sig=[0-9a-f]{32}$/);
+
+    // 通过 webappServer 实测签名临时音频下载接口（错误签名 403，合法签名 200 audio/ogg）
+    const parsedSigned = new URL(guestVoiceResult.voice_url);
+    const clipId = parsedSigned.pathname.split("/").pop()!;
+    expect(
+      verifyVoiceClipSignature(
+        clipId,
+        parsedSigned.searchParams.get("exp"),
+        parsedSigned.searchParams.get("sig"),
+        guestCfg.telegramBotToken
+      )
+    ).toBe(true);
+
+    const clipServer = createWebappServer({
+      config: guestCfg,
+      store,
+      personas: new PersonaStore({ dataDir: dir }),
+      reminders: new ReminderStore({ dataDir: dir, timeZone: "Asia/Shanghai" }),
+      vps: new VpsMonitor({ dataDir: dir }),
+      dnfGold: new DnfGoldService(),
+      dnfHistory: new DnfHistoryStore({ dataDir: dir, timeZone: "Asia/Shanghai" }),
+      voiceClips,
+    });
+    await new Promise<void>((resolve) => clipServer.listen(0, "127.0.0.1", resolve));
+    const clipPort = (clipServer.address() as AddressInfo).port;
+    try {
+      const badSigRes = await fetch(
+        `http://127.0.0.1:${clipPort}${parsedSigned.pathname}?exp=${parsedSigned.searchParams.get("exp")}&sig=${"0".repeat(32)}`
+      );
+      expect(badSigRes.status).toBe(403);
+
+      const okClipRes = await fetch(
+        `http://127.0.0.1:${clipPort}${parsedSigned.pathname}${parsedSigned.search}`
+      );
+      expect(okClipRes.status).toBe(200);
+      expect(okClipRes.headers.get("content-type")).toBe("audio/ogg");
+      const okBuf = Buffer.from(await okClipRes.arrayBuffer());
+      expect(okBuf.toString()).toBe("OggS-mock");
+    } finally {
+      await new Promise<void>((resolve) => clipServer.close(() => resolve()));
+    }
   });
 });

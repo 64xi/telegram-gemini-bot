@@ -56,6 +56,7 @@ import {
 import { TelegraphService } from "./telegraph.js";
 import {
   TtsService,
+  VoiceClipStore,
   parseSayCommandArgs,
   type TtsClientLike,
 } from "./tts.js";
@@ -94,6 +95,7 @@ export interface BotDependencies {
   vps?: VpsMonitor;
   telegraph?: TelegraphService;
   tts?: TtsClientLike;
+  voiceClips?: VoiceClipStore;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -725,6 +727,7 @@ export function createBot({
   vps = new VpsMonitor({ dataDir: config.dataDir }),
   telegraph = new TelegraphService({ dataDir: config.dataDir }),
   tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null }),
+  voiceClips,
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -4080,6 +4083,86 @@ export function createBot({
       }
     }
 
+    // 访客模式直发女仆语音条（@机器人 /say 文本 或回复消息发 @机器人 /say）
+    const guestSayMatch = rawText.match(/^\/(?:say|tts)(?:\s+([\s\S]*))?$/i);
+    if (guestSayMatch) {
+      if (!tts.isEnabled() || !voiceClips || !config.webappUrl) {
+        await ctx.api
+          .answerGuestQuery(guestQueryId, {
+            type: "article",
+            id: `guest_say_disabled_${msg.message_id}`,
+            title: "语音合成未就绪",
+            input_message_content: {
+              message_text:
+                "⚠️ 访客模式语音合成需要同时启用 TTS_API_URL、WEBAPP_ENABLED 与 WEBAPP_URL。",
+            },
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      const rawArg = (guestSayMatch[1] ?? "").trim();
+      const parsed = parseSayCommandArgs(rawArg);
+      let targetText = parsed.text;
+      let lang = parsed.lang;
+      const speed = parsed.speed;
+
+      if (!targetText && quotedText) {
+        targetText = quotedText;
+      } else if (/^(zh|cn|en|ja|jp)$/i.test(rawArg) && quotedText) {
+        const code = rawArg.toLowerCase();
+        lang = code === "zh" || code === "cn" ? "zh" : code === "en" ? "en" : "ja";
+        targetText = quotedText;
+      }
+
+      if (!targetText) {
+        await ctx.api
+          .answerGuestQuery(guestQueryId, {
+            type: "article",
+            id: `guest_say_help_${msg.message_id}`,
+            title: "语音合成用法",
+            input_message_content: {
+              message_text:
+                "🎙️ 用法：@机器人 /say 主人欢迎回来（支持中/日/英，如 /say ja おかえりなさい，或回复某条消息发 @机器人 /say）",
+            },
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      try {
+        const voice = await tts.synthesizeOgg(targetText, { lang, speed, maxChars: 420 });
+        const { id: clipId, expiresAt } = voiceClips.put(voice.buffer);
+        const signedUrl = voiceClips.buildSignedPublicUrl(
+          config.webappUrl,
+          clipId,
+          expiresAt,
+          config.telegramBotToken
+        );
+        const title = voice.spokenText.slice(0, 48) || "女仆语音";
+        await ctx.api.answerGuestQuery(guestQueryId, {
+          type: "voice",
+          id: `guest_voice_${msg.message_id}`,
+          voice_url: signedUrl,
+          title,
+          voice_duration: voice.durationSec,
+        });
+      } catch (err) {
+        console.warn("⚠️ 访客模式直出语音条失败：", err);
+        await ctx.api
+          .answerGuestQuery(guestQueryId, {
+            type: "article",
+            id: `guest_say_err_${msg.message_id}`,
+            title: "语音合成失败",
+            input_message_content: {
+              message_text: `❌ 语音合成失败：${err instanceof Error ? err.message : String(err)}`,
+            },
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
     // 访客模式直查 DNF 实时金价（不走 Gemini API，零费用）
     const guestDnfMatch = rawText.match(/^\/(?:dnf|gold)(?:\s+([\s\S]*))?$/i);
     if (guestDnfMatch) {
@@ -4817,6 +4900,70 @@ export function createBot({
         const quotedText =
           replied && !isReplyToBot ? (replied.text ?? replied.caption ?? "").trim() : "";
 
+        // Business 好友私聊模式直发女仆语音条（如 @哈基米 /say 文本）
+        const bizSayMatch = cleanedQuestion.match(/^\/(?:say|tts)(?:\s+([\s\S]*))?$/i);
+        if (bizSayMatch) {
+          if (!tts.isEnabled()) {
+            await ctx.api
+              .sendMessage(peerChatId, "⚠️ 离线语音合成服务未启用。", {
+                business_connection_id: businessConnectionId,
+                reply_parameters: { message_id: msg.message_id },
+              })
+              .catch(() => undefined);
+            return;
+          }
+          const rawArg = (bizSayMatch[1] ?? "").trim();
+          const parsed = parseSayCommandArgs(rawArg);
+          let targetText = parsed.text;
+          let lang = parsed.lang;
+          const speed = parsed.speed;
+          if (!targetText && quotedText) {
+            targetText = quotedText;
+          } else if (/^(zh|cn|en|ja|jp)$/i.test(rawArg) && quotedText) {
+            const code = rawArg.toLowerCase();
+            lang = code === "zh" || code === "cn" ? "zh" : code === "en" ? "en" : "ja";
+            targetText = quotedText;
+          }
+          if (!targetText) {
+            await ctx.api
+              .sendMessage(
+                peerChatId,
+                "🎙️ 用法：@哈基米 /say 主人欢迎回来（支持中/日/英，或回复消息发 /say）",
+                {
+                  business_connection_id: businessConnectionId,
+                  reply_parameters: { message_id: msg.message_id },
+                }
+              )
+              .catch(() => undefined);
+            return;
+          }
+          await ctx.api
+            .sendChatAction(peerChatId, "record_voice", {
+              business_connection_id: businessConnectionId,
+            })
+            .catch(() => undefined);
+          try {
+            const voice = await tts.synthesizeOgg(targetText, { lang, speed, maxChars: 420 });
+            await ctx.api.sendVoice(peerChatId, new InputFile(voice.buffer, "maid-voice.ogg"), {
+              business_connection_id: businessConnectionId,
+              reply_parameters: { message_id: msg.message_id },
+              duration: voice.durationSec,
+            });
+          } catch (err) {
+            await ctx.api
+              .sendMessage(
+                peerChatId,
+                `❌ 语音合成失败：${err instanceof Error ? err.message : String(err)}`,
+                {
+                  business_connection_id: businessConnectionId,
+                  reply_parameters: { message_id: msg.message_id },
+                }
+              )
+              .catch(() => undefined);
+          }
+          return;
+        }
+
         const hasOwnMedia = Boolean(
           msg.photo || msg.voice || msg.audio || msg.document || msg.video || msg.video_note
         );
@@ -4977,6 +5124,23 @@ export function createBot({
                 business_connection_id: businessConnectionId,
               })
               .catch(() => undefined);
+          }
+
+          if (ownerState.voiceEnabled && tts.isEnabled() && bodyText) {
+            try {
+              await ctx.api
+                .sendChatAction(peerChatId, "record_voice", {
+                  business_connection_id: businessConnectionId,
+                })
+                .catch(() => undefined);
+              const voice = await tts.synthesizeOgg(bodyText, { maxChars: 240 });
+              await ctx.api.sendVoice(peerChatId, new InputFile(voice.buffer, "maid-voice.ogg"), {
+                business_connection_id: businessConnectionId,
+                duration: voice.durationSec,
+              });
+            } catch (voiceErr) {
+              console.error("[Business Auto Voice Error]", voiceErr);
+            }
           }
 
           // 把本轮触发消息和机器人回复都记入共享原文缓冲，方便后续追问

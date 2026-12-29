@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+
 export type TtsLanguage = "auto" | "zh" | "en" | "ja";
 export type ResolvedTtsLanguage = "zh" | "en" | "ja";
 
@@ -202,5 +204,92 @@ export class TtsService implements TtsClientLike {
     } finally {
       clearTimeout(timer);
     }
+  }
+}
+
+const DEFAULT_VOICE_CLIP_TTL_MS = 5 * 60 * 1000;
+const MAX_VOICE_CLIPS = 30;
+
+function computeVoiceClipSig(id: string, expSec: number, botToken: string): string {
+  const key = crypto.createHmac("sha256", "VoiceClipUrl").update(botToken).digest();
+  return crypto
+    .createHmac("sha256", key)
+    .update(`${id}:${expSec}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export function verifyVoiceClipSignature(
+  id: string,
+  expRaw: string | null,
+  sigRaw: string | null,
+  botToken: string,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): boolean {
+  if (!/^[0-9a-f]{16,32}$/i.test(id)) return false;
+  if (!expRaw || !sigRaw || !/^[0-9a-f]{32}$/i.test(sigRaw)) return false;
+  const expSec = Number.parseInt(expRaw, 10);
+  if (!Number.isSafeInteger(expSec) || expSec < nowSec) return false;
+  const expected = Buffer.from(computeVoiceClipSig(id, expSec, botToken), "hex");
+  const provided = Buffer.from(sigRaw.toLowerCase(), "hex");
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+}
+
+/**
+ * 内存级临时语音条缓存（带 HMAC 签名与短 TTL），用于 Telegram Guest Mode
+ * `answerGuestQuery({ type: "voice", voice_url })` 让 Telegram 服务器拉取 OGG 音频。
+ */
+export class VoiceClipStore {
+  private readonly items = new Map<string, { buffer: Buffer; expiresAt: number }>();
+  private readonly ttlMs: number;
+  private readonly maxItems: number;
+
+  constructor(options?: { ttlMs?: number; maxItems?: number }) {
+    this.ttlMs = options?.ttlMs ?? DEFAULT_VOICE_CLIP_TTL_MS;
+    this.maxItems = options?.maxItems ?? MAX_VOICE_CLIPS;
+  }
+
+  private prune(nowMs: number = Date.now()): void {
+    for (const [id, entry] of this.items.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        this.items.delete(id);
+      }
+    }
+    while (this.items.size > this.maxItems) {
+      const oldestKey = this.items.keys().next().value;
+      if (!oldestKey) break;
+      this.items.delete(oldestKey);
+    }
+  }
+
+  put(buffer: Buffer, nowMs: number = Date.now()): { id: string; expiresAt: number } {
+    this.prune(nowMs);
+    const id = crypto.randomBytes(12).toString("hex");
+    const expiresAt = nowMs + this.ttlMs;
+    this.items.set(id, { buffer, expiresAt });
+    this.prune(nowMs);
+    return { id, expiresAt };
+  }
+
+  get(id: string, nowMs: number = Date.now()): Buffer | null {
+    const entry = this.items.get(id);
+    if (!entry) return null;
+    if (entry.expiresAt <= nowMs) {
+      this.items.delete(id);
+      return null;
+    }
+    return entry.buffer;
+  }
+
+  buildSignedPublicUrl(
+    publicBaseUrl: string,
+    id: string,
+    expiresAtMs: number,
+    botToken: string
+  ): string {
+    const cleanBase = publicBaseUrl.trim().replace(/\/+$/, "");
+    const expSec = Math.ceil(expiresAtMs / 1000);
+    const sig = computeVoiceClipSig(id, expSec, botToken);
+    return `${cleanBase}/api/voice-clip/${id}?exp=${expSec}&sig=${sig}`;
   }
 }
