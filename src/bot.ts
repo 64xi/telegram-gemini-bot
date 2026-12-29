@@ -24,8 +24,10 @@ import {
 } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
 import {
+  MediaClipStore,
   MediaDownloader,
   parseDownloadCommandArgs,
+  type DownloadedMedia,
   type MediaDownloaderLike,
 } from "./mediaDownloader.js";
 import {
@@ -102,6 +104,7 @@ export interface BotDependencies {
   tts?: TtsClientLike;
   voiceClips?: VoiceClipStore;
   mediaDownloader?: MediaDownloaderLike;
+  mediaClips?: MediaClipStore;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -737,6 +740,7 @@ export function createBot({
   mediaDownloader = new MediaDownloader({
     cookiesPath: config.ytDlpCookiesPath ?? null,
   }),
+  mediaClips,
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -3495,30 +3499,61 @@ export function createBot({
   bot.command("say", handleSayCommand);
   bot.command("tts", handleSayCommand);
 
+  const extractReplyLinkText = (replyMsg: unknown): string => {
+    if (!replyMsg || typeof replyMsg !== "object") return "";
+    const msgObj = replyMsg as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof msgObj.text === "string" && msgObj.text.trim()) {
+      parts.push(msgObj.text);
+    }
+    if (typeof msgObj.caption === "string" && msgObj.caption.trim()) {
+      parts.push(msgObj.caption);
+    }
+    const entityLists = [
+      ...(Array.isArray(msgObj.entities) ? msgObj.entities : []),
+      ...(Array.isArray(msgObj.caption_entities) ? msgObj.caption_entities : []),
+    ];
+    for (const ent of entityLists) {
+      if (
+        ent &&
+        typeof ent === "object" &&
+        (ent as Record<string, unknown>).type === "text_link" &&
+        typeof (ent as Record<string, unknown>).url === "string"
+      ) {
+        parts.push((ent as Record<string, unknown>).url as string);
+      }
+    }
+    return parts.join(" ");
+  };
+
+  const buildDownloadedMediaCaption = (downloaded: DownloadedMedia): string => {
+    const isAudio = downloaded.mode === "audio";
+    const safeTitle =
+      downloaded.title.length > 160 ? `${downloaded.title.slice(0, 160)}…` : downloaded.title;
+    const metaParts: string[] = [];
+    if (downloaded.uploader) {
+      metaParts.push(`👤 ${escapeHtml(downloaded.uploader.slice(0, 60))}`);
+    }
+    if (downloaded.durationSec) {
+      metaParts.push(`⏱ ${escapeHtml(formatDurationZh(downloaded.durationSec))}`);
+    }
+    metaParts.push(`📦 ${escapeHtml(formatBytes(downloaded.sizeBytes))}`);
+
+    return [
+      `${isAudio ? "🎵" : "🎬"} <b>${escapeHtml(safeTitle)}</b>`,
+      metaParts.join(" · "),
+      `<a href="${escapeHtml(downloaded.webpageUrl)}">原链接</a>`,
+    ]
+      .join("\n")
+      .slice(0, 1000);
+  };
+
   const handleDownloadCommand = async (ctx: Context) => {
     if (!ctx.chat) return;
     const rawArg = typeof ctx.match === "string" ? ctx.match.trim() : "";
-    const replyMsg = ctx.message?.reply_to_message;
-    const replyParts: string[] = [];
-    if (replyMsg && "text" in replyMsg && typeof replyMsg.text === "string") {
-      replyParts.push(replyMsg.text);
-    }
-    if (replyMsg && "caption" in replyMsg && typeof replyMsg.caption === "string") {
-      replyParts.push(replyMsg.caption);
-    }
-    const replyEntities = [
-      ...(replyMsg && "entities" in replyMsg && Array.isArray(replyMsg.entities) ? replyMsg.entities : []),
-      ...(replyMsg && "caption_entities" in replyMsg && Array.isArray(replyMsg.caption_entities)
-        ? replyMsg.caption_entities
-        : []),
-    ];
-    for (const ent of replyEntities) {
-      if (ent && ent.type === "text_link" && "url" in ent && typeof ent.url === "string") {
-        replyParts.push(ent.url);
-      }
-    }
+    const replyLinkText = extractReplyLinkText(ctx.message?.reply_to_message);
 
-    const parsed = parseDownloadCommandArgs(rawArg, replyParts.join(" "));
+    const parsed = parseDownloadCommandArgs(rawArg, replyLinkText);
     if (!parsed.url) {
       if (parsed.invalidReason) {
         await ctx.reply(`⛔ ${escapeHtml(parsed.invalidReason)}`, { parse_mode: "HTML" });
@@ -3553,30 +3588,12 @@ export function createBot({
     const actionType = isAudio ? "upload_voice" : "upload_video";
     await ctx.replyWithChatAction(actionType).catch(() => undefined);
 
-    let downloaded: Awaited<ReturnType<MediaDownloaderLike["download"]>> | null = null;
+    let downloaded: DownloadedMedia | null = null;
     try {
       downloaded = await mediaDownloader.download(parsed.url, { mode: parsed.mode });
       await ctx.replyWithChatAction(actionType).catch(() => undefined);
 
-      const safeTitle =
-        downloaded.title.length > 160 ? `${downloaded.title.slice(0, 160)}…` : downloaded.title;
-      const metaParts: string[] = [];
-      if (downloaded.uploader) {
-        metaParts.push(`👤 ${escapeHtml(downloaded.uploader.slice(0, 60))}`);
-      }
-      if (downloaded.durationSec) {
-        metaParts.push(`⏱ ${escapeHtml(formatDurationZh(downloaded.durationSec))}`);
-      }
-      metaParts.push(`📦 ${escapeHtml(formatBytes(downloaded.sizeBytes))}`);
-
-      const caption = [
-        `${isAudio ? "🎵" : "🎬"} <b>${escapeHtml(safeTitle)}</b>`,
-        metaParts.join(" · "),
-        `<a href="${escapeHtml(downloaded.webpageUrl)}">原链接</a>`,
-      ]
-        .join("\n")
-        .slice(0, 1000);
-
+      const caption = buildDownloadedMediaCaption(downloaded);
       const thumbnail = downloaded.thumbnailPath
         ? new InputFile(downloaded.thumbnailPath, "thumb.jpg")
         : undefined;
@@ -4297,6 +4314,119 @@ export function createBot({
             title: "语音合成失败",
             input_message_content: {
               message_text: `❌ 语音合成失败：${err instanceof Error ? err.message : String(err)}`,
+            },
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    // 访客模式直发搬运视频 / 提取纯音频（@机器人 /dl 链接 或回复消息发 @机器人 /dl）
+    const guestDlMatch = rawText.match(/^\/(?:dl|download)(?:\s+([\s\S]*))?$/i);
+    if (guestDlMatch) {
+      if (!mediaClips || !config.webappUrl) {
+        await ctx.api
+          .answerGuestQuery(guestQueryId, {
+            type: "article",
+            id: `guest_dl_disabled_${msg.message_id}`,
+            title: "视频搬运未就绪",
+            input_message_content: {
+              message_text:
+                "⚠️ 访客模式视频搬运需要同时启用 WEBAPP_ENABLED 与 WEBAPP_URL。",
+            },
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      const rawArg = (guestDlMatch[1] ?? "").trim();
+      const parsed = parseDownloadCommandArgs(rawArg, extractReplyLinkText(replied));
+      if (!parsed.url) {
+        await ctx.api
+          .answerGuestQuery(guestQueryId, {
+            type: "article",
+            id: `guest_dl_help_${msg.message_id}`,
+            title: "视频搬运用法",
+            input_message_content: {
+              message_text: parsed.invalidReason
+                ? `⛔ ${parsed.invalidReason}`
+                : "🎬 用法：@机器人 /dl https://x.com/... 或 @机器人 /dl audio 链接（也可回复含链接消息发 @机器人 /dl；访客模式受 Telegram 拉取限制单文件 ≤19 MB）",
+            },
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      const GUEST_MAX_MEDIA_BYTES = 19 * 1024 * 1024;
+      let downloaded: DownloadedMedia | null = null;
+      let storedClipId: string | null = null;
+      try {
+        downloaded = await mediaDownloader.download(parsed.url, {
+          mode: parsed.mode,
+          maxUploadBytes: GUEST_MAX_MEDIA_BYTES,
+        });
+        const { id: clipId, expiresAt } = mediaClips.put(downloaded);
+        storedClipId = clipId;
+        const mediaUrl = mediaClips.buildSignedPublicUrl(
+          config.webappUrl,
+          clipId,
+          "media",
+          expiresAt,
+          config.telegramBotToken
+        );
+        const caption = buildDownloadedMediaCaption(downloaded);
+        const title = downloaded.title.slice(0, 80) || (parsed.mode === "audio" ? "音频" : "视频");
+
+        if (parsed.mode === "audio") {
+          await ctx.api.answerGuestQuery(guestQueryId, {
+            type: "audio",
+            id: `guest_audio_${msg.message_id}`,
+            audio_url: mediaUrl,
+            title,
+            performer: downloaded.uploader?.slice(0, 60),
+            audio_duration: downloaded.durationSec,
+            caption,
+            parse_mode: "HTML",
+          });
+        } else {
+          if (!downloaded.thumbnailPath) {
+            throw new Error("未能生成视频封面缩略图，访客模式无法直发，请改在私聊使用 /dl。");
+          }
+          const thumbUrl = mediaClips.buildSignedPublicUrl(
+            config.webappUrl,
+            clipId,
+            "thumb",
+            expiresAt,
+            config.telegramBotToken
+          );
+          await ctx.api.answerGuestQuery(guestQueryId, {
+            type: "video",
+            id: `guest_video_${msg.message_id}`,
+            video_url: mediaUrl,
+            mime_type: "video/mp4",
+            thumbnail_url: thumbUrl,
+            title,
+            video_width: downloaded.width,
+            video_height: downloaded.height,
+            video_duration: downloaded.durationSec,
+            caption,
+            parse_mode: "HTML",
+          });
+        }
+      } catch (err) {
+        if (storedClipId) {
+          mediaClips.remove(storedClipId);
+        } else if (downloaded) {
+          await downloaded.cleanup().catch(() => undefined);
+        }
+        console.warn("⚠️ 访客模式视频搬运失败：", err);
+        await ctx.api
+          .answerGuestQuery(guestQueryId, {
+            type: "article",
+            id: `guest_dl_err_${msg.message_id}`,
+            title: "视频搬运失败",
+            input_message_content: {
+              message_text: `❌ ${parsed.mode === "audio" ? "音频提取" : "视频搬运"}失败：${err instanceof Error ? err.message : String(err)}`,
             },
           })
           .catch(() => undefined);
@@ -5101,6 +5231,123 @@ export function createBot({
                 }
               )
               .catch(() => undefined);
+          }
+          return;
+        }
+
+        // Business 好友私聊模式直发搬运视频 / 提取纯音频（如 @哈基米 /dl 链接 或回复消息发 @哈基米 /dl）
+        const bizDlMatch = cleanedQuestion.match(/^\/(?:dl|download)(?:\s+([\s\S]*))?$/i);
+        if (bizDlMatch) {
+          const rawArg = (bizDlMatch[1] ?? "").trim();
+          const parsed = parseDownloadCommandArgs(rawArg, extractReplyLinkText(replied));
+          if (!parsed.url) {
+            await ctx.api
+              .sendMessage(
+                peerChatId,
+                parsed.invalidReason
+                  ? `⛔ ${parsed.invalidReason}`
+                  : "🎬 用法：@哈基米 /dl https://x.com/... 或 @哈基米 /dl audio 链接（也可回复含链接消息发 /dl）",
+                {
+                  business_connection_id: businessConnectionId,
+                  reply_parameters: { message_id: msg.message_id },
+                }
+              )
+              .catch(() => undefined);
+            return;
+          }
+
+          const isAudio = parsed.mode === "audio";
+          const actionType = isAudio ? "upload_voice" : "upload_video";
+          const statusMsg = await ctx.api
+            .sendMessage(
+              peerChatId,
+              isAudio ? "⏳ 正在解析并提取音频，请稍候…" : "⏳ 正在解析并下载视频，请稍候…",
+              {
+                business_connection_id: businessConnectionId,
+                reply_parameters: { message_id: msg.message_id },
+              }
+            )
+            .catch(() => null);
+
+          await ctx.api
+            .sendChatAction(peerChatId, actionType, {
+              business_connection_id: businessConnectionId,
+            })
+            .catch(() => undefined);
+
+          let downloaded: DownloadedMedia | null = null;
+          try {
+            downloaded = await mediaDownloader.download(parsed.url, { mode: parsed.mode });
+            const caption = buildDownloadedMediaCaption(downloaded);
+            const thumbnail = downloaded.thumbnailPath
+              ? new InputFile(downloaded.thumbnailPath, "thumb.jpg")
+              : undefined;
+
+            if (isAudio) {
+              await ctx.api.sendAudio(
+                peerChatId,
+                new InputFile(downloaded.filePath, downloaded.filename),
+                {
+                  business_connection_id: businessConnectionId,
+                  reply_parameters: { message_id: msg.message_id },
+                  caption,
+                  parse_mode: "HTML",
+                  title: downloaded.title.slice(0, 100),
+                  performer: downloaded.uploader?.slice(0, 80),
+                  duration: downloaded.durationSec,
+                  thumbnail,
+                }
+              );
+            } else {
+              await ctx.api.sendVideo(
+                peerChatId,
+                new InputFile(downloaded.filePath, downloaded.filename),
+                {
+                  business_connection_id: businessConnectionId,
+                  reply_parameters: { message_id: msg.message_id },
+                  caption,
+                  parse_mode: "HTML",
+                  width: downloaded.width,
+                  height: downloaded.height,
+                  duration: downloaded.durationSec,
+                  supports_streaming: true,
+                  thumbnail,
+                }
+              );
+            }
+
+            if (statusMsg) {
+              await ctx.api
+                .deleteBusinessMessages(businessConnectionId, [statusMsg.message_id])
+                .catch(() => undefined);
+            }
+          } catch (err) {
+            const errText = `❌ ${isAudio ? "音频提取" : "视频搬运"}失败：${err instanceof Error ? err.message : String(err)}`;
+            if (statusMsg) {
+              await ctx.api
+                .editMessageText(peerChatId, statusMsg.message_id, errText, {
+                  business_connection_id: businessConnectionId,
+                })
+                .catch(async () => {
+                  await ctx.api
+                    .sendMessage(peerChatId, errText, {
+                      business_connection_id: businessConnectionId,
+                      reply_parameters: { message_id: msg.message_id },
+                    })
+                    .catch(() => undefined);
+                });
+            } else {
+              await ctx.api
+                .sendMessage(peerChatId, errText, {
+                  business_connection_id: businessConnectionId,
+                  reply_parameters: { message_id: msg.message_id },
+                })
+                .catch(() => undefined);
+            }
+          } finally {
+            if (downloaded) {
+              await downloaded.cleanup().catch(() => undefined);
+            }
           }
           return;
         }

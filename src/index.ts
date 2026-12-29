@@ -9,7 +9,7 @@ import { DnfGoldService } from "./dnf.js";
 import { DnfHistoryStore, startDnfHistoryScheduler } from "./dnfHistory.js";
 import { GeminiService } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
-import { MediaDownloader } from "./mediaDownloader.js";
+import { MediaClipStore, MediaDownloader } from "./mediaDownloader.js";
 import { PersonaStore } from "./personas.js";
 import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
@@ -61,6 +61,7 @@ async function main(): Promise<void> {
   const mediaDownloader = new MediaDownloader({
     cookiesPath: config.ytDlpCookiesPath ?? null,
   });
+  const mediaClips = new MediaClipStore();
   const bot = createBot({
     config,
     store,
@@ -76,6 +77,7 @@ async function main(): Promise<void> {
     tts,
     voiceClips,
     mediaDownloader,
+    mediaClips,
   });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
@@ -124,6 +126,7 @@ async function main(): Promise<void> {
       dnfHistory,
       telegraph,
       voiceClips,
+      mediaClips,
       sendTelegramMessage: async (chatId, html) => {
         // 不禁用网页预览，让 Telegram 原生弹出 Telegraph Instant View 按钮
         await bot.api.sendMessage(chatId, html, {
@@ -208,6 +211,7 @@ async function main(): Promise<void> {
       webappServer.close();
       webappServer = null;
     }
+    mediaClips.dispose();
     bot.stop();
   };
 

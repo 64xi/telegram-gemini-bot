@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -33,7 +34,10 @@ export interface DownloadedMedia {
 }
 
 export interface MediaDownloaderLike {
-  download(url: string, options?: { mode?: MediaDownloadMode }): Promise<DownloadedMedia>;
+  download(
+    url: string,
+    options?: { mode?: MediaDownloadMode; maxUploadBytes?: number }
+  ): Promise<DownloadedMedia>;
 }
 
 export interface MediaDownloaderOptions {
@@ -343,9 +347,13 @@ export class MediaDownloader implements MediaDownloaderLike {
 
   async download(
     rawUrl: string,
-    options?: { mode?: MediaDownloadMode }
+    options?: { mode?: MediaDownloadMode; maxUploadBytes?: number }
   ): Promise<DownloadedMedia> {
     const mode: MediaDownloadMode = options?.mode ?? "video";
+    const effectiveMaxUploadBytes =
+      options?.maxUploadBytes && options.maxUploadBytes > 0
+        ? Math.min(options.maxUploadBytes, this.maxUploadBytes)
+        : this.maxUploadBytes;
     const validated = validateMediaUrl(rawUrl);
     if (!validated.ok) {
       throw new Error(validated.reason);
@@ -477,9 +485,9 @@ export class MediaDownloader implements MediaDownloaderLike {
           ? Math.round(info.duration)
           : undefined);
 
-      // 视频模式：若超出 Telegram 48MB 上限，或编码不是 iPhone 友好的 h264/hevc（如 vp9/av1），尝试轻量转码压制
+      // 视频模式：若超出目标大小上限，或编码不是 iPhone 友好的 h264/hevc（如 vp9/av1），尝试轻量转码压制
       if (mode === "video") {
-        const needsSizeShrink = stat.size > this.maxUploadBytes;
+        const needsSizeShrink = stat.size > effectiveMaxUploadBytes;
         const incompatibleCodec =
           Boolean(probe.vcodec) && !["h264", "hevc", "h265"].includes(probe.vcodec!);
 
@@ -487,13 +495,14 @@ export class MediaDownloader implements MediaDownloaderLike {
           if (durationSec && durationSec > MAX_TRANSCODE_DURATION_SEC) {
             if (needsSizeShrink) {
               const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+              const limitMb = Math.round(effectiveMaxUploadBytes / (1024 * 1024));
               throw new Error(
-                `视频体积 ${sizeMb} MB 且时长超过 10 分钟，超出 Telegram 50 MB 限制。可改用 /dl audio 提取纯音频。`
+                `视频体积 ${sizeMb} MB 且时长超过 10 分钟，超出当前 ${limitMb} MB 上限。可改用 /dl audio 提取纯音频。`
               );
             }
           } else {
             const transcodedPath = path.join(tmpDir, "telegram_compat.mp4");
-            const targetBytes = Math.floor(this.maxUploadBytes * 0.88);
+            const targetBytes = Math.floor(effectiveMaxUploadBytes * 0.88);
             await this.transcodeForTelegram(
               mediaPath,
               transcodedPath,
@@ -509,12 +518,13 @@ export class MediaDownloader implements MediaDownloaderLike {
       if (stat.size === 0) {
         throw new Error("下载到的媒体文件为空，请检查链接是否有效。");
       }
-      if (stat.size > this.maxUploadBytes) {
+      if (stat.size > effectiveMaxUploadBytes) {
         const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+        const limitMb = Math.round(effectiveMaxUploadBytes / (1024 * 1024));
         throw new Error(
           mode === "audio"
-            ? `音频体积为 ${sizeMb} MB，超出了 Telegram Bot 单文件 50 MB 上限。`
-            : `视频压缩后仍有 ${sizeMb} MB，超出了 Telegram Bot 50 MB 上限。可以试试 /dl audio 仅提取音频。`
+            ? `音频体积为 ${sizeMb} MB，超出了当前 ${limitMb} MB 上限。`
+            : `视频压缩后仍有 ${sizeMb} MB，超出了当前 ${limitMb} MB 上限。可以试试 /dl audio 仅提取音频。`
         );
       }
 
@@ -530,6 +540,36 @@ export class MediaDownloader implements MediaDownloaderLike {
         // Telegram 缩略图要求 <= 200 KB
         if (thumbStat && thumbStat.size > 0 && thumbStat.size <= 200 * 1024) {
           thumbnailPath = candidateThumb;
+        }
+      }
+      // 若视频缺少缩略图（或原图超过 200 KB），用 ffmpeg 截取首帧生成轻量封面，保证访客模式与预览图始终可用
+      if (!thumbnailPath && mode === "video") {
+        const fallbackThumb = path.join(tmpDir, "thumb_fallback.jpg");
+        try {
+          await execFileAsync(
+            this.ffmpegBin,
+            [
+              "-y",
+              "-ss",
+              "0",
+              "-i",
+              mediaPath,
+              "-vframes",
+              "1",
+              "-vf",
+              "scale='min(320,iw)':-2",
+              "-q:v",
+              "5",
+              fallbackThumb,
+            ],
+            { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 }
+          );
+          const fbStat = await fsp.stat(fallbackThumb).catch(() => null);
+          if (fbStat && fbStat.size > 0 && fbStat.size <= 200 * 1024) {
+            thumbnailPath = fallbackThumb;
+          }
+        } catch {
+          // ignore fallback thumbnail failure
         }
       }
 
@@ -558,5 +598,149 @@ export class MediaDownloader implements MediaDownloaderLike {
     } finally {
       this.activeCount = Math.max(0, this.activeCount - 1);
     }
+  }
+}
+
+const DEFAULT_MEDIA_CLIP_TTL_MS = 5 * 60 * 1000;
+const MAX_MEDIA_CLIPS = 12;
+
+export type MediaClipKind = "media" | "thumb";
+
+export interface MediaClipEntry {
+  filePath: string;
+  contentType: string;
+  sizeBytes: number;
+  thumbnailPath?: string;
+  expiresAt: number;
+  cleanup: () => Promise<void>;
+}
+
+function computeMediaClipSig(
+  id: string,
+  kind: MediaClipKind,
+  expSec: number,
+  botToken: string
+): string {
+  const key = crypto.createHmac("sha256", "MediaClipUrl").update(botToken).digest();
+  return crypto
+    .createHmac("sha256", key)
+    .update(`${id}:${kind}:${expSec}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export function verifyMediaClipSignature(
+  id: string,
+  kind: MediaClipKind,
+  expRaw: string | null,
+  sigRaw: string | null,
+  botToken: string,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): boolean {
+  if (!/^[0-9a-f]{16,32}$/i.test(id)) return false;
+  if (!expRaw || !sigRaw || !/^[0-9a-f]{32}$/i.test(sigRaw)) return false;
+  const expSec = Number.parseInt(expRaw, 10);
+  if (!Number.isSafeInteger(expSec) || expSec < nowSec) return false;
+  const expected = Buffer.from(computeMediaClipSig(id, kind, expSec, botToken), "hex");
+  const provided = Buffer.from(sigRaw.toLowerCase(), "hex");
+  return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+}
+
+/**
+ * 磁盘流式临时媒体缓存（带 HMAC 签名与短 TTL），供 Telegram Guest Mode
+ * `answerGuestQuery({ type: "video" | "audio", ... })` 让 Telegram 服务器拉取音视频与封面，
+ * 零常驻内存并在到期/淘汰/退出时自动清理临时目录。
+ */
+export class MediaClipStore {
+  private readonly items = new Map<string, MediaClipEntry>();
+  private readonly ttlMs: number;
+  private readonly maxItems: number;
+  private readonly sweepTimer: ReturnType<typeof setInterval>;
+
+  constructor(options?: { ttlMs?: number; maxItems?: number }) {
+    this.ttlMs = options?.ttlMs ?? DEFAULT_MEDIA_CLIP_TTL_MS;
+    this.maxItems = options?.maxItems ?? MAX_MEDIA_CLIPS;
+    this.sweepTimer = setInterval(() => {
+      this.prune();
+    }, 60_000);
+    this.sweepTimer.unref?.();
+  }
+
+  private evictEntry(id: string, entry: MediaClipEntry): void {
+    this.items.delete(id);
+    void entry.cleanup().catch(() => undefined);
+  }
+
+  prune(nowMs: number = Date.now()): void {
+    for (const [id, entry] of this.items.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        this.evictEntry(id, entry);
+      }
+    }
+    while (this.items.size > this.maxItems) {
+      const oldestKey = this.items.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.items.get(oldestKey);
+      if (oldest) {
+        this.evictEntry(oldestKey, oldest);
+      } else {
+        this.items.delete(oldestKey);
+      }
+    }
+  }
+
+  put(media: DownloadedMedia, nowMs: number = Date.now()): { id: string; expiresAt: number } {
+    this.prune(nowMs);
+    const id = crypto.randomBytes(12).toString("hex");
+    const expiresAt = nowMs + this.ttlMs;
+    const contentType = media.mode === "audio" ? "audio/mpeg" : "video/mp4";
+    this.items.set(id, {
+      filePath: media.filePath,
+      contentType,
+      sizeBytes: media.sizeBytes,
+      thumbnailPath: media.thumbnailPath,
+      expiresAt,
+      cleanup: media.cleanup,
+    });
+    this.prune(nowMs);
+    return { id, expiresAt };
+  }
+
+  get(id: string, nowMs: number = Date.now()): MediaClipEntry | null {
+    const entry = this.items.get(id);
+    if (!entry) return null;
+    if (entry.expiresAt <= nowMs) {
+      this.evictEntry(id, entry);
+      return null;
+    }
+    return entry;
+  }
+
+  remove(id: string): void {
+    const entry = this.items.get(id);
+    if (entry) {
+      this.evictEntry(id, entry);
+    }
+  }
+
+  dispose(): void {
+    clearInterval(this.sweepTimer);
+    for (const [id, entry] of this.items.entries()) {
+      this.evictEntry(id, entry);
+    }
+  }
+
+  buildSignedPublicUrl(
+    publicBaseUrl: string,
+    id: string,
+    kind: MediaClipKind,
+    expiresAtMs: number,
+    botToken: string
+  ): string {
+    const cleanBase = publicBaseUrl.trim().replace(/\/+$/, "");
+    const expSec = Math.ceil(expiresAtMs / 1000);
+    const sig = computeMediaClipSig(id, kind, expSec, botToken);
+    const suffix = kind === "thumb" ? "/thumb" : "";
+    return `${cleanBase}/api/media-clip/${id}${suffix}?exp=${expSec}&sig=${sig}`;
   }
 }

@@ -18,6 +18,7 @@ import { estimateUsageCost } from "./pricing.js";
 import { formatRepeatBadge, formatZonedDateTime, type ReminderStore } from "./reminders.js";
 import type { ChatStore } from "./storage.js";
 import type { TelegraphService } from "./telegraph.js";
+import { verifyMediaClipSignature, type MediaClipStore } from "./mediaDownloader.js";
 import { verifyVoiceClipSignature, type VoiceClipStore } from "./tts.js";
 import type { AppConfig } from "./types.js";
 import type { VpsMonitor } from "./vps.js";
@@ -165,6 +166,7 @@ export interface WebappServerDependencies {
   dnfHistory: DnfHistoryStore;
   telegraph?: TelegraphService;
   voiceClips?: VoiceClipStore;
+  mediaClips?: MediaClipStore;
   sendTelegramMessage?: (chatId: number, html: string) => Promise<void>;
   lookupTelegramChat?: (chatId: number) => Promise<TelegramChatProfile | null>;
   fetchTelegramAvatar?: (fileId: string) => Promise<TelegramAvatarBinary | null>;
@@ -351,6 +353,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
     dnfHistory,
     telegraph,
     voiceClips,
+    mediaClips,
     sendTelegramMessage,
     lookupTelegramChat,
     fetchTelegramAvatar,
@@ -579,6 +582,75 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
           res.end();
         } else {
           res.end(buf);
+        }
+        return;
+      }
+
+      // 访客模式临时视频/音频与缩略图签名流式下载接口（磁盘流式传输、零内存占用、HMAC + 短 TTL）
+      const mediaClipMatch = pathname.match(/^\/api\/media-clip\/([0-9a-f]{16,32})(\/thumb)?$/i);
+      if (mediaClipMatch && (method === "GET" || method === "HEAD")) {
+        const clipId = mediaClipMatch[1].toLowerCase();
+        const kind = mediaClipMatch[2] ? "thumb" : "media";
+        const expRaw = parsedUrl.searchParams.get("exp");
+        const sigRaw = parsedUrl.searchParams.get("sig");
+        if (
+          !mediaClips ||
+          !verifyMediaClipSignature(clipId, kind, expRaw, sigRaw, config.telegramBotToken)
+        ) {
+          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end("Forbidden");
+          return;
+        }
+        const entry = mediaClips.get(clipId);
+        const targetPath = kind === "thumb" ? entry?.thumbnailPath : entry?.filePath;
+        if (!entry || !targetPath || !fs.existsSync(targetPath)) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end("Not Found");
+          return;
+        }
+        const fileStat = fs.statSync(targetPath);
+        const totalSize = fileStat.size;
+        const contentType = kind === "thumb" ? "image/jpeg" : entry.contentType;
+        const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+        const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+
+        if (rangeMatch && method === "GET" && totalSize > 0) {
+          const start = rangeMatch[1] ? Number.parseInt(rangeMatch[1], 10) : 0;
+          const end = rangeMatch[2]
+            ? Math.min(totalSize - 1, Number.parseInt(rangeMatch[2], 10))
+            : totalSize - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= totalSize) {
+            res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            "Content-Type": contentType,
+            "Content-Length": String(end - start + 1),
+            "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+          });
+          const stream = fs.createReadStream(targetPath, { start, end });
+          stream.on("error", () => res.destroy());
+          stream.pipe(res);
+          return;
+        }
+
+        res.writeHead(200, {
+          "Content-Type": contentType,
+          "Content-Length": String(totalSize),
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "private, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+        });
+        if (method === "HEAD") {
+          res.end();
+        } else {
+          const stream = fs.createReadStream(targetPath);
+          stream.on("error", () => res.destroy());
+          stream.pipe(res);
         }
         return;
       }

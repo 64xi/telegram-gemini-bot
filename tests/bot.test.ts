@@ -54,9 +54,11 @@ import {
 } from "../src/gemini.js";
 import { CnHolidayCalendar } from "../src/holidays.js";
 import {
+  MediaClipStore,
   formatMediaDownloadError,
   parseDownloadCommandArgs,
   validateMediaUrl,
+  verifyMediaClipSignature,
   type MediaDownloaderLike,
 } from "../src/mediaDownloader.js";
 import {
@@ -4358,5 +4360,222 @@ describe("mediaDownloader & /dl command", () => {
     expect(dlCalls).toHaveLength(2);
     expect(USER_BOT_COMMANDS.some((c) => c.command === "dl")).toBe(true);
     expect(ADMIN_BOT_COMMANDS.some((c) => c.command === "dl")).toBe(true);
+  });
+
+  it("supports /dl in Guest Mode via signed streaming /api/media-clip endpoint and in Business Mode", async () => {
+    const dir = createTempDir();
+    const fakeVideoPath = path.join(dir, "guest.mp4");
+    const fakeThumbPath = path.join(dir, "guest.jpg");
+    const fakeAudioPath = path.join(dir, "guest.mp3");
+    fs.writeFileSync(fakeVideoPath, Buffer.from("0123456789abcdef"));
+    fs.writeFileSync(fakeThumbPath, Buffer.from("JPEG-THUMB"));
+    fs.writeFileSync(fakeAudioPath, Buffer.from("MP3-AUDIO-DATA"));
+
+    const cfg = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN",
+      GEMINI_API_KEY: "AQ.TEST_KEY",
+      ALLOWED_USER_IDS: "111",
+      ADMIN_USER_IDS: "111",
+      DATA_DIR: dir,
+      WEBAPP_ENABLED: "true",
+      WEBAPP_URL: "https://panel.xitv.win",
+    });
+    const store = new ChatStore({
+      dataDir: dir,
+      defaultModel: cfg.defaultModel,
+      defaultThinkingLevel: cfg.defaultThinkingLevel,
+      defaultSearchEnabled: cfg.defaultSearchEnabled,
+      defaultStickerEnabled: cfg.defaultStickerEnabled,
+      maxHistoryTurns: cfg.maxHistoryTurns,
+      maxHistoryChars: cfg.maxHistoryChars,
+      maxMemories: cfg.maxMemories,
+    });
+    const fakeGemini: GeminiClientLike = {
+      listModels: async () => [],
+      streamReply: async () => ({ text: "ok", sources: [], inputTokens: 1, outputTokens: 1 }),
+    };
+
+    let cleanedCount = 0;
+    const seenMaxBytes: Array<number | undefined> = [];
+    const mockDownloader: MediaDownloaderLike = {
+      download: async (url, options) => {
+        const mode = options?.mode ?? "video";
+        seenMaxBytes.push(options?.maxUploadBytes);
+        return {
+          mode,
+          filePath: mode === "audio" ? fakeAudioPath : fakeVideoPath,
+          filename: mode === "audio" ? "guest.mp3" : "guest.mp4",
+          sizeBytes: mode === "audio" ? 14 : 16,
+          title: "访客测试视频",
+          uploader: "GuestCreator",
+          webpageUrl: url,
+          extractor: "Twitter",
+          durationSec: 15,
+          width: 720,
+          height: 1280,
+          thumbnailPath: fakeThumbPath,
+          cleanup: async () => {
+            cleanedCount += 1;
+          },
+        };
+      },
+    };
+
+    const mediaClips = new MediaClipStore();
+    const bot = createBot({
+      config: cfg,
+      store,
+      gemini: fakeGemini,
+      mediaDownloader: mockDownloader,
+      mediaClips,
+    });
+    const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+    bot.api.config.use(async (_prev, method, payload) => {
+      apiCalls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "getMe") {
+        return { ok: true, result: { id: 999, is_bot: true, first_name: "Bot", username: "test_bot" } } as never;
+      }
+      if (method === "getBusinessConnection") {
+        return {
+          ok: true,
+          result: {
+            id: "bc_dl_1",
+            user: { id: 111, is_bot: false, first_name: "Owner" },
+            user_chat_id: 111,
+            date: Math.floor(Date.now() / 1000),
+            can_reply: true,
+            is_enabled: true,
+          },
+        } as never;
+      }
+      return { ok: true, result: { message_id: apiCalls.length + 1 } } as never;
+    });
+    await bot.init();
+
+    // 1. 访客模式视频搬运：@test_bot /dl <url> -> answerGuestQuery({ type: "video", ... })
+    await bot.handleUpdate({
+      update_id: 1,
+      guest_message: {
+        message_id: 30,
+        guest_query_id: "gq_dl_video_1",
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 555, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@test_bot /dl https://x.com/demo/status/777",
+      },
+    } as never);
+
+    expect(seenMaxBytes[0]).toBe(19 * 1024 * 1024);
+    const guestVideoCall = apiCalls.find((c) => c.method === "answerGuestQuery");
+    expect(guestVideoCall).toBeTruthy();
+    const videoRes = guestVideoCall?.payload.result as {
+      type: string;
+      video_url: string;
+      thumbnail_url: string;
+      mime_type: string;
+      video_width: number;
+      video_height: number;
+    };
+    expect(videoRes.type).toBe("video");
+    expect(videoRes.mime_type).toBe("video/mp4");
+    expect(videoRes.video_width).toBe(720);
+    expect(videoRes.video_height).toBe(1280);
+    expect(videoRes.video_url).toMatch(
+      /^https:\/\/panel\.xitv\.win\/api\/media-clip\/[0-9a-f]+\?exp=\d+&sig=[0-9a-f]{32}$/
+    );
+    expect(videoRes.thumbnail_url).toMatch(
+      /^https:\/\/panel\.xitv\.win\/api\/media-clip\/[0-9a-f]+\/thumb\?exp=\d+&sig=[0-9a-f]{32}$/
+    );
+
+    // 验证签名流式端点（含 Range 206、/thumb、错误签名 403）
+    const parsedVideo = new URL(videoRes.video_url);
+    const parsedThumb = new URL(videoRes.thumbnail_url);
+    const clipId = parsedVideo.pathname.split("/").pop()!;
+    expect(
+      verifyMediaClipSignature(
+        clipId,
+        "media",
+        parsedVideo.searchParams.get("exp"),
+        parsedVideo.searchParams.get("sig"),
+        cfg.telegramBotToken
+      )
+    ).toBe(true);
+
+    const server = createWebappServer({
+      config: cfg,
+      store,
+      personas: new PersonaStore({ dataDir: dir }),
+      reminders: new ReminderStore({ dataDir: dir, timeZone: "Asia/Shanghai" }),
+      vps: new VpsMonitor({ dataDir: dir }),
+      dnfGold: new DnfGoldService(),
+      dnfHistory: new DnfHistoryStore({ dataDir: dir, timeZone: "Asia/Shanghai" }),
+      mediaClips,
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const badSig = await fetch(
+        `http://127.0.0.1:${port}${parsedVideo.pathname}?exp=${parsedVideo.searchParams.get("exp")}&sig=${"0".repeat(32)}`
+      );
+      expect(badSig.status).toBe(403);
+
+      const fullRes = await fetch(`http://127.0.0.1:${port}${parsedVideo.pathname}${parsedVideo.search}`);
+      expect(fullRes.status).toBe(200);
+      expect(fullRes.headers.get("content-type")).toBe("video/mp4");
+      expect(await fullRes.text()).toBe("0123456789abcdef");
+
+      const rangeRes = await fetch(`http://127.0.0.1:${port}${parsedVideo.pathname}${parsedVideo.search}`, {
+        headers: { Range: "bytes=0-3" },
+      });
+      expect(rangeRes.status).toBe(206);
+      expect(rangeRes.headers.get("content-range")).toBe("bytes 0-3/16");
+      expect(await rangeRes.text()).toBe("0123");
+
+      const thumbRes = await fetch(`http://127.0.0.1:${port}${parsedThumb.pathname}${parsedThumb.search}`);
+      expect(thumbRes.status).toBe(200);
+      expect(thumbRes.headers.get("content-type")).toBe("image/jpeg");
+      expect(await thumbRes.text()).toBe("JPEG-THUMB");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 2. 访客模式纯音频提取：@test_bot /dl audio <url>
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 2,
+      guest_message: {
+        message_id: 31,
+        guest_query_id: "gq_dl_audio_1",
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 555, type: "private", first_name: "Friend" },
+        from: { id: 111, is_bot: false, first_name: "Owner" },
+        text: "@test_bot /dl audio https://x.com/demo/status/777",
+      },
+    } as never);
+    const guestAudioCall = apiCalls.find((c) => c.method === "answerGuestQuery");
+    expect((guestAudioCall?.payload.result as { type: string }).type).toBe("audio");
+
+    // 3. 商业模式视频搬运：@哈基米 /dl <url> -> sendVideo(business_connection_id)
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 3,
+      business_message: {
+        message_id: 40,
+        date: Math.floor(Date.now() / 1000),
+        business_connection_id: "bc_dl_1",
+        chat: { id: 555, type: "private", first_name: "Friend" },
+        from: { id: 555, is_bot: false, first_name: "Friend" },
+        text: "@哈基米 /dl https://x.com/demo/status/888",
+      },
+    });
+    const bizVideo = apiCalls.find(
+      (c) => c.method === "sendVideo" && c.payload.business_connection_id === "bc_dl_1"
+    );
+    expect(bizVideo).toBeTruthy();
+    expect(cleanedCount).toBe(1);
+
+    // 释放 MediaClipStore 时自动清理剩余 2 个访客临时条目
+    mediaClips.dispose();
+    expect(cleanedCount).toBe(3);
   });
 });
