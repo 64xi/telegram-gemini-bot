@@ -9,6 +9,7 @@ import { DnfGoldService } from "./dnf.js";
 import { DnfHistoryStore, startDnfHistoryScheduler } from "./dnfHistory.js";
 import { GeminiService } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
+import { MediaDownloader } from "./mediaDownloader.js";
 import { PersonaStore } from "./personas.js";
 import { ReminderStore, getZonedParts } from "./reminders.js";
 import { StickerCatalog } from "./stickers.js";
@@ -57,6 +58,9 @@ async function main(): Promise<void> {
   const telegraph = new TelegraphService({ dataDir: config.dataDir });
   const tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null });
   const voiceClips = new VoiceClipStore();
+  const mediaDownloader = new MediaDownloader({
+    cookiesPath: config.ytDlpCookiesPath ?? null,
+  });
   const bot = createBot({
     config,
     store,
@@ -71,6 +75,7 @@ async function main(): Promise<void> {
     telegraph,
     tts,
     voiceClips,
+    mediaDownloader,
   });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;

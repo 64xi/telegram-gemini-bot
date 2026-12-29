@@ -24,6 +24,11 @@ import {
 } from "./gemini.js";
 import { CnHolidayCalendar } from "./holidays.js";
 import {
+  MediaDownloader,
+  parseDownloadCommandArgs,
+  type MediaDownloaderLike,
+} from "./mediaDownloader.js";
+import {
   DEFAULT_NONAME_LOG_LIMIT,
   clampNonameLogLimit,
   formatNonameRecentChunks,
@@ -96,6 +101,7 @@ export interface BotDependencies {
   telegraph?: TelegraphService;
   tts?: TtsClientLike;
   voiceClips?: VoiceClipStore;
+  mediaDownloader?: MediaDownloaderLike;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -728,6 +734,9 @@ export function createBot({
   telegraph = new TelegraphService({ dataDir: config.dataDir }),
   tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null }),
   voiceClips,
+  mediaDownloader = new MediaDownloader({
+    cookiesPath: config.ytDlpCookiesPath ?? null,
+  }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -1056,6 +1065,7 @@ export function createBot({
       "• /dnf — 查询 DNF 实时金价（如 <code>/dnf 跨6</code>、<code>/dnf all</code>，别名 <code>/gold</code>）",
       "• /iv — 微信公众号链接转 Telegram 即时预览（<code>/iv 公众号链接</code> 或回复链接发 /iv）",
       "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
+      "• /dl — 搬运无水印视频或提取纯音频（<code>/dl 链接</code>、<code>/dl audio 链接</code>，或回复带链接消息发 /dl）",
       "• /say — 女仆音色朗读文本（支持中/日/英，如 <code>/say 主人欢迎回来</code> 或回复消息发 /say）",
       "• /voice — 开关对话自动附带语音回复（<code>/voice on</code> / <code>off</code>）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
@@ -3485,6 +3495,137 @@ export function createBot({
   bot.command("say", handleSayCommand);
   bot.command("tts", handleSayCommand);
 
+  const handleDownloadCommand = async (ctx: Context) => {
+    if (!ctx.chat) return;
+    const rawArg = typeof ctx.match === "string" ? ctx.match.trim() : "";
+    const replyMsg = ctx.message?.reply_to_message;
+    const replyParts: string[] = [];
+    if (replyMsg && "text" in replyMsg && typeof replyMsg.text === "string") {
+      replyParts.push(replyMsg.text);
+    }
+    if (replyMsg && "caption" in replyMsg && typeof replyMsg.caption === "string") {
+      replyParts.push(replyMsg.caption);
+    }
+    const replyEntities = [
+      ...(replyMsg && "entities" in replyMsg && Array.isArray(replyMsg.entities) ? replyMsg.entities : []),
+      ...(replyMsg && "caption_entities" in replyMsg && Array.isArray(replyMsg.caption_entities)
+        ? replyMsg.caption_entities
+        : []),
+    ];
+    for (const ent of replyEntities) {
+      if (ent && ent.type === "text_link" && "url" in ent && typeof ent.url === "string") {
+        replyParts.push(ent.url);
+      }
+    }
+
+    const parsed = parseDownloadCommandArgs(rawArg, replyParts.join(" "));
+    if (!parsed.url) {
+      if (parsed.invalidReason) {
+        await ctx.reply(`⛔ ${escapeHtml(parsed.invalidReason)}`, { parse_mode: "HTML" });
+        return;
+      }
+      await ctx.reply(
+        [
+          "🎬 <b>视频搬运 / 音频提取（yt-dlp）</b>",
+          "",
+          "<b>用法：</b>",
+          "• <code>/dl https://x.com/...</code> — 搬运无水印视频（优先 iPhone 兼容 H.264 MP4）",
+          "• <code>/dl audio https://...</code> — 提取纯音频 MP3（也可写 <code>mp3</code> / <code>音频</code>）",
+          "• 回复任意一条含链接的消息发送 <code>/dl</code> 或 <code>/dl audio</code>",
+          "",
+          "<i>支持 X (Twitter)、B站 (含 b23.tv)、Reddit、YouTube 等站点；单文件限制 ≤48 MB。</i>",
+        ].join("\n"),
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    const isAudio = parsed.mode === "audio";
+    const statusMsg = await ctx.reply(
+      isAudio ? "⏳ 正在解析并提取音频，请稍候…" : "⏳ 正在解析并下载视频，请稍候…",
+      {
+        reply_parameters: ctx.message?.message_id
+          ? { message_id: ctx.message.message_id }
+          : undefined,
+      }
+    );
+
+    const actionType = isAudio ? "upload_voice" : "upload_video";
+    await ctx.replyWithChatAction(actionType).catch(() => undefined);
+
+    let downloaded: Awaited<ReturnType<MediaDownloaderLike["download"]>> | null = null;
+    try {
+      downloaded = await mediaDownloader.download(parsed.url, { mode: parsed.mode });
+      await ctx.replyWithChatAction(actionType).catch(() => undefined);
+
+      const safeTitle =
+        downloaded.title.length > 160 ? `${downloaded.title.slice(0, 160)}…` : downloaded.title;
+      const metaParts: string[] = [];
+      if (downloaded.uploader) {
+        metaParts.push(`👤 ${escapeHtml(downloaded.uploader.slice(0, 60))}`);
+      }
+      if (downloaded.durationSec) {
+        metaParts.push(`⏱ ${escapeHtml(formatDurationZh(downloaded.durationSec))}`);
+      }
+      metaParts.push(`📦 ${escapeHtml(formatBytes(downloaded.sizeBytes))}`);
+
+      const caption = [
+        `${isAudio ? "🎵" : "🎬"} <b>${escapeHtml(safeTitle)}</b>`,
+        metaParts.join(" · "),
+        `<a href="${escapeHtml(downloaded.webpageUrl)}">原链接</a>`,
+      ]
+        .join("\n")
+        .slice(0, 1000);
+
+      const thumbnail = downloaded.thumbnailPath
+        ? new InputFile(downloaded.thumbnailPath, "thumb.jpg")
+        : undefined;
+
+      if (isAudio) {
+        await ctx.replyWithAudio(new InputFile(downloaded.filePath, downloaded.filename), {
+          caption,
+          parse_mode: "HTML",
+          title: downloaded.title.slice(0, 100),
+          performer: downloaded.uploader?.slice(0, 80),
+          duration: downloaded.durationSec,
+          thumbnail,
+        });
+      } else {
+        await ctx.replyWithVideo(new InputFile(downloaded.filePath, downloaded.filename), {
+          caption,
+          parse_mode: "HTML",
+          width: downloaded.width,
+          height: downloaded.height,
+          duration: downloaded.durationSec,
+          supports_streaming: true,
+          thumbnail,
+        });
+      }
+
+      await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => undefined);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await ctx.api
+        .editMessageText(
+          ctx.chat.id,
+          statusMsg.message_id,
+          `❌ ${isAudio ? "音频提取" : "视频搬运"}失败：${escapeHtml(reason)}`,
+          { parse_mode: "HTML" }
+        )
+        .catch(async () => {
+          await ctx.reply(`❌ ${isAudio ? "音频提取" : "视频搬运"}失败：${escapeHtml(reason)}`, {
+            parse_mode: "HTML",
+          });
+        });
+    } finally {
+      if (downloaded) {
+        await downloaded.cleanup().catch(() => undefined);
+      }
+    }
+  };
+
+  bot.command(["dl", "download"], handleDownloadCommand);
+
   bot.command("system", async (ctx) => {
     if (!isUserAdmin(config, ctx.from?.id)) {
       await ctx.reply("⛔ 仅管理员可使用 /system 管理系统提示词。");
@@ -5462,6 +5603,7 @@ export const USER_BOT_COMMANDS: Array<{ command: string; description: string }> 
   { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
   { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
   { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+  { command: "dl", description: "搬运视频或提取音频（/dl 链接 或 /dl audio 链接）" },
   { command: "iv", description: "微信公众号链接转 Telegram 即时预览（Instant View）" },
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },
@@ -5482,6 +5624,7 @@ export const ADMIN_BOT_COMMANDS: Array<{ command: string; description: string }>
   { command: "memory", description: "管理跨 /reset 保留的长期个人记忆" },
   { command: "remind", description: "定时提醒与每日 AI 早报（如 30m / 18:30 / 每天 09:00）" },
   { command: "sum", description: "总结网页、GitHub 或 YouTube 链接内容" },
+  { command: "dl", description: "搬运视频或提取音频（/dl 链接 或 /dl audio 链接）" },
   { command: "iv", description: "微信公众号链接转 Telegram 即时预览（Instant View）" },
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },

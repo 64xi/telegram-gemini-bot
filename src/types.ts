@@ -188,4 +188,5 @@ export interface AppConfig {
   webappUrl?: string | null;
   webappClipToken?: string | null;
   ttsApiUrl?: string | null;
+  ytDlpCookiesPath?: string | null;
 }

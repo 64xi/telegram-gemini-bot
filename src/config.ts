@@ -178,5 +178,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     webappUrl: env.WEBAPP_URL?.trim() || null,
     webappClipToken: env.WEBAPP_CLIP_TOKEN?.trim() || null,
     ttsApiUrl: env.TTS_API_URL?.trim() || null,
+    ytDlpCookiesPath:
+      env.YTDLP_COOKIES_PATH?.trim() ||
+      path.join(path.resolve(env.DATA_DIR?.trim() || "./data"), "cookies.txt"),
   };
 }

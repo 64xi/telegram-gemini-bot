@@ -54,6 +54,12 @@ import {
 } from "../src/gemini.js";
 import { CnHolidayCalendar } from "../src/holidays.js";
 import {
+  formatMediaDownloadError,
+  parseDownloadCommandArgs,
+  validateMediaUrl,
+  type MediaDownloaderLike,
+} from "../src/mediaDownloader.js";
+import {
   aggregateNonameDailyTrends,
   analyzeNonameLogContent,
   clampNonameLogLimit,
@@ -4171,5 +4177,186 @@ describe("StickerCatalog & intent utilities", () => {
     } finally {
       await new Promise<void>((resolve) => clipServer.close(() => resolve()));
     }
+  });
+});
+
+describe("mediaDownloader & /dl command", () => {
+  it("parses /dl video/audio arguments, reply links, and blocks SSRF/private URLs", () => {
+    expect(parseDownloadCommandArgs("https://x.com/user/status/123456")).toEqual({
+      mode: "video",
+      url: "https://x.com/user/status/123456",
+    });
+
+    expect(parseDownloadCommandArgs("audio https://www.bilibili.com/video/BV1xx411c7mD")).toEqual({
+      mode: "audio",
+      url: "https://www.bilibili.com/video/BV1xx411c7mD",
+    });
+
+    expect(parseDownloadCommandArgs("https://b23.tv/abc123 mp3")).toEqual({
+      mode: "audio",
+      url: "https://b23.tv/abc123",
+    });
+
+    expect(parseDownloadCommandArgs("音频", "快看这个视频 https://x.com/foo/status/999")).toEqual({
+      mode: "audio",
+      url: "https://x.com/foo/status/999",
+    });
+
+    const ssrf = parseDownloadCommandArgs("http://127.0.0.1:8090/api/health");
+    expect(ssrf.url).toBeNull();
+    expect(ssrf.invalidReason).toContain("内网");
+
+    expect(validateMediaUrl("file:///etc/passwd").ok).toBe(false);
+    expect(validateMediaUrl("http://192.168.1.1/test").ok).toBe(false);
+    expect(validateMediaUrl("https://x.com/a/status/1").ok).toBe(true);
+
+    expect(formatMediaDownloadError("ERROR: Sign in to confirm you're not a bot")).toContain("cookies.txt");
+    expect(formatMediaDownloadError("File is larger than max-filesize")).toContain("/dl audio");
+    expect(formatMediaDownloadError("ERROR: Unsupported URL: https://example.com")).toContain("暂不支持");
+  });
+
+  it("handles /dl video and /dl audio via reply text_link and always cleans up temp files", async () => {
+    const dir = createTempDir();
+    const fakeVideoPath = path.join(dir, "sample.mp4");
+    const fakeAudioPath = path.join(dir, "sample.mp3");
+    fs.writeFileSync(fakeVideoPath, Buffer.from("fake-mp4-bytes"));
+    fs.writeFileSync(fakeAudioPath, Buffer.from("fake-mp3-bytes"));
+
+    const cfg = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN",
+      GEMINI_API_KEY: "AQ.TEST_KEY",
+      ALLOWED_USER_IDS: "111",
+      ADMIN_USER_IDS: "111",
+      DATA_DIR: dir,
+    });
+    const store = new ChatStore({
+      dataDir: dir,
+      defaultModel: cfg.defaultModel,
+      defaultThinkingLevel: cfg.defaultThinkingLevel,
+      defaultSearchEnabled: cfg.defaultSearchEnabled,
+      defaultStickerEnabled: cfg.defaultStickerEnabled,
+      maxHistoryTurns: cfg.maxHistoryTurns,
+      maxHistoryChars: cfg.maxHistoryChars,
+      maxMemories: cfg.maxMemories,
+    });
+    const fakeGemini: GeminiClientLike = {
+      listModels: async () => [],
+      streamReply: async () => ({ text: "ok", sources: [], inputTokens: 1, outputTokens: 1 }),
+    };
+
+    const dlCalls: Array<{ url: string; mode: string }> = [];
+    let cleanupCount = 0;
+    const mockDownloader: MediaDownloaderLike = {
+      download: async (url, options) => {
+        const mode = options?.mode ?? "video";
+        dlCalls.push({ url, mode });
+        return {
+          mode,
+          filePath: mode === "audio" ? fakeAudioPath : fakeVideoPath,
+          filename: mode === "audio" ? "test.mp3" : "test.mp4",
+          sizeBytes: 14,
+          title: "测试视频标题",
+          uploader: "TestCreator",
+          webpageUrl: url,
+          extractor: "Twitter",
+          durationSec: 12,
+          width: 1280,
+          height: 720,
+          cleanup: async () => {
+            cleanupCount += 1;
+          },
+        };
+      },
+    };
+
+    const bot = createBot({
+      config: cfg,
+      store,
+      gemini: fakeGemini,
+      mediaDownloader: mockDownloader,
+    });
+    const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+    bot.api.config.use(async (_prev, method, payload) => {
+      apiCalls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "getMe") {
+        return { ok: true, result: { id: 999, is_bot: true, first_name: "Bot", username: "test_bot" } } as never;
+      }
+      return { ok: true, result: { message_id: apiCalls.length + 1 } } as never;
+    });
+    await bot.init();
+
+    // 1. /dl <url> 发送视频并清理临时文件
+    await bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 111, type: "private", first_name: "Me" },
+        from: { id: 111, is_bot: false, first_name: "Me" },
+        text: "/dl https://x.com/demo/status/12345",
+        entities: [{ offset: 0, length: 3, type: "bot_command" }],
+      },
+    });
+
+    expect(dlCalls).toEqual([{ url: "https://x.com/demo/status/12345", mode: "video" }]);
+    const sendVideoCall = apiCalls.find((c) => c.method === "sendVideo");
+    expect(sendVideoCall).toBeTruthy();
+    expect(sendVideoCall?.payload.supports_streaming).toBe(true);
+    expect(String(sendVideoCall?.payload.caption)).toContain("测试视频标题");
+    expect(cleanupCount).toBe(1);
+
+    // 2. 回复含 text_link 的消息发送 /dl audio
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 2,
+      message: {
+        message_id: 12,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 111, type: "private", first_name: "Me" },
+        from: { id: 111, is_bot: false, first_name: "Me" },
+        text: "/dl audio",
+        entities: [{ offset: 0, length: 3, type: "bot_command" }],
+        reply_to_message: {
+          message_id: 11,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 111, type: "private", first_name: "Me" },
+          from: { id: 111, is_bot: false, first_name: "Me" },
+          text: "点这里看原视频",
+          entities: [
+            {
+              offset: 0,
+              length: 7,
+              type: "text_link",
+              url: "https://www.bilibili.com/video/BV1xx411c7mD",
+            },
+          ],
+        },
+      },
+    });
+
+    expect(dlCalls).toHaveLength(2);
+    expect(dlCalls[1]).toEqual({
+      url: "https://www.bilibili.com/video/BV1xx411c7mD",
+      mode: "audio",
+    });
+    expect(apiCalls.some((c) => c.method === "sendAudio")).toBe(true);
+    expect(cleanupCount).toBe(2);
+
+    // 3. 未授权用户无法调用 /dl
+    apiCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 3,
+      message: {
+        message_id: 13,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 999999, type: "private", first_name: "Stranger" },
+        from: { id: 999999, is_bot: false, first_name: "Stranger" },
+        text: "/dl https://x.com/demo/status/99999",
+        entities: [{ offset: 0, length: 3, type: "bot_command" }],
+      },
+    });
+    expect(dlCalls).toHaveLength(2);
+    expect(USER_BOT_COMMANDS.some((c) => c.command === "dl")).toBe(true);
+    expect(ADMIN_BOT_COMMANDS.some((c) => c.command === "dl")).toBe(true);
   });
 });
