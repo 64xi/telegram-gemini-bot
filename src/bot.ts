@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard, type Context } from "grammy";
+import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import { parseThinkingLevel } from "./config.js";
 import {
   DNF_REGIONS,
@@ -54,6 +54,11 @@ import {
   parseDistilledStyleResponse,
 } from "./styles.js";
 import { TelegraphService } from "./telegraph.js";
+import {
+  TtsService,
+  parseSayCommandArgs,
+  type TtsClientLike,
+} from "./tts.js";
 import type {
   AppConfig,
   BusinessChatState,
@@ -88,6 +93,7 @@ export interface BotDependencies {
   dnfGold?: DnfGoldService;
   vps?: VpsMonitor;
   telegraph?: TelegraphService;
+  tts?: TtsClientLike;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -718,6 +724,7 @@ export function createBot({
   dnfGold = new DnfGoldService(),
   vps = new VpsMonitor({ dataDir: config.dataDir }),
   telegraph = new TelegraphService({ dataDir: config.dataDir }),
+  tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null }),
 }: BotDependencies): Bot {
   const bot = new Bot(config.telegramBotToken);
 
@@ -1034,6 +1041,7 @@ export function createBot({
       `思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
       `联网搜索：${state.searchEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
       `表情功能：${state.stickerEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+      `语音回复：${state.voiceEnabled ? "🎙️ 已开启" : "⚪ 已关闭"}${tts.isEnabled() ? "" : "（未配置 TTS）"}`,
       `长期记忆：${memoryCount} / ${config.maxMemories} 条`,
       "",
       "<b>常用命令：</b>",
@@ -1045,6 +1053,8 @@ export function createBot({
       "• /dnf — 查询 DNF 实时金价（如 <code>/dnf 跨6</code>、<code>/dnf all</code>，别名 <code>/gold</code>）",
       "• /iv — 微信公众号链接转 Telegram 即时预览（<code>/iv 公众号链接</code> 或回复链接发 /iv）",
       "• /sum — 总结网页、GitHub 或 YouTube 链接（也可直接丢链接或回复链接发 /sum）",
+      "• /say — 女仆音色朗读文本（支持中/日/英，如 <code>/say 主人欢迎回来</code> 或回复消息发 /say）",
+      "• /voice — 开关对话自动附带语音回复（<code>/voice on</code> / <code>off</code>）",
       "• /search — 开关 Google 联网搜索（<code>/search on</code> 或 <code>off</code>）",
       "• /sticker — 开关表情包与动态表情（<code>/sticker on</code> / <code>off</code> / <code>status</code>）",
       ...(isAdmin
@@ -3369,6 +3379,109 @@ export function createBot({
     );
   });
 
+  bot.command("voice", async (ctx) => {
+    const arg = ctx.match?.trim().toLowerCase() ?? "";
+    const current = store.get(ctx.chat.id);
+
+    if (arg === "status") {
+      await ctx.reply(
+        [
+          `🎙️ <b>语音回复模式：</b>${current.voiceEnabled ? "🟢 已开启" : "⚪ 已关闭"}`,
+          `• 离线 TTS 引擎：${tts.isEnabled() ? "🟢 已连接（maid-k2-3481 中/日/英）" : "⚪ 未配置 TTS_API_URL"}`,
+          "• 开启后每次文字回复和定时提醒都会自动附发一条女仆音色语音条。",
+          "• 也可随时发送 <code>/say 文本</code>（或回复消息发 <code>/say</code>）单次朗读。",
+        ].join("\n"),
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    if (!tts.isEnabled()) {
+      await ctx.reply("⚠️ 当前服务器尚未配置 <code>TTS_API_URL</code>，离线语音服务未启用。", {
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    let nextState = !current.voiceEnabled;
+    if (["on", "1", "true", "开", "开启"].includes(arg)) {
+      nextState = true;
+    } else if (["off", "0", "false", "关", "关闭"].includes(arg)) {
+      nextState = false;
+    }
+
+    store.setVoiceEnabled(ctx.chat.id, nextState);
+    await ctx.reply(
+      nextState
+        ? "🎙️ 女仆语音回复已 <b>开启</b>：接下来文字回复和定时提醒都会自动附带中/日/英语音条（<code>/voice off</code> 可关闭）。"
+        : "⚪ 语音回复已 <b>关闭</b>（仍可随时用 <code>/say 文本</code> 手动朗读）。",
+      { parse_mode: "HTML" }
+    );
+  });
+
+  const handleSayCommand = async (ctx: Context) => {
+    if (!ctx.chat) return;
+    if (!tts.isEnabled()) {
+      await ctx.reply("⚠️ 当前服务器尚未配置 <code>TTS_API_URL</code>，离线语音服务未启用。", {
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    const rawArg = typeof ctx.match === "string" ? ctx.match.trim() : "";
+    const parsed = parseSayCommandArgs(rawArg);
+    const replyMsg = ctx.message?.reply_to_message;
+    const replyText =
+      (replyMsg && "text" in replyMsg && typeof replyMsg.text === "string" ? replyMsg.text : "") ||
+      (replyMsg && "caption" in replyMsg && typeof replyMsg.caption === "string"
+        ? replyMsg.caption
+        : "");
+
+    let targetText = parsed.text;
+    let lang = parsed.lang;
+    let speed = parsed.speed;
+
+    // 允许“回复某条消息 + /say”或“回复消息 + /say ja”直接朗读被回复内容
+    if (!targetText && replyText.trim()) {
+      targetText = replyText.trim();
+    } else if (/^(zh|cn|en|ja|jp)$/i.test(rawArg) && replyText.trim()) {
+      const code = rawArg.toLowerCase();
+      lang = code === "zh" || code === "cn" ? "zh" : code === "en" ? "en" : "ja";
+      targetText = replyText.trim();
+    }
+
+    if (!targetText) {
+      await ctx.reply(
+        [
+          "🎙️ <b>女仆音色语音合成（中/日/英）</b>",
+          "",
+          "<b>用法：</b>",
+          "• <code>/say 主人欢迎回来，今天想聊点什么呢？</code>",
+          "• <code>/say ja おかえりなさい、ご主人さま！</code>",
+          "• <code>/say en 1.1x Welcome back!</code>",
+          "• 回复任意一条消息发送 <code>/say</code> 直接朗读该消息",
+        ].join("\n"),
+        { parse_mode: "HTML" }
+      );
+      return;
+    }
+
+    await ctx.replyWithChatAction("record_voice").catch(() => undefined);
+    try {
+      const result = await tts.synthesizeOgg(targetText, { lang, speed, maxChars: 420 });
+      await ctx.replyWithVoice(new InputFile(result.buffer, "maid-voice.ogg"), {
+        duration: result.durationSec,
+      });
+    } catch (err) {
+      await ctx.reply(`❌ 语音合成失败：${escapeHtml(err instanceof Error ? err.message : String(err))}`, {
+        parse_mode: "HTML",
+      });
+    }
+  };
+
+  bot.command("say", handleSayCommand);
+  bot.command("tts", handleSayCommand);
+
   bot.command("system", async (ctx) => {
     if (!isUserAdmin(config, ctx.from?.id)) {
       await ctx.reply("⛔ 仅管理员可使用 /system 管理系统提示词。");
@@ -3638,6 +3751,7 @@ export function createBot({
       `• 思考深度：${escapeHtml(formatThinkingLevel(state.thinkingLevel))}`,
       `• 联网搜索：${state.searchEnabled ? "🟢 开启" : "⚪ 关闭"}`,
       `• 表情功能：${state.stickerEnabled ? "🟢 开启" : "⚪ 关闭"}`,
+      `• 语音回复：${state.voiceEnabled ? "🎙️ 开启" : "⚪ 关闭"}`,
       `• 长期记忆：${memoryCount} / ${config.maxMemories} 条（/memory）`,
       `• 记忆轮数：${turns} / ${config.maxHistoryTurns} 轮`,
       `• 累计请求：${state.usage.requestCount} 次`,
@@ -4381,6 +4495,18 @@ export function createBot({
           await ctx.replyWithSticker(stickerFileId).catch(() => undefined);
         }
 
+        if (state.voiceEnabled && tts.isEnabled() && bodyText) {
+          try {
+            await ctx.replyWithChatAction("record_voice").catch(() => undefined);
+            const voice = await tts.synthesizeOgg(bodyText, { maxChars: 240 });
+            await ctx.replyWithVoice(new InputFile(voice.buffer, "maid-voice.ogg"), {
+              duration: voice.durationSec,
+            });
+          } catch (voiceErr) {
+            console.error("[Auto Voice Reply Error]", voiceErr);
+          }
+        }
+
         if (state.stickerEnabled && directives.reactEmoji) {
           await ctx.api
             .setMessageReaction(chatId, msg.message_id, [
@@ -4932,6 +5058,7 @@ export async function processDueReminders(
     stickers?: StickerCatalog;
     holidays?: CnHolidayCalendar;
     personas?: PersonaStore;
+    tts?: TtsClientLike;
   },
   nowMs: number = Date.now()
 ): Promise<number> {
@@ -4943,6 +5070,7 @@ export async function processDueReminders(
     stickers = new StickerCatalog(),
     holidays,
     personas = new PersonaStore({ dataDir: config.dataDir }),
+    tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null }),
   } = deps;
   if (holidays) {
     const nowYear = getZonedParts(nowMs, config.timeZone).year;
@@ -4966,6 +5094,20 @@ export async function processDueReminders(
           ...baseOpts,
           parse_mode: "HTML",
         });
+        const reminderChatState = store.get(item.chatId);
+        if (reminderChatState.voiceEnabled && tts.isEnabled()) {
+          try {
+            const voice = await tts.synthesizeOgg(`主人，提醒时间到啦：${item.text}`, {
+              maxChars: 220,
+            });
+            await bot.api.sendVoice(item.chatId, new InputFile(voice.buffer, "reminder.ogg"), {
+              ...baseOpts,
+              duration: voice.durationSec,
+            });
+          } catch (voiceErr) {
+            console.error(`[Reminder #${item.id} Voice Error]`, voiceErr);
+          }
+        }
         continue;
       }
 
@@ -5061,6 +5203,7 @@ export function startReminderScheduler(
     stickers?: StickerCatalog;
     holidays?: CnHolidayCalendar;
     personas?: PersonaStore;
+    tts?: TtsClientLike;
   },
   intervalMs: number = 15_000
 ): () => void {
@@ -5159,6 +5302,8 @@ export const USER_BOT_COMMANDS: Array<{ command: string; description: string }> 
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },
   { command: "sticker", description: "开关表情包与动态表情功能" },
+  { command: "say", description: "女仆音色朗读文本（中/日/英语音条）" },
+  { command: "voice", description: "开关对话自动附带语音回复" },
   { command: "panel", description: "打开模型设置与 DNF 金价面板" },
   { command: "usage", description: "查看累计 Token 用量与美元估算" },
   { command: "id", description: "查看我的 Telegram User ID" },
@@ -5177,6 +5322,8 @@ export const ADMIN_BOT_COMMANDS: Array<{ command: string; description: string }>
   { command: "dnf", description: "查询 DNF 跨一～跨七实时金价（UU898 买金/收货）" },
   { command: "search", description: "开关 Google 联网搜索" },
   { command: "sticker", description: "开关表情包与动态表情功能" },
+  { command: "say", description: "女仆音色朗读文本（中/日/英语音条）" },
+  { command: "voice", description: "开关对话自动附带语音回复" },
   { command: "system", description: "管理全局及指定用户系统提示词（仅管理员）" },
   { command: "style", description: "学习并模仿指定用户的说话方式（仅管理员）" },
   { command: "vps", description: "VPS 探针监控（CPU/内存/磁盘/API延迟与告警，仅管理员）" },

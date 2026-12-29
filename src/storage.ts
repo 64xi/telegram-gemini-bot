@@ -86,6 +86,7 @@ export class ChatStore {
       thinkingLevel: this.options.defaultThinkingLevel ?? "default",
       searchEnabled: this.options.defaultSearchEnabled,
       stickerEnabled: this.options.defaultStickerEnabled ?? true,
+      voiceEnabled: false,
       systemPrompt: null,
       activePersonaId: null,
       memories: [],
@@ -151,6 +152,8 @@ export class ChatStore {
           typeof parsed.stickerEnabled === "boolean"
             ? parsed.stickerEnabled
             : fallback.stickerEnabled,
+        voiceEnabled:
+          typeof parsed.voiceEnabled === "boolean" ? parsed.voiceEnabled : false,
         systemPrompt:
           typeof parsed.systemPrompt === "string" && parsed.systemPrompt.trim()
             ? parsed.systemPrompt
@@ -341,6 +344,13 @@ export class ChatStore {
   setStickerEnabled(chatId: number, enabled: boolean): ChatState {
     const state = this.get(chatId);
     state.stickerEnabled = enabled;
+    this.save(state);
+    return state;
+  }
+
+  setVoiceEnabled(chatId: number, enabled: boolean): ChatState {
+    const state = this.get(chatId);
+    state.voiceEnabled = enabled;
     this.save(state);
     return state;
   }

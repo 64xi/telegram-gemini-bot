@@ -215,6 +215,7 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
       thinkingLevel: found?.thinkingLevel || "default",
       searchEnabled: Boolean(found?.searchEnabled),
       stickerEnabled: found ? found.stickerEnabled !== false : true,
+      voiceEnabled: Boolean(found?.voiceEnabled),
     };
   }, [data, selectedTarget, activePerson]);
 
@@ -513,6 +514,20 @@ export function PersonasTab({ data, onReload, onToast }: PersonasTabProps) {
                 void updateChatSettings(
                   { stickerEnabled: checked },
                   checked ? "已开启表情包功能" : "已关闭表情包功能"
+                );
+              }}
+            />
+          </div>
+          <div className="switch-row">
+            <span className="switch-label">语音回复</span>
+            <LiquidSwitch
+              checked={settingsState.voiceEnabled}
+              aria-label="语音回复"
+              onChange={(checked) => {
+                triggerHaptic("light");
+                void updateChatSettings(
+                  { voiceEnabled: checked },
+                  checked ? "已开启女仆语音回复" : "已关闭语音回复"
                 );
               }}
             />

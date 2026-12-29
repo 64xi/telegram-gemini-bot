@@ -15,6 +15,7 @@ import { StickerCatalog } from "./stickers.js";
 import { ChatStore } from "./storage.js";
 import { StyleStore } from "./styles.js";
 import { TelegraphService } from "./telegraph.js";
+import { TtsService } from "./tts.js";
 import { VpsMonitor } from "./vps.js";
 import { createWebappServer } from "./webappServer.js";
 
@@ -54,6 +55,7 @@ async function main(): Promise<void> {
   });
   const vps = new VpsMonitor({ dataDir: config.dataDir });
   const telegraph = new TelegraphService({ dataDir: config.dataDir });
+  const tts = new TtsService({ baseUrl: config.ttsApiUrl ?? null });
   const bot = createBot({
     config,
     store,
@@ -66,6 +68,7 @@ async function main(): Promise<void> {
     dnfGold,
     vps,
     telegraph,
+    tts,
   });
 
   const currentYear = getZonedParts(Date.now(), config.timeZone).year;
@@ -92,6 +95,7 @@ async function main(): Promise<void> {
     stickers,
     holidays,
     personas,
+    tts,
   });
   const stopVpsMonitor = startVpsAlertScheduler(bot, {
     config,
@@ -215,6 +219,9 @@ async function main(): Promise<void> {
   console.log(
     `🚀 机器人启动成功（接入模式：${config.useVertexAi ? "Vertex AI Express Mode" : "Google AI Studio"}，默认模型：${config.defaultModel}，数据目录：${config.dataDir}）`
   );
+  if (tts.isEnabled()) {
+    console.log(`🎙️ 离线女仆语音合成（中/日/英）已启用：${config.ttsApiUrl}`);
+  }
   await bot.start({
     drop_pending_updates: true,
     onStart: (botInfo) => {

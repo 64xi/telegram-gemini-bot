@@ -15,6 +15,7 @@ export interface SelfSettings {
   thinkingLevel: string;
   searchEnabled: boolean;
   stickerEnabled: boolean;
+  voiceEnabled?: boolean;
 }
 
 export interface MePayload {
@@ -49,6 +50,7 @@ export interface ChatItem {
   thinkingLevel: string;
   searchEnabled: boolean;
   stickerEnabled: boolean;
+  voiceEnabled?: boolean;
   activePersonaId: string | null;
   hasCustomPrompt: boolean;
   messageCount: number;

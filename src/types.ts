@@ -128,6 +128,7 @@ export interface ChatState {
   thinkingLevel: ThinkingLevelSetting;
   searchEnabled: boolean;
   stickerEnabled: boolean;
+  voiceEnabled?: boolean;
   systemPrompt: string | null;
   activePersonaId?: string | null;
   style?: StyleBinding;
@@ -186,4 +187,5 @@ export interface AppConfig {
   webappPort?: number;
   webappUrl?: string | null;
   webappClipToken?: string | null;
+  ttsApiUrl?: string | null;
 }

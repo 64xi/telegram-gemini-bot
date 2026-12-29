@@ -807,6 +807,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
               thinkingLevel: selfState.thinkingLevel,
               searchEnabled: selfState.searchEnabled,
               stickerEnabled: selfState.stickerEnabled,
+              voiceEnabled: Boolean(selfState.voiceEnabled),
             },
           });
           return;
@@ -863,6 +864,10 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
             store.setStickerEnabled(chatId, body.stickerEnabled);
           }
 
+          if (typeof body.voiceEnabled === "boolean") {
+            store.setVoiceEnabled(chatId, body.voiceEnabled);
+          }
+
           const updated = store.get(chatId);
           sendJson(res, 200, {
             ok: true,
@@ -872,6 +877,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
               thinkingLevel: updated.thinkingLevel,
               searchEnabled: updated.searchEnabled,
               stickerEnabled: updated.stickerEnabled,
+              voiceEnabled: Boolean(updated.voiceEnabled),
               activePersonaId: isAdmin ? (updated.activePersonaId ?? null) : null,
             },
           });
@@ -928,6 +934,7 @@ export function createWebappServer(deps: WebappServerDependencies): Server {
                 thinkingLevel: c.thinkingLevel,
                 searchEnabled: c.searchEnabled,
                 stickerEnabled: c.stickerEnabled,
+                voiceEnabled: Boolean(c.voiceEnabled),
                 activePersonaId: c.activePersonaId ?? null,
                 hasCustomPrompt: Boolean(c.systemPrompt),
                 messageCount: c.history.length,

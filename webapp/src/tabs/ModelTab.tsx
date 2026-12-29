@@ -158,6 +158,20 @@ export function ModelTab({ me, onReload, onToast }: ModelTabProps) {
               }}
             />
           </div>
+          <div className="switch-row">
+            <span className="switch-label">语音回复</span>
+            <LiquidSwitch
+              checked={Boolean(s.voiceEnabled)}
+              aria-label="语音回复"
+              onChange={(checked) => {
+                triggerHaptic("light");
+                void updateSettings(
+                  { voiceEnabled: checked },
+                  checked ? "已开启女仆语音回复" : "已关闭语音回复"
+                );
+              }}
+            />
+          </div>
         </div>
       </div>
     </div>

@@ -28,6 +28,13 @@ import {
 } from "../src/dnf.js";
 import { DnfHistoryStore } from "../src/dnfHistory.js";
 import {
+  TtsService,
+  detectSpeechLanguage,
+  parseSayCommandArgs,
+  sanitizeTextForSpeech,
+  type TtsClientLike,
+} from "../src/tts.js";
+import {
   formatSourcesMarkdown,
   markdownToTelegramHtml,
   splitTextChunks,
@@ -3942,5 +3949,134 @@ describe("StickerCatalog & intent utilities", () => {
     } finally {
       await new Promise<void>((resolve) => enabledServer.close(() => resolve()));
     }
+  });
+
+  it("sanitizes Markdown for speech, parses /say args, and handles /say & /voice commands", async () => {
+    expect(detectSpeechLanguage("おかえりなさい、ご主人さま！")).toBe("ja");
+    expect(detectSpeechLanguage("主人欢迎回来")).toBe("zh");
+    expect(detectSpeechLanguage("Welcome back!")).toBe("en");
+
+    expect(parseSayCommandArgs("主人欢迎回来")).toEqual({
+      lang: "auto",
+      speed: 1.0,
+      text: "主人欢迎回来",
+    });
+    expect(parseSayCommandArgs("ja 1.1x おかえりなさい")).toEqual({
+      lang: "ja",
+      speed: 1.1,
+      text: "おかえりなさい",
+    });
+
+    const clean = sanitizeTextForSpeech(
+      "### 标题\n**你好**，访问 [主页](https://example.com) 看代码 `x=1`\n```js\nconsole.log(1)\n```\n欢迎回来！😊",
+      100
+    );
+    expect(clean).not.toContain("```");
+    expect(clean).not.toContain("https://");
+    expect(clean).toContain("你好");
+    expect(clean).toContain("欢迎回来");
+
+    const mockFetch = vi.fn(async () => {
+      return new Response(new Uint8Array([0x4f, 0x67, 0x67, 0x53, 1, 2, 3]), {
+        status: 200,
+        headers: {
+          "content-type": "audio/ogg",
+          "x-audio-duration": "3",
+          "x-audio-language": "zh",
+        },
+      });
+    });
+    const ttsSvc = new TtsService({
+      baseUrl: "http://maid-tts:8095",
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    expect(ttsSvc.isEnabled()).toBe(true);
+    const synth = await ttsSvc.synthesizeOgg("**主人**欢迎回来！");
+    expect(synth.durationSec).toBe(3);
+    expect(synth.language).toBe("zh");
+    expect(synth.buffer.subarray(0, 4).toString()).toBe("OggS");
+
+    // /voice toggle & /say command integration
+    const dir = createTempDir();
+    const store = new ChatStore({
+      dataDir: dir,
+      defaultModel: "gemini-flash-latest",
+      defaultSearchEnabled: false,
+      maxHistoryTurns: 10,
+      maxHistoryChars: 20_000,
+    });
+    const voiceCalls: Array<{ text: string; lang?: string; speed?: number }> = [];
+    const mockTts: TtsClientLike = {
+      isEnabled: () => true,
+      async synthesizeOgg(text, opts) {
+        voiceCalls.push({ text, lang: opts?.lang, speed: opts?.speed });
+        return {
+          buffer: Buffer.from("OggS-mock"),
+          durationSec: 2,
+          language: "zh",
+          spokenText: text,
+        };
+      },
+    };
+    const fakeGemini: GeminiClientLike = {
+      async streamReply() {
+        return { text: "主人好呀，一切准备就绪！", sources: [], inputTokens: 10, outputTokens: 12 };
+      },
+      async listModels() {
+        return [];
+      },
+    };
+    const cfg = {
+      ...loadConfig({
+        TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN",
+        GEMINI_API_KEY: "test_key",
+        ALLOWED_USER_IDS: "111",
+        ADMIN_USER_IDS: "111",
+        TTS_API_URL: "http://maid-tts:8095",
+      }),
+      dataDir: dir,
+    };
+    const bot = createBot({ config: cfg, store, gemini: fakeGemini, tts: mockTts });
+    const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+    bot.api.config.use(async (_prev, method, payload) => {
+      apiCalls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "getMe") {
+        return { ok: true, result: { id: 999, is_bot: true, first_name: "Bot", username: "test_bot" } } as never;
+      }
+      return { ok: true, result: { message_id: apiCalls.length + 1 } } as never;
+    });
+    await bot.init();
+
+    // /voice on
+    await bot.handleUpdate({
+      update_id: 1,
+      message: {
+        message_id: 10,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 111, type: "private", first_name: "Me" },
+        from: { id: 111, is_bot: false, first_name: "Me" },
+        text: "/voice on",
+        entities: [{ offset: 0, length: 6, type: "bot_command" }],
+      },
+    });
+    expect(store.get(111).voiceEnabled).toBe(true);
+
+    // /say ja おかえりなさい
+    await bot.handleUpdate({
+      update_id: 2,
+      message: {
+        message_id: 11,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 111, type: "private", first_name: "Me" },
+        from: { id: 111, is_bot: false, first_name: "Me" },
+        text: "/say ja おかえりなさい",
+        entities: [{ offset: 0, length: 4, type: "bot_command" }],
+      },
+    });
+    expect(voiceCalls).toHaveLength(1);
+    expect(voiceCalls[0]).toMatchObject({ text: "おかえりなさい", lang: "ja", speed: 1 });
+    expect(apiCalls.some((c) => c.method === "sendVoice")).toBe(true);
+    expect(USER_BOT_COMMANDS.some((c) => c.command === "say")).toBe(true);
+    expect(ADMIN_BOT_COMMANDS.some((c) => c.command === "voice")).toBe(true);
   });
 });
