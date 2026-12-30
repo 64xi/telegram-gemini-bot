@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { GroundingSource, MediaAttachment } from "./types.js";
 
 const URL_REGEX = /https?:\/\/[^\s<>()[\]{}"'，。！？；：、]+/gi;
@@ -1152,10 +1153,54 @@ async function resolveBilibiliShortUrl(
   }
 }
 
+export function loadBilibiliCookieHeader(options?: {
+  sessdata?: string | null;
+  cookiesPath?: string | null;
+}): string | null {
+  const cookies = new Map<string, string>();
+  const cookiesPath = options?.cookiesPath?.trim();
+  if (cookiesPath) {
+    try {
+      if (fs.existsSync(cookiesPath)) {
+        const raw = fs.readFileSync(cookiesPath, "utf8");
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) continue;
+          const parts = trimmed.split("\t");
+          if (parts.length < 7) continue;
+          const domain = parts[0].trim().toLowerCase();
+          if (
+            domain !== "bilibili.com" &&
+            domain !== ".bilibili.com" &&
+            !domain.endsWith(".bilibili.com")
+          ) {
+            continue;
+          }
+          const name = parts[5].trim();
+          const value = parts[6].trim();
+          if (name && value) {
+            cookies.set(name, value);
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable cookies file
+    }
+  }
+  const sessdata = options?.sessdata?.trim();
+  if (sessdata && !cookies.has("SESSDATA")) {
+    cookies.set("SESSDATA", sessdata);
+  }
+  if (cookies.size === 0) return null;
+  return Array.from(cookies.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
+
 async function fetchBilibiliJson(
   url: string,
   fetchFn: typeof fetch,
-  sessdata?: string | null
+  cookieHeader?: string | null
 ): Promise<unknown | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FALLBACK_FETCH_TIMEOUT_MS);
@@ -1165,8 +1210,10 @@ async function fetchBilibiliJson(
       Referer: "https://www.bilibili.com/",
       Accept: "application/json",
     };
-    if (sessdata?.trim()) {
-      headers.Cookie = `SESSDATA=${sessdata.trim()}`;
+    if (cookieHeader?.trim()) {
+      headers.Cookie = cookieHeader.includes("=")
+        ? cookieHeader.trim()
+        : `SESSDATA=${cookieHeader.trim()}`;
     }
     const res = await fetchFn(url, {
       signal: controller.signal,
@@ -1186,7 +1233,7 @@ async function fetchBilibiliSubtitleText(
   bvid: string,
   cid: number,
   fetchFn: typeof fetch,
-  sessdata?: string | null
+  cookieHeader?: string | null
 ): Promise<string | null> {
   const endpoints = [
     `https://api.bilibili.com/x/player/wbi/v2?bvid=${encodeURIComponent(bvid)}&cid=${cid}`,
@@ -1195,7 +1242,7 @@ async function fetchBilibiliSubtitleText(
 
   let subtitleUrl: string | null = null;
   for (const ep of endpoints) {
-    const json = await fetchBilibiliJson(ep, fetchFn, sessdata);
+    const json = await fetchBilibiliJson(ep, fetchFn, cookieHeader);
     if (!json || typeof json !== "object") continue;
     const root = json as Record<string, unknown>;
     if (root.code !== 0 || !root.data || typeof root.data !== "object") continue;
@@ -1247,11 +1294,16 @@ async function fetchBilibiliSubtitleText(
 
 export async function fetchBilibiliVideo(
   ref: BilibiliUrlRef,
-  options?: { fetchFn?: typeof fetch; sessdata?: string | null }
+  options?: { fetchFn?: typeof fetch; sessdata?: string | null; cookiesPath?: string | null }
 ): Promise<BilibiliVideoResult | null> {
   const fetchFn = options?.fetchFn ?? fetch;
   const resolved = ref.isShortUrl ? await resolveBilibiliShortUrl(ref.originalUrl, fetchFn) : ref;
   if (!resolved || (!resolved.bvid && !resolved.aid)) return null;
+
+  const cookieHeader = loadBilibiliCookieHeader({
+    sessdata: options?.sessdata,
+    cookiesPath: options?.cookiesPath,
+  });
 
   const query = resolved.bvid
     ? `bvid=${encodeURIComponent(resolved.bvid)}`
@@ -1259,7 +1311,7 @@ export async function fetchBilibiliVideo(
   const viewJson = await fetchBilibiliJson(
     `https://api.bilibili.com/x/web-interface/view?${query}`,
     fetchFn,
-    options?.sessdata
+    cookieHeader
   );
   const parsed = parseBilibiliViewPayload(viewJson);
   if (!parsed) return null;
@@ -1272,11 +1324,11 @@ export async function fetchBilibiliVideo(
       ? fetchBilibiliJson(
           `https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(video.aid)}&sort=2&ps=5`,
           fetchFn,
-          options?.sessdata
+          cookieHeader
         )
       : Promise.resolve(null),
     video.bvid && cid
-      ? fetchBilibiliSubtitleText(video.bvid, cid, fetchFn, options?.sessdata)
+      ? fetchBilibiliSubtitleText(video.bvid, cid, fetchFn, cookieHeader)
       : Promise.resolve(null),
   ]);
 
@@ -1287,7 +1339,12 @@ export async function fetchBilibiliVideo(
 
 export async function prefetchSupportedWebUrls(
   urls: string[],
-  options?: { fetchFn?: typeof fetch; downloadImages?: boolean; bilibiliSessdata?: string | null }
+  options?: {
+    fetchFn?: typeof fetch;
+    downloadImages?: boolean;
+    bilibiliSessdata?: string | null;
+    bilibiliCookiesPath?: string | null;
+  }
 ): Promise<PrefetchedWebResult> {
   const fetchFn = options?.fetchFn ?? fetch;
   const downloadImages = options?.downloadImages ?? true;
@@ -1350,6 +1407,7 @@ export async function prefetchSupportedWebUrls(
       const video = await fetchBilibiliVideo(biliRef, {
         fetchFn,
         sessdata: options?.bilibiliSessdata,
+        cookiesPath: options?.bilibiliCookiesPath,
       });
       if (!video) continue;
 

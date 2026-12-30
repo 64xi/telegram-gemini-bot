@@ -36,6 +36,7 @@ async function main(): Promise<void> {
   });
   const gemini = new GeminiService(config.geminiApiKey, config.useVertexAi, {
     bilibiliSessdata: config.bilibiliSessdata,
+    bilibiliCookiesPath: config.ytDlpCookiesPath,
   });
   const stickers = new StickerCatalog();
   const holidays = new CnHolidayCalendar({ dataDir: config.dataDir });

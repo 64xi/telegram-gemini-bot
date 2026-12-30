@@ -128,14 +128,16 @@ export class GeminiService implements GeminiClientLike {
   private readonly ai: GoogleGenAI;
   private readonly useVertexAi: boolean;
   private readonly bilibiliSessdata: string | null;
+  private readonly bilibiliCookiesPath: string | null;
 
   constructor(
     apiKey: string,
     useVertexAi: boolean = false,
-    options?: { bilibiliSessdata?: string | null }
+    options?: { bilibiliSessdata?: string | null; bilibiliCookiesPath?: string | null }
   ) {
     this.useVertexAi = useVertexAi;
     this.bilibiliSessdata = options?.bilibiliSessdata?.trim() || null;
+    this.bilibiliCookiesPath = options?.bilibiliCookiesPath?.trim() || null;
     this.ai = useVertexAi
       ? new GoogleGenAI({ vertexai: true, apiKey })
       : new GoogleGenAI({ apiKey });
@@ -153,6 +155,7 @@ export class GeminiService implements GeminiClientLike {
       candidateWebUrls.length > 0
         ? await prefetchSupportedWebUrls(candidateWebUrls, {
             bilibiliSessdata: this.bilibiliSessdata,
+            bilibiliCookiesPath: this.bilibiliCookiesPath,
           })
         : {
             contextText: null,

@@ -101,6 +101,7 @@ import {
   isPrivateOrUnsafeHost,
   isWechatArticleUrl,
   isYouTubeUrl,
+  loadBilibiliCookieHeader,
   parseBilibiliVideoUrl,
   parseFxTwitterPayload,
   parseTwitterStatusUrl,
@@ -4666,5 +4667,28 @@ describe("Business Mode context optimization (block eviction, tiered compaction,
     expect(summaryPrompt).toContain("【近期话题】");
     expect(summaryPrompt).toContain(`第2条:${longBotText}`);
     expect(summaryPrompt).not.toContain("早期长回复已折叠");
+  });
+
+  it("loads full .bilibili.com cookies from Netscape cookies.txt for Bilibili view and subtitle APIs", () => {
+    const dir = createTempDir();
+    const cookiesPath = path.join(dir, "cookies.txt");
+    fs.writeFileSync(
+      cookiesPath,
+      [
+        "# Netscape HTTP Cookie File",
+        ".youtube.com\tTRUE\t/\tTRUE\t1890000000\tSID\tyt_ignore",
+        ".bilibili.com\tTRUE\t/\tTRUE\t1890000000\tSESSDATA\tsess_from_file",
+        ".bilibili.com\tTRUE\t/\tFALSE\t1890000000\tbuvid3\tbuvid_from_file",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const header = loadBilibiliCookieHeader({ cookiesPath, sessdata: "fallback_sess" });
+    expect(header).toContain("SESSDATA=sess_from_file");
+    expect(header).toContain("buvid3=buvid_from_file");
+    expect(header).not.toContain("yt_ignore");
+
+    const fallbackHeader = loadBilibiliCookieHeader({ sessdata: "only_sess" });
+    expect(fallbackHeader).toBe("SESSDATA=only_sess");
   });
 });
